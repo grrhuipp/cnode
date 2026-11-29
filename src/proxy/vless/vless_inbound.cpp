@@ -340,9 +340,14 @@ struct VlessInboundSession : MultiplexedInboundSession {
             response_writer.emplace(encryption.io->writer);
             if (encryption.issued_ticket) {
                 const auto& ctx = context.session;
-                const bool stored = co_await ::proxy::AuthenticateVlessTicket(
-                    context.admission.coordinator, decryption, ctx.inbound.tag,
-                    std::move(*encryption.issued_ticket), request_uuid);
+                bool stored = false;
+                try {
+                    stored = co_await ::proxy::AuthenticateVlessTicket(
+                        context.admission.coordinator, decryption, ctx.inbound.tag,
+                        std::move(*encryption.issued_ticket), request_uuid);
+                } catch (const app::WorkerMailboxFull&) {
+                } catch (const std::bad_alloc&) {
+                }
                 encryption.issued_ticket.reset();
                 if (!meta.use_vision)
                     OPENSSL_cleanse(request_uuid.data(), request_uuid.size());

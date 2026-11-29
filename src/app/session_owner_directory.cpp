@@ -60,6 +60,7 @@ SessionOwnerDirectory& Directory(GroupCoordinator& coordinator) {
 }  // namespace
 
 void SessionOwnership::ReleaseOperation::Invoke() noexcept {
+    if (!coordinator || !coordinator->HasServices()) return;
     Directory(*coordinator).Release(key, owner);
 }
 

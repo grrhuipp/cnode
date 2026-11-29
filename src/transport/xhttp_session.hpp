@@ -107,8 +107,8 @@ using XHttpUploadStreamSlot = BasicXHttpUploadStreamSlot<AsyncStream>;
 
 class XHttpPacketQueue final {
 public:
-    static constexpr size_t kMaxQueuedBytes = 4 * 1024 * 1024;
-    static constexpr size_t kInOrderHeadroomBytes = 64 * 1024;
+    static constexpr size_t kMaxQueuedBytes = 512 * common::Buffer::kSize;
+    static constexpr size_t kInOrderHeadroomBytes = 8 * common::Buffer::kSize;
     static constexpr size_t kMaxQueuedPackets = 1024;
     static constexpr size_t kMaxUploads = 64;
 

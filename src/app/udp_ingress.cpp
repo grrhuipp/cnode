@@ -293,7 +293,7 @@ struct ReplyRoomWait final : common::CancellationSubscription {
 private:
     void OnCancellation(common::Cancellation) noexcept override {
         cancelled = true;
-        (void)signal.try_send(IoErrorCode{});
+        common::TrySendNoexcept(signal);
     }
 };
 
@@ -946,6 +946,7 @@ void UdpIngress::StartSessionClaim(const UdpDatagramContext& datagram,
         }
     } catch (...) {
         owned_tokens_.erase(pending.token);
+        common::MaybeShrinkHashContainer(owned_tokens_);
         relay_->ReleaseToken(pending.token);
         pending_claims_.erase(entry);
         throw;
@@ -972,18 +973,31 @@ void UdpIngress::ResolveSessionClaim(const UdpHandoffIdentity& identity, Session
     pending_claims_.erase(found);
     common::MaybeShrinkHashContainer(pending_claims_);
     const uint64_t token = pending->token;
+    // Disarm the raw pending pointer before any throwing path can destroy `pending`.
+    if (auto tok = owned_tokens_.find(token); tok != owned_tokens_.end()) {
+        tok->second.pending = nullptr;
+    }
     const bool owned_here = claim.owner.worker == relay_->Index();
     const auto release_token = [&]() noexcept {
         owned_tokens_.erase(token);
+        common::MaybeShrinkHashContainer(owned_tokens_);
         relay_->ReleaseToken(token);
     };
+    struct TokenGuard {
+        const decltype(release_token)& release;
+        bool active = true;
+        ~TokenGuard() noexcept {
+            if (active) release();
+        }
+    } token_guard{release_token};
+
     if (state_ != State::Running || !OwnsSocket(*pending->socket)) {
-        release_token();
         return;
     }
     if (!owned_here) {
         // Nobody learned this token: the directory named another owner.
         release_token();
+        token_guard.active = false;
         AddRemoteRoute(identity, claim.owner);
         while (!pending->datagrams.empty()) {
             auto datagram = std::move(pending->datagrams.front());
@@ -997,7 +1011,6 @@ void UdpIngress::ResolveSessionClaim(const UdpHandoffIdentity& identity, Session
     const auto* receiver = pending->environment.handler
         ? &pending->environment.handler->ReceiverSettings() : nullptr;
     if (!receiver || !pending->environment.prepared || !pending->environment.prepared->settings) {
-        release_token();
         return;
     }
     std::shared_ptr<ClientSession> session;
@@ -1029,16 +1042,17 @@ void UdpIngress::ResolveSessionClaim(const UdpHandoffIdentity& identity, Session
             if (!session || session->Closed()) {
                 // Creation failed: datagrams of other Workers draw a Gone.
                 session.reset();
-                release_token();
                 return;
             }
             if (claim.ownership) {
                 session->relay_token_ = token;
                 session->ownership_ = std::move(claim.ownership);
                 owned_tokens_.insert_or_assign(token, OwnedToken{.pending = nullptr, .session = session});
+                token_guard.active = false;
             } else {
                 // The directory was full: the session runs here unannounced.
                 release_token();
+                token_guard.active = false;
             }
         }
         if (datagram.source != relay_->Index() && session->relay_token_ &&
@@ -1047,7 +1061,6 @@ void UdpIngress::ResolveSessionClaim(const UdpHandoffIdentity& identity, Session
             session->relay_sources_.push_back(datagram.source);
         }
     }
-    if (!session) release_token();
 }
 
 void UdpIngress::ReceiveRelayedDatagram(uint32_t from, uint64_t token, uint64_t packet_id,
@@ -1143,6 +1156,7 @@ void UdpIngress::ReleaseOwnedSession(ClientSession& session) noexcept {
     session.ownership_.Release();
     if (!relay_) return;
     owned_tokens_.erase(token);
+    common::MaybeShrinkHashContainer(owned_tokens_);
     relay_->ReleaseToken(token);
     for (const uint32_t source : session.relay_sources_) relay_->SendGone(source, token);
     session.relay_sources_.clear();
@@ -1355,7 +1369,7 @@ void UdpIngress::ClearReplyQueue(SocketState& socket) noexcept {
     socket.queued_bytes = 0;
     socket.active_id = 0;
     socket.active_payload_size = 0;
-    for (auto* waiter : socket.reply_waiters) (void)waiter->reply_room_signal_.try_send(IoErrorCode{});
+    for (auto* waiter : socket.reply_waiters) common::TrySendNoexcept(waiter->reply_room_signal_);
 }
 
 bool UdpIngress::SendReply(const SocketStatePtr& socket, udp::endpoint endpoint,
@@ -1612,6 +1626,7 @@ std::shared_ptr<UdpHandoffRecord> UdpHandoffDirectory::Claim(
         row->next = nullptr;
         records_.erase(*identity);
     }
+    common::MaybeShrinkHashContainer(records_);
     if (records_.size() >= policy.capacity) return {};
     auto record = std::make_shared<UdpHandoffRecord>(policy);
     record->configuration = std::move(configuration);

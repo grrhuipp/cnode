@@ -215,21 +215,21 @@ public:
     }
 
     void Close() override {
-        NotifyClosed();
         if (closed_) {
             return;
         }
         closed_ = true;
+        NotifyClosed();
         pending_.clear();
         inner_->Close();
     }
 
     void CloseAbortive() override {
-        NotifyClosed();
         if (closed_) {
             return;
         }
         closed_ = true;
+        NotifyClosed();
         pending_.clear();
         inner_->CloseAbortive();
     }
@@ -1448,6 +1448,11 @@ net::awaitable<TransportBuildResult> DoWsServerHandshake(
     }
     if (!PathMatchesExactly(ws_cfg.path, request->line.target)) {
         LogPathMismatch(kScope, conn_id, ws_cfg.path, request->line.target);
+        co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+    }
+    if (RejectHostMismatch(kScope, conn_id,
+                           ResolveConfiguredHttpHost({}, &ws_cfg.headers),
+                           request->host)) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
 

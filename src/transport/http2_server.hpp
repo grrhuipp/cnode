@@ -66,7 +66,7 @@ public:
     net::awaitable<void> WaitSendCredit();
     void WakeSendWaiter() noexcept {
         if (credit_signal_) {
-            (void)credit_signal_->try_send(IoErrorCode{});
+            common::TrySendNoexcept(*credit_signal_);
         }
     }
 
@@ -80,7 +80,7 @@ public:
     void ReleaseOwner() noexcept {
         owner_released_ = true;
         if (owner_signal_) {
-            (void)owner_signal_->try_send(IoErrorCode{});
+            common::TrySendNoexcept(*owner_signal_);
         }
     }
     static net::awaitable<void> JoinOwner(
@@ -120,7 +120,7 @@ private:
     common::SignalChannel input_signal_;
     // JoinOwner's frame-local channel, published only while it waits.
     common::SignalChannel* owner_signal_ = nullptr;
-    std::optional<common::SignalChannel> credit_signal_;
+    std::unique_ptr<common::SignalChannel> credit_signal_;
     H2SendWindow send_window_;
     int64_t receive_window_ = H2SendWindow::kDefault;
     uint32_t consumed_credit_ = 0;

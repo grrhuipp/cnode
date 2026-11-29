@@ -578,7 +578,8 @@ XudpRelay::Attachment XudpRelay::Open(uint32_t owner, uint64_t token, XudpClient
         throw IoSystemError(io_error::no_buffer_space, "XUDP attachment slots exhausted");
     }
     auto& slot = slots_[index];
-    const uint32_t generation = slot.generation + 1;
+    if (++next_generation_ == 0) ++next_generation_;
+    const uint32_t generation = next_generation_;
     slot = ClientSlot{};
     slot.generation = generation;
     slot.busy = true;
@@ -662,6 +663,10 @@ void XudpRelay::FreeSlot(uint32_t index) noexcept {
     slot.wake = nullptr;
     try {
         free_slots_.push_back(index);
+        if (free_slots_.size() == slots_.size() && slots_.size() > 64) {
+            std::deque<ClientSlot>{}.swap(slots_);
+            std::vector<uint32_t>{}.swap(free_slots_);
+        }
     } catch (...) {
         // The slot stays unused; its generation still guards stale messages.
     }

@@ -131,6 +131,7 @@ struct TlsStream::Impl final : private common::CancellationSubscription {
         if (!raw) throw std::runtime_error("TLS certificate expired without a renewed snapshot");
         ssl.reset(SSL_new(raw));
         if (!ssl) throw std::bad_alloc();
+        SSL_set_shed_handshake_config(ssl.get(), 1);
         SSL_set_max_send_fragment(ssl.get(), common::Buffer::kSize);
         BIO* bio = BIO_new(tls_bio_method.get());
         if (!bio) throw std::bad_alloc();

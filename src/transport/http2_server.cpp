@@ -51,7 +51,7 @@ Http2ServerSubStreamState::Http2ServerSubStreamState(
 net::awaitable<void> Http2ServerSubStreamState::WaitSendCredit() {
     const uint64_t epoch = write_abort_epoch_;
     if (!credit_signal_) {
-        credit_signal_.emplace(input_signal_.get_executor(), 1);
+        credit_signal_ = std::make_unique<common::SignalChannel>(input_signal_.get_executor(), 1);
     }
     auto [ec] = co_await credit_signal_->async_receive(net::as_tuple(net::use_awaitable));
     if (ec || epoch != write_abort_epoch_) {

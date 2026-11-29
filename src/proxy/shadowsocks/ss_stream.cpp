@@ -99,6 +99,7 @@ net::awaitable<void> SsStreamWriter::WriteEncrypted(
     if (cancellation.cancelled() != net::cancellation_type::none) {
         throw IoSystemError(io_error::operation_aborted);
     }
+    const bool initial_write_init = write_init_;
     const uint64_t initial_nonce = write_nonce_;
     bool write_started = false;
     try {
@@ -133,7 +134,10 @@ net::awaitable<void> SsStreamWriter::WriteEncrypted(
         Finish();
         throw;
     } catch (const std::bad_alloc&) {
-        if (write_nonce_ != initial_nonce || write_started) Retire();
+        if (write_init_ != initial_write_init ||
+            write_nonce_ != initial_nonce || write_started) {
+            Retire();
+        }
         throw;
     } catch (...) {
         Retire();

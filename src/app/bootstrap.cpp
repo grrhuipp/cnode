@@ -699,8 +699,16 @@ public:
                 };
                 auto& state = heap_states[index];
                 if (!state.previous || *state.previous != activity) {
+                    const bool became_idle = state.previous &&
+                        (state.previous->active_sessions > 0 ||
+                         state.previous->connections_active > 0) &&
+                        activity.active_sessions == 0 &&
+                        activity.connections_active == 0;
                     state.previous = activity;
                     state.collected = false;
+                    if (became_idle) {
+                        idle_workers.push_back(env.worker_pool.workers[index].get());
+                    }
                 } else if (!state.collected) {
                     idle_workers.push_back(env.worker_pool.workers[index].get());
                 }
@@ -877,7 +885,6 @@ public:
                 co_await net::co_spawn(coordinator->Reactor(),
                     [coordinator]() -> net::awaitable<void> {
                         co_await coordinator->AsyncJoin();
-                        coordinator->ReleaseServices();
                     }, net::use_awaitable);
             } catch (...) { RecordFailure(std::current_exception()); }
         }
@@ -899,9 +906,11 @@ public:
                         try {
                             co_await coordinator->Finalize();
                         } catch (...) {
+                            coordinator->ReleaseServices();
                             coordinator.reset();
                             throw;
                         }
+                        coordinator->ReleaseServices();
                         coordinator.reset();
                         co_return;
                     }, net::use_awaitable);

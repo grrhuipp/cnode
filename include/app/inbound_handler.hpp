@@ -234,8 +234,7 @@ public:
     // Logical-stream sink for a transport session that authenticated its
     // client itself (Hysteria QUIC, as Xray's hysteria hub). Each delivered
     // stream runs the inbound protocol with a child of |session_ctx|
-    // that keeps the session's identity and client endpoint, and takes a
-    // logical admission under the session's physical |family|.
+    // that inherits the session's identity, endpoint, and connection_family.
     [[nodiscard]] std::shared_ptr<transport::InboundTransportStreamHandler>
     NewAuthenticatedStreamSink(
         net::io_context& io_context,
@@ -243,8 +242,7 @@ public:
         app::StatsShard& stats,
         app::RequestLoadState& request_load,
         const infra::TimeoutsConfig& timeouts,
-        const common::Context& session_ctx,
-        std::shared_ptr<app::ConnectionLimiter::Family> family);
+        std::shared_ptr<const common::Context> session_ctx);
 
 
 private:

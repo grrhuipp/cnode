@@ -215,7 +215,7 @@ enum class HysteriaUdpSend : uint8_t {
 class UdpSessionStream final : public AsyncStream {
 public:
     // Bounds queued Buffer data capacity, not only the datagrams' payload sizes.
-    static constexpr size_t kMaxQueuedBytes = 512 * 1024;
+    static constexpr size_t kMaxQueuedBytes = 64 * common::Buffer::kSize;
 
     UdpSessionStream(net::io_context& io_context, uint32_t session_id,
                      std::weak_ptr<HysteriaConnection> owner);

@@ -127,4 +127,13 @@ TEST_F(VlessTicketService, ClosedAdmissionPropagatesCancellation) {
         EXPECT_EQ(error.code(), io_error::operation_aborted);
     }
 }
+
+TEST_F(VlessTicketService, ReleasesRetiredConfigWithoutPinningStore) {
+    ASSERT_TRUE(net::co_spawn(io0, Seed(*coordinator, config, ticket, identity), net::use_future).get());
+    std::weak_ptr<const VlessEncryptionConfig> retired = config;
+    config.reset();
+    auto reloaded = std::make_shared<const VlessEncryptionConfig>();
+    ASSERT_TRUE(net::co_spawn(io0, Seed(*coordinator, reloaded, ticket, identity), net::use_future).get());
+    EXPECT_TRUE(retired.expired());
+}
 }  // namespace

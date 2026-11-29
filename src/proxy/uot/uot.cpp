@@ -291,11 +291,12 @@ net::awaitable<void> UotPacketWriter::WriteMultiBuffer(common::MultiBuffer mb) {
     if (is_connect_ && !destination_.IsValid()) {
         throw transport::LinkError(common::ErrorCode::PROTOCOL_INVALID_ADDRESS);
     }
+    PacketHeader header{};
     const size_t header_size = EncodePacketHeader(
         is_connect_, is_connect_ ? destination_ : *datagram->target,
-        static_cast<uint16_t>(datagram->payload_size), header_);
+        static_cast<uint16_t>(datagram->payload_size), header);
     const auto framed = BuildFramedDatagram(
-        std::span<const uint8_t>(header_.data(), header_size), mb);
+        std::span<const uint8_t>(header.data(), header_size), mb);
     co_await writer_.WriteBuffers(framed.Span());
 }
 
@@ -305,10 +306,11 @@ net::awaitable<void> UotPacketWriter::WriteBuffers(
         throw transport::LinkError(common::ErrorCode::PROTOCOL_INVALID_ADDRESS);
     }
     const size_t payload_size = RequireUdpPayloadSize(buffers);
+    PacketHeader header{};
     const size_t header_size = EncodePacketHeader(
-        is_connect_, destination_, static_cast<uint16_t>(payload_size), header_);
+        is_connect_, destination_, static_cast<uint16_t>(payload_size), header);
     const auto framed = BuildFramedDatagram(
-        std::span<const uint8_t>(header_.data(), header_size), buffers);
+        std::span<const uint8_t>(header.data(), header_size), buffers);
     co_await writer_.WriteBuffers(framed.Span());
 }
 

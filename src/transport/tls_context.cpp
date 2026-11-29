@@ -107,6 +107,7 @@ std::string ResolveAutoSignDefaultName(const TlsConfig& config) {
         LOG_ERROR("failed to create TLS server context");
         return nullptr;
     }
+    SSL_CTX_set_session_cache_mode(context.get(), SSL_SESS_CACHE_OFF);
     if (!ConfigureTlsProtocolVersions(context.get(), config.min_version, config.max_version)) {
         LOG_ERROR("invalid TLS server protocol version policy");
         return nullptr;

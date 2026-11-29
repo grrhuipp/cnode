@@ -9,7 +9,7 @@
 #include <asio/use_awaitable.hpp>
 
 #include <cstddef>
-#include <optional>
+#include <memory>
 #include <utility>
 
 namespace transport {
@@ -83,7 +83,7 @@ public:
         while (busy_ && !cancelled_) {
             if (!signal_) {
                 auto executor = co_await net::this_coro::executor;
-                signal_.emplace(std::move(executor), 1);
+                signal_ = std::make_unique<common::SignalChannel>(std::move(executor), 1);
             }
             ++waiters_;
             struct WaiterScope {
@@ -99,7 +99,7 @@ public:
                     if (!gate.busy_ && !gate.cancelled_ && !gate.notified_ &&
                         gate.waiters_ != 0 && gate.signal_) {
                         gate.notified_ = true;
-                        (void)gate.signal_->try_send(IoErrorCode{});
+                        common::TrySendNoexcept(*gate.signal_);
                     }
                 }
             } scope{*this};
@@ -141,7 +141,7 @@ public:
         cancelled_ = true;
         notified_ = false;
         if (signal_) {
-            signal_->close();
+            common::CloseNoexcept(*signal_);
         }
     }
 
@@ -150,11 +150,11 @@ private:
         busy_ = false;
         if (!cancelled_ && !notified_ && waiters_ != 0 && signal_) {
             notified_ = true;
-            (void)signal_->try_send(IoErrorCode{});
+            common::TrySendNoexcept(*signal_);
         }
     }
 
-    std::optional<common::SignalChannel> signal_;
+    std::unique_ptr<common::SignalChannel> signal_;
     std::size_t waiters_ = 0;
     bool busy_ = false;
     bool cancelled_ = false;

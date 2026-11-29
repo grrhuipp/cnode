@@ -836,6 +836,12 @@ net::awaitable<void> Worker::ListenerState::RetireUdpListening(std::string_view 
 // AcceptLoop — 每个 TCP socket 一个协程，运行在 Worker io_context 上
 // ============================================================================
 
+[[gnu::noinline]] net::awaitable<void> SleepAcceptBackoff(
+    net::io_context& io, std::chrono::milliseconds backoff) {
+    transport::AsyncDelay sleep(io);
+    co_await sleep.WaitFor(backoff);
+}
+
 net::awaitable<void> Worker::ListenerState::AcceptLoop(
     Worker& worker,
     std::string tag,
@@ -859,8 +865,7 @@ net::awaitable<void> Worker::ListenerState::AcceptLoop(
             const auto backoff = common::MapAsioError(ec) == common::ErrorCode::RESOURCE_EXHAUSTED
                 ? kAcceptResourceBackoff
                 : kAcceptErrorBackoff;
-            transport::AsyncDelay sleep(worker.runtime_->io_context);
-            co_await sleep.WaitFor(backoff);
+            co_await SleepAcceptBackoff(worker.runtime_->io_context, backoff);
             continue;
         }
 

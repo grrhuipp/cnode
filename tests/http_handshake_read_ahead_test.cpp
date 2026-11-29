@@ -1387,4 +1387,55 @@ INSTANTIATE_TEST_SUITE_P(NetworksAndPaths, HttpUpgradePath, testing::Combine(
         UpgradePath{"GET /?ed=2048 HTTP/1.1", "/", true},
         UpgradePath{"GET /up HTTP/1.1", "/", false},
         UpgradePath{"GET /up?ed=2048 HTTP/1.1", "/", false})));
+
+TEST_F(TransportBehavior, WebSocketServerRejectsMismatchedConfiguredHost) {
+    for (const bool expected_host : {false, true}) {
+        SCOPED_TRACE(expected_host);
+        net::io_context io;
+        ::tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+        ::tcp::socket socket(io), peer(io);
+        socket.connect(acceptor.local_endpoint());
+        acceptor.accept(peer);
+        ::transport::WsConfig ws_cfg;
+        ws_cfg.path = "/up";
+        ws_cfg.headers["Host"] = "expected.example";
+        bool done = false;
+        bool client_done = false;
+        bool accepted = false;
+        std::exception_ptr failure;
+        auto server = [&]() -> net::awaitable<void> {
+            auto result = co_await ::transport::DoWsServerHandshake(
+                std::make_unique<::transport::TcpStream>(std::move(socket)),
+                ws_cfg, 1, nullptr);
+            accepted = result.has_value();
+            if (!accepted) EXPECT_EQ(result.error(), ::common::ErrorCode::PROTOCOL_DECODE_FAILED);
+        };
+        auto client = [&]() -> net::awaitable<void> {
+            const std::string host = expected_host ? "expected.example" : "wrong.example";
+            const std::string request =
+                "GET /up HTTP/1.1\r\n"
+                "Host: " + host + "\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n";
+            co_await net::async_write(peer, net::buffer(request), net::use_awaitable);
+            ::IoErrorCode ignored;
+            peer.shutdown(::tcp::socket::shutdown_send, ignored);
+        };
+        net::co_spawn(io, server(), [&](std::exception_ptr error) {
+            failure = error;
+            done = true;
+        });
+        net::co_spawn(io, client(), [&](std::exception_ptr error) {
+            if (error && !failure) failure = error;
+            client_done = true;
+        });
+        io.run_for(2s);
+        ASSERT_TRUE(done);
+        ASSERT_TRUE(client_done);
+        if (failure) std::rethrow_exception(failure);
+        EXPECT_EQ(accepted, expected_host);
+    }
+}
 }  // namespace

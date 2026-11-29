@@ -358,4 +358,29 @@ TEST(BufferOwnership, CleanPacketStreamEofRequiresExplicitResetBeforeReuse) {
     EXPECT_TRUE(stream.Finish());
 }
 
+TEST(BufferOwnership, BufferHeaderAlignsExactlyToMimallocBinAndPreservesUdpAcrossGrowth) {
+    static_assert(offsetof(common::Buffer, data) == common::Buffer::kHeaderSize);
+    static_assert(offsetof(common::Buffer, data) + common::Buffer::kSize == 8192);
+    static_assert(offsetof(common::Buffer, data) + common::Buffer::kLargeSize == 16384);
+
+    const auto live_before = common::test_buffers_live;
+    {
+        const common::TargetAddress target("example.com", 443);
+        common::MultiBuffer mb;
+        ASSERT_TRUE(common::SetUdpTarget(mb, target));
+        const auto payload = Pattern(common::Buffer::kSize + 257);
+        uint8_t* tail = mb.PrepareAppend(payload.size());
+        ASSERT_NE(tail, nullptr);
+        std::memcpy(tail, payload.data(), payload.size());
+        mb.CommitAppend(payload.size());
+
+        const auto info = common::InspectUdpDatagram(mb);
+        EXPECT_TRUE(info.Valid());
+        ASSERT_NE(info.target, nullptr);
+        EXPECT_TRUE(info.target->SameEndpoint(target));
+        EXPECT_EQ(Flatten(mb), payload);
+    }
+    EXPECT_EQ(common::test_buffers_live, live_before);
+}
+
 }  // namespace

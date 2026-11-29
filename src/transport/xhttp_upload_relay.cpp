@@ -43,8 +43,11 @@ uint64_t StreamKey(uint32_t slot, uint32_t generation) noexcept {
 class XHttpRemoteUploadStream;
 
 struct XHttpUploadRelay::State {
+    static constexpr uint32_t kInvalidSlot = UINT32_MAX;
+
     struct UploadSlot {
         uint32_t generation = 0;
+        uint32_t next_free = kInvalidSlot;
         bool busy = false;
         // Packet: the session answered. Stream: the session ended the upload.
         bool finished = false;
@@ -64,7 +67,9 @@ struct XHttpUploadRelay::State {
     struct Link {
         // Upload side toward this peer. A deque keeps slot addresses stable.
         std::deque<UploadSlot> slots;
-        std::vector<uint32_t> free_slots;
+        uint32_t free_head = kInvalidSlot;
+        size_t busy_slots = 0;
+        uint32_t next_generation = 0;
         size_t packet_bytes = 0;
         std::vector<common::SignalChannel*> budget_waiters;
         // Session side: stream uploads arriving from this peer.
@@ -122,9 +127,9 @@ struct XHttpUploadRelay::State {
 
     [[nodiscard]] std::optional<uint32_t> AllocateSlot(Link& link) {
         uint32_t index_in_link;
-        if (!link.free_slots.empty()) {
-            index_in_link = link.free_slots.back();
-            link.free_slots.pop_back();
+        if (link.free_head != kInvalidSlot) {
+            index_in_link = link.free_head;
+            link.free_head = link.slots[index_in_link].next_free;
         } else if (link.slots.size() < kMaxUploadSlots) {
             index_in_link = static_cast<uint32_t>(link.slots.size());
             link.slots.emplace_back();
@@ -132,19 +137,26 @@ struct XHttpUploadRelay::State {
             return std::nullopt;
         }
         auto& slot = link.slots[index_in_link];
-        const uint32_t generation = slot.generation + 1;
+        if (++link.next_generation == 0) ++link.next_generation;
         slot = UploadSlot{};
-        slot.generation = generation;
+        slot.generation = link.next_generation;
         slot.busy = true;
+        ++link.busy_slots;
         return index_in_link;
     }
 
     void FreeSlot(Link& link, uint32_t index_in_link) noexcept {
-        link.slots[index_in_link].busy = false;
-        try {
-            link.free_slots.push_back(index_in_link);
-        } catch (const std::bad_alloc&) {
-            // 槽位在溢出复用前保留，不让 OOM 破坏 noexcept 收尾。
+        auto& slot = link.slots[index_in_link];
+        if (!slot.busy) return;
+        slot.busy = false;
+        slot.wake = nullptr;
+        slot.upload = nullptr;
+        slot.next_free = link.free_head;
+        link.free_head = index_in_link;
+        if (link.busy_slots != 0) --link.busy_slots;
+        if (link.busy_slots == 0 && link.slots.size() > 64) {
+            std::deque<UploadSlot>{}.swap(link.slots);
+            link.free_head = kInvalidSlot;
         }
     }
 
@@ -155,13 +167,13 @@ struct XHttpUploadRelay::State {
     }
 
     static void Wake(UploadSlot& slot) noexcept {
-        if (slot.wake) (void)slot.wake->try_send(IoErrorCode{});
+        if (slot.wake) common::TrySendNoexcept(*slot.wake);
     }
 
     void ReleasePacketBytes(size_t owner, size_t bytes) noexcept {
         auto& link = links[owner];
         link.packet_bytes -= std::min(link.packet_bytes, bytes);
-        for (auto* waiter : link.budget_waiters) (void)waiter->try_send(IoErrorCode{});
+        for (auto* waiter : link.budget_waiters) common::TrySendNoexcept(*waiter);
     }
 
     net::io_context& io;
@@ -267,7 +279,7 @@ private:
         }
     }
 
-    void Wake() noexcept { (void)signal_.try_send(IoErrorCode{}); }
+    void Wake() noexcept { common::TrySendNoexcept(signal_); }
 
     void Consumed(size_t storage) {
         inbox_storage_ -= std::min(inbox_storage_, storage);
@@ -285,7 +297,9 @@ private:
         finished_ = true;
         inbox_.clear();
         if (!relay_) return;
-        relay_->links[from_].streams.erase(StreamKey(slot_, generation_));
+        auto& streams = relay_->links[from_].streams;
+        streams.erase(StreamKey(slot_, generation_));
+        common::MaybeShrinkHashContainer(streams);
         try {
             relay_->Post(from_, RelayMessage{
                 .kind = RelayKind::StreamClosed, .slot = slot_, .generation = generation_});
@@ -330,6 +344,7 @@ void XHttpUploadRelay::State::Dispatch(size_t from, RelayMessage& message) {
                 return;
             }
             link.parked_streams.erase(parked);
+            common::MaybeShrinkHashContainer(link.parked_streams);
         }
         const auto found = link.streams.find(key);
         if (found == link.streams.end()) {
@@ -375,7 +390,9 @@ void XHttpUploadRelay::State::OnPacket(size_t from, RelayMessage& message) {
 
 void XHttpUploadRelay::State::OnStreamOpen(size_t from, RelayMessage& message) {
     const uint64_t key = StreamKey(message.slot, message.generation);
-    links[from].parked_streams.erase(key);
+    if (links[from].parked_streams.erase(key) != 0) {
+        common::MaybeShrinkHashContainer(links[from].parked_streams);
+    }
     const auto [session, parked] = SessionFor(from, message);
     if (parked) {
         links[from].parked_streams.emplace(key, message.session);
@@ -433,7 +450,7 @@ struct SlotWait final : common::CancellationSubscription {
 private:
     void OnCancellation(common::Cancellation) noexcept override {
         cancelled = true;
-        (void)wake.try_send(IoErrorCode{});
+        common::TrySendNoexcept(wake);
     }
 };
 
@@ -510,6 +527,7 @@ void XHttpUploadRelay::ReleaseSessionToken(uint64_t token) noexcept {
     if (found == state.sessions.end()) return;
     auto parked = std::move(found->second.parked);
     state.sessions.erase(found);
+    common::MaybeShrinkHashContainer(state.sessions);
     // Parked messages now find no session: packets answer Missing and
     // streams report closed.
     while (!parked.empty()) {
@@ -560,12 +578,17 @@ net::awaitable<XHttpCommit> XHttpUploadRelay::SendPacket(
     common::SignalChannel wake(state.io.get_executor(), 1);
     slot.wake = &wake;
     struct Leave {
-        State::UploadSlot& slot;
+        State& state;
+        State::Link& link;
+        uint32_t index_in_link;
+        bool released = false;
         ~Leave() {
+            if (released) return;
+            auto& slot = link.slots[index_in_link];
             slot.wake = nullptr;
             if (!slot.finished) slot.abandoned = true;
         }
-    } leave{slot};
+    } leave{state, link, *index_in_link};
     try {
         state.Post(owner, RelayMessage{
             .kind = RelayKind::Packet, .slot = *index_in_link, .generation = slot.generation,
@@ -574,6 +597,7 @@ net::awaitable<XHttpCommit> XHttpUploadRelay::SendPacket(
         // Never sent: no answer will free the slot or the budget.
         state.ReleasePacketBytes(owner, std::exchange(slot.reserved, 0));
         slot.finished = true;
+        leave.released = true;
         state.FreeSlot(link, *index_in_link);
         throw;
     }
@@ -582,7 +606,7 @@ net::awaitable<XHttpCommit> XHttpUploadRelay::SendPacket(
         if (co_await WaitOnce(wake, watch, cancellation)) co_return XHttpCommit::Missing;
     }
     const XHttpCommit commit = slot.commit;
-    slot.wake = nullptr;
+    leave.released = true;
     state.FreeSlot(link, *index_in_link);
     co_return commit;
 }

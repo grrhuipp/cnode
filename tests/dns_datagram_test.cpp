@@ -1086,3 +1086,90 @@ INSTANTIATE_TEST_SUITE_P(WireBoundaries, DnsTtl, testing::Values(
     [](const testing::TestParamInfo<TtlCase>& info) {
         return "raw_" + std::to_string(info.param.wire) + "_type_" + std::to_string(info.param.type);
     });
+
+TEST(DnsDatagram, NormalizesV4MappedAaaaResultAndHandlesOutOfOrderCnameSplit) {
+    net::io_context io;
+    Peer peer(io);
+    peer.batch_size = 2;
+    peer.answer_override = [](const Peer::Query& query) {
+        std::vector<uint8_t> packet(
+            query.bytes.begin(), query.bytes.begin() + query.question_size);
+        packet[2] = 0x81;
+        packet[3] = 0x80;
+        packet[6] = packet[7] = 0;
+        packet[8] = packet[9] = 0;
+        packet[10] = packet[11] = 0;
+        const bool is_aaaa = packet[packet.size() - 3] == 28;
+        std::string name;
+        for (size_t pos = 12; pos < query.bytes.size() && query.bytes[pos];) {
+            const auto n = query.bytes[pos++];
+            if (!name.empty()) name += '.';
+            name.append(reinterpret_cast<const char*>(query.bytes.data() + pos), n);
+            pos += n;
+        }
+        if (name == "v4mapped.example") {
+            if (!is_aaaa) return packet;
+            packet[7] = 1;
+            packet.insert(packet.end(), {0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16});
+            const auto mapped = net::ip::make_address_v6("::ffff:127.0.0.1").to_bytes();
+            packet.insert(packet.end(), mapped.begin(), mapped.end());
+            return packet;
+        }
+        // Out-of-order CNAME split: first A for target appears before CNAME,
+        // second A appears after CNAME with a larger TTL.
+        if (is_aaaa) return packet;
+        packet[7] = 3;
+        const auto target_wire = Peer::WireNameOf("target.example");
+        auto append_a = [&](uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint32_t ttl) {
+            packet.insert(packet.end(), target_wire.begin(), target_wire.end());
+            Peer::AppendU16(packet, 1);
+            Peer::AppendU16(packet, 1);
+            Peer::AppendU32(packet, ttl);
+            Peer::AppendU16(packet, 4);
+            packet.insert(packet.end(), {a, b, c, d});
+        };
+        append_a(1, 2, 3, 4, 10);
+        packet.insert(packet.end(), {0xc0, 0x0c});
+        Peer::AppendU16(packet, 5);
+        Peer::AppendU16(packet, 1);
+        Peer::AppendU32(packet, 300);
+        Peer::AppendU16(packet, static_cast<uint16_t>(target_wire.size()));
+        packet.insert(packet.end(), target_wire.begin(), target_wire.end());
+        append_a(5, 6, 7, 8, 300);
+        return packet;
+    };
+    auto config = Config(peer);
+    config.min_ttl = 1;
+    config.max_ttl = 3600;
+    ::app::DNSWorker worker(io, config, 8);
+    bool done = false;
+    std::exception_ptr error;
+    auto run = [&]() -> net::awaitable<void> {
+        const auto mapped = co_await worker.Resolve("v4mapped.example");
+        EXPECT_EQ(mapped.addresses.size(), 1u);
+        if (mapped.addresses.size() == 1u) {
+            EXPECT_TRUE(mapped.addresses[0].is_v4());
+            EXPECT_EQ(mapped.addresses[0], net::ip::make_address("127.0.0.1"));
+        }
+
+        const auto split = co_await worker.Resolve("split.example");
+        const std::vector<net::ip::address> expected{
+            net::ip::make_address("1.2.3.4"),
+            net::ip::make_address("5.6.7.8")};
+        EXPECT_EQ(split.addresses, expected);
+        EXPECT_EQ(split.ttl, 10u);
+        co_await worker.AsyncJoin();
+    };
+    net::co_spawn(io, run(), [&](std::exception_ptr failure) {
+        error = failure;
+        done = true;
+        peer.Stop();
+    });
+    io.run_for(3s);
+    const bool completed_before_cleanup = done;
+    peer.Stop();
+    JoinService(io, worker);
+    EXPECT_TRUE(completed_before_cleanup);
+    EXPECT_TRUE(done);
+    if (error) std::rethrow_exception(error);
+}

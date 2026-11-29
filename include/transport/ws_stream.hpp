@@ -167,6 +167,10 @@ private:
     void ValidateClose();
 
     net::awaitable<WriteGate::Lease> AcquireWrite(net::cancellation_slot cancellation);
+    [[gnu::noinline]] net::awaitable<void> WriteInlineMaskedFrame(
+        std::span<const uint8_t> header,
+        std::span<const net::const_buffer> buffers,
+        std::span<const uint8_t, 4> mask);
     net::awaitable<void> WriteDataFrame(
         std::span<const net::const_buffer> buffers, size_t size);
     net::awaitable<void> WriteControlFrame(Opcode opcode, std::span<const uint8_t> payload);

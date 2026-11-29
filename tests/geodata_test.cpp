@@ -167,6 +167,19 @@ INSTANTIATE_TEST_SUITE_P(FileErrors, InvalidGeodata, ::testing::Values(0, 1, 2, 
         return names[info.param];
     }));
 
+TEST(Geodata, MatchesIpv4MappedIpv6AddressesAgainstIpv4Cidr) {
+    const TempDir dir;
+    const auto geoip = dir.Write("geoip.dat", List({
+        Entry("PRIVATE", {Cidr(std::string("\x7f\x00\x00\x00", 4), 8)}),
+    }));
+    const GeoDatabase db(geoip, std::vector<std::string>{"private"},
+                         dir.Write("empty.dat", ""), std::vector<std::string>{});
+    const auto* priv = db.FindGeoIP("private");
+    ASSERT_NE(priv, nullptr);
+    EXPECT_TRUE(priv->Match(asio::ip::make_address("::ffff:127.0.0.1")));
+    EXPECT_FALSE(priv->Match(asio::ip::make_address("::ffff:8.8.8.8")));
+}
+
 TEST(Geodata, RejectsUnreadableRequestedGeositeFile) {
     const TempDir dir;
     const auto geoip = dir.Write("geoip.dat", List({Entry("CN", {Cidr(kV4Net, 24)})}));

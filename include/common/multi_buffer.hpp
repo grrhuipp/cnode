@@ -12,27 +12,33 @@
 #include <limits>
 #include <memory>
 #include <new>
-#include <optional>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace common {
 
 // ============================================================================
-// Buffer - mimalloc 连续字节缓冲（默认 8 KiB，按需几何扩容为单一连续块）
+// Buffer - mimalloc 连续字节缓冲（默认 8 KiB 总分配，按需几何扩容为单一连续块）
 // ============================================================================
 struct Buffer {
-    static constexpr uint32_t kSize = 8192;
+    static constexpr size_t kHeaderSize = 48;
+    static constexpr uint32_t kSize = 8192 - kHeaderSize;
+    static constexpr uint32_t kLargeSize = 16384 - kHeaderSize;
 
     size_t start = 0;
     size_t end   = 0;
     size_t capacity = kSize;
-    std::optional<TargetAddress> udp_;
+    TargetAddress* udp_ = nullptr;
     bool mixed_udp_ = false;
     bool udp_untagged_ = false;
     alignas(std::max_align_t) uint8_t data[kSize];
+
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+    ~Buffer() noexcept { delete udp_; }
 
     std::span<uint8_t> Bytes() noexcept {
         return {data + start, end - start};
@@ -65,22 +71,26 @@ struct Buffer {
     void Reset() noexcept {
         start = 0;
         end = 0;
-        udp_.reset();
+        delete std::exchange(udp_, nullptr);
         mixed_udp_ = false;
         udp_untagged_ = false;
     }
 
     void SetUDP(const TargetAddress& dest) {
-        udp_ = dest;
+        if (udp_) {
+            *udp_ = dest;
+        } else {
+            udp_ = new TargetAddress(dest);
+        }
         mixed_udp_ = false;
         udp_untagged_ = false;
     }
     void ClearUDP() noexcept {
-        udp_.reset();
+        delete std::exchange(udp_, nullptr);
         mixed_udp_ = false;
         udp_untagged_ = false;
     }
-    [[nodiscard]] bool HasUDP() const noexcept { return udp_.has_value(); }
+    [[nodiscard]] bool HasUDP() const noexcept { return udp_ != nullptr; }
     [[nodiscard]] TargetAddress& UDP() noexcept { return *udp_; }
     [[nodiscard]] const TargetAddress& UDP() const noexcept { return *udp_; }
 
@@ -109,6 +119,9 @@ struct Buffer {
 private:
     explicit Buffer(size_t cap) noexcept : capacity(cap) {}
 };
+
+static_assert(std::is_standard_layout_v<Buffer>);
+static_assert(offsetof(Buffer, data) == Buffer::kHeaderSize);
 
 struct BufferDeleter {
     void operator()(Buffer* b) const noexcept { Buffer::Free(b); }
@@ -300,7 +313,7 @@ public:
             return;
         }
         if (clear_udp) {
-            dst.AppendRawWithUdp(buf_->Bytes(), std::nullopt, false, !buf_->IsEmpty());
+            dst.AppendRawWithUdp(buf_->Bytes(), nullptr, false, !buf_->IsEmpty());
         } else {
             dst.AppendBufferContents(*buf_);
         }
@@ -321,7 +334,7 @@ public:
                 buf_ = next.release();
                 return true;
             }
-            AppendRawWithUdp(data, std::nullopt, false, true);
+            AppendRawWithUdp(data, nullptr, false, true);
             return true;
         } catch (const std::bad_alloc&) {
             return false;
@@ -357,16 +370,19 @@ public:
             return buf_->Tail().data();
         }
         const size_t min_needed = current_len + bytes;
-        const size_t doubled = buf_->capacity <= std::numeric_limits<size_t>::max() / 2
-            ? buf_->capacity * 2
-            : std::numeric_limits<size_t>::max();
-        BufferGuard grown{Buffer::New(std::max(min_needed, doubled))};
+        const size_t max_cap =
+            static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max()) - Buffer::kHeaderSize;
+        const size_t total = Buffer::kHeaderSize + buf_->capacity;
+        const size_t doubled_cap = total <= std::numeric_limits<size_t>::max() / 2
+            ? total * 2 - Buffer::kHeaderSize
+            : max_cap;
+        BufferGuard grown{Buffer::New(std::max(min_needed, std::min(doubled_cap, max_cap)))};
         if (!grown) throw std::bad_alloc();
         if (current_len > 0) {
             std::memcpy(grown->data, buf_->Bytes().data(), current_len);
             grown->Produce(current_len);
         }
-        grown->udp_ = std::move(buf_->udp_);
+        grown->udp_ = std::exchange(buf_->udp_, nullptr);
         grown->mixed_udp_ = buf_->mixed_udp_;
         grown->udp_untagged_ = buf_->udp_untagged_;
         Buffer::Free(buf_);
@@ -391,7 +407,7 @@ private:
     }
 
     void AppendRawWithUdp(std::span<const uint8_t> bytes,
-                          const std::optional<TargetAddress>& src_udp,
+                          const TargetAddress* src_udp,
                           bool src_mixed_udp,
                           bool src_untagged_nonempty) {
         const size_t current_len = buf_->Len();
@@ -418,7 +434,7 @@ private:
 
         if (buf_->Available() >= bytes.size()) {
             if (adopt_src_udp) {
-                buf_->udp_ = *src_udp;
+                buf_->SetUDP(*src_udp);
             }
             if (!bytes.empty()) {
                 std::memmove(buf_->Tail().data(), bytes.data(), bytes.size());
@@ -430,7 +446,7 @@ private:
         }
         if (buf_->Available() + buf_->start >= bytes.size()) {
             if (adopt_src_udp) {
-                buf_->udp_ = *src_udp;
+                buf_->SetUDP(*src_udp);
             }
             buf_->CompactToFront();
             if (!bytes.empty()) {
@@ -443,11 +459,13 @@ private:
         }
 
         const size_t needed = current_len + bytes.size();
-        const size_t doubled = buf_->capacity <= std::numeric_limits<size_t>::max() / 2
-            ? buf_->capacity * 2
-            : std::numeric_limits<size_t>::max();
-        const size_t new_cap = std::max(needed, std::min(doubled,
-            static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max()) - offsetof(Buffer, data)));
+        const size_t max_cap =
+            static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max()) - Buffer::kHeaderSize;
+        const size_t total = Buffer::kHeaderSize + buf_->capacity;
+        const size_t doubled_cap = total <= std::numeric_limits<size_t>::max() / 2
+            ? total * 2 - Buffer::kHeaderSize
+            : max_cap;
+        const size_t new_cap = std::max(needed, std::min(doubled_cap, max_cap));
         BufferGuard grown{Buffer::New(new_cap)};
         if (!grown) {
             throw std::bad_alloc();
@@ -461,9 +479,9 @@ private:
             grown->Produce(bytes.size());
         }
         if (adopt_src_udp) {
-            grown->udp_ = *src_udp;
+            grown->SetUDP(*src_udp);
         } else {
-            grown->udp_ = std::move(buf_->udp_);
+            grown->udp_ = std::exchange(buf_->udp_, nullptr);
         }
         grown->mixed_udp_ = next_mixed;
         grown->udp_untagged_ = next_untagged;
@@ -474,16 +492,20 @@ private:
     Buffer* buf_ = nullptr;
 };
 
-[[nodiscard]] inline bool SetUdpTarget(MultiBuffer& packet, const TargetAddress& target) {
-    if (packet.empty()) {
-        BufferGuard buffer{Buffer::New()};
-        if (!buffer) return false;
-        buffer->SetUDP(target);
-        packet.push_back(std::move(buffer));
+[[nodiscard]] inline bool SetUdpTarget(MultiBuffer& packet, const TargetAddress& target) noexcept {
+    try {
+        if (packet.empty()) {
+            BufferGuard buffer{Buffer::New()};
+            if (!buffer) return false;
+            buffer->SetUDP(target);
+            packet.push_back(std::move(buffer));
+            return true;
+        }
+        packet.FrontBuffer()->SetUDP(target);
         return true;
+    } catch (const std::bad_alloc&) {
+        return false;
     }
-    packet.FrontBuffer()->SetUDP(target);
-    return true;
 }
 
 enum class UdpDatagramStatus : uint8_t {

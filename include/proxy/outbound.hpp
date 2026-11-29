@@ -143,7 +143,7 @@ net::awaitable<OutboundProcessResult> ExecuteOutbound(
             if (!*prepared) {
                 rejection = prepared->error();
             } else {
-                result = co_await std::visit([&](auto endpoint) {
+                app::RelayTargetAdapter adapter = std::visit([&](auto endpoint) {
                     auto& target = endpoint.get();
                     auto& control = app::RelayControlOf(target);
                     if constexpr (requires { control.SetIdleTimeout(relay_config.idle_timeout); }) {
@@ -153,10 +153,11 @@ net::awaitable<OutboundProcessResult> ExecuteOutbound(
                         control.SetWriteTimeout(relay_config.write_timeout);
                     }
                     app::ClearPhaseDeadlineIfSupported(target);
-                    return app::DoRelayLink(
-                        dialer.IoContext(), *inbound.reader, *inbound.writer, inbound.control,
-                        target, ctx, stats, relay_config, std::move(first_payload));
+                    return app::MakeRelayTargetAdapter(target);
                 }, **prepared);
+                result = co_await app::DoRelayLinkImpl(
+                    dialer.IoContext(), *inbound.reader, *inbound.writer, inbound.control,
+                    adapter, ctx, stats, relay_config, std::move(first_payload));
             }
         }
         if (rejection) {

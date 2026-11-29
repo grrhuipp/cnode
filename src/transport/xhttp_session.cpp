@@ -666,9 +666,16 @@ public:
         }
     };
 
+    struct Record;
+
+    struct Incoming {
+        std::atomic<Record*> head{nullptr};
+        std::atomic<bool> closed{false};
+    };
+
     struct Record {
         enum class State : uint8_t { Reserved, Live, Retired };
-        XHttpSessionDirectory* directory;
+        std::shared_ptr<Incoming> incoming;
         const Key* key = nullptr;
         // The downlink's Worker; null while uploads wait for the downlink.
         net::io_context* owner = nullptr;
@@ -682,7 +689,8 @@ public:
         bool activated = false;
         std::vector<std::shared_ptr<OwnerWaiter>> owner_waiters;
 
-        explicit Record(XHttpSessionDirectory& directory) : directory(&directory) {}
+        explicit Record(std::shared_ptr<Incoming> incoming) noexcept
+            : incoming(std::move(incoming)) {}
         void Retire(bool only_reserved = false) noexcept;
         bool MarkLive() noexcept {
             auto expected = State::Reserved;
@@ -755,7 +763,7 @@ public:
             return claim;
         }
         if (active_ == kMaxActive) return {};
-        auto record = std::make_shared<Record>(*this);
+        auto record = std::make_shared<Record>(incoming_);
         if (bind_owner) {
             record->owner = &current;
             record->token = token;
@@ -790,15 +798,8 @@ private:
         return pending;
     }
 
-    void Enqueue(Record& record) noexcept {
-        auto* previous = incoming_.load(std::memory_order_relaxed);
-        do { record.incoming_next = previous; }
-        while (!incoming_.compare_exchange_weak(previous, &record,
-                   std::memory_order_release, std::memory_order_relaxed));
-    }
-
     void DrainRetirements() noexcept {
-        auto* batch = incoming_.exchange(nullptr, std::memory_order_acquire);
+        auto* batch = incoming_->head.exchange(nullptr, std::memory_order_acquire);
         Record* fifo = nullptr;
         while (batch) {
             auto* next = batch->incoming_next;
@@ -806,6 +807,7 @@ private:
             fifo = batch;
             batch = next;
         }
+        bool erased = false;
         while (fifo) {
             auto* record = fifo;
             fifo = record->incoming_next;
@@ -817,6 +819,7 @@ private:
                 if (auto it = entries_.find(*record->key);
                     it != entries_.end() && it->second.get() == record) {
                     entries_.erase(it);
+                    erased = true;
                 }
                 continue;
             }
@@ -829,8 +832,10 @@ private:
                 Unlink(*oldest);
                 entries_.erase(*oldest->key);
                 --ended_;
+                erased = true;
             }
         }
+        if (erased) common::MaybeShrinkHashContainer(entries_);
     }
 
     void Unlink(Record& record) noexcept {
@@ -844,6 +849,7 @@ private:
     void shutdown() override {
         // Domains retain their coordinator until session destructors finish.
         // Coordinator shutdown therefore has no concurrent producers.
+        incoming_->closed.store(true, std::memory_order_release);
         DrainRetirements();
         entries_.clear();
         first_ = last_ = nullptr;
@@ -852,7 +858,7 @@ private:
 
     static constexpr size_t kMaxActive = 64 * 1024;
     std::unordered_map<Key, std::shared_ptr<Record>, XHttpPacketSessionKeyHash, XHttpPacketSessionKeyEq> entries_;
-    std::atomic<Record*> incoming_{nullptr};
+    std::shared_ptr<Incoming> incoming_ = std::make_shared<Incoming>();
     Record* first_ = nullptr;
     Record* last_ = nullptr;
     size_t active_ = 0;
@@ -869,7 +875,11 @@ void XHttpSessionDirectory::Record::Retire(bool only_reserved) noexcept {
     } while (!state.compare_exchange_weak(current, State::Retired,
                  std::memory_order_acq_rel, std::memory_order_acquire));
     activated = (current == State::Live);
-    directory->Enqueue(*this);
+    if (!incoming || incoming->closed.load(std::memory_order_acquire)) return;
+    auto* previous = incoming->head.load(std::memory_order_relaxed);
+    do { incoming_next = previous; }
+    while (!incoming->head.compare_exchange_weak(previous, this,
+               std::memory_order_release, std::memory_order_relaxed));
 }
 
 }  // namespace
@@ -920,7 +930,10 @@ public:
             found = sessions_.try_emplace(std::move(key)).first;
         }
         if (record && !record->MarkLive()) {
-            if (inserting) sessions_.erase(found);
+            if (inserting) {
+                sessions_.erase(found);
+                common::MaybeShrinkHashContainer(sessions_);
+            }
             return nullptr;
         }
         if (!inserting) {
@@ -955,6 +968,7 @@ public:
             auto* oldest = first_;
             Unlink(*oldest);
             sessions_.erase(*oldest->key);
+            common::MaybeShrinkHashContainer(sessions_);
             --ended_;
         }
     }
@@ -1443,7 +1457,10 @@ struct AbandonOwnerWait final : app::GroupCoordinator::ReservedOperation {
     app::GroupCoordinator* coordinator = nullptr;
     std::shared_ptr<XHttpSessionDirectory::Record> record;
     std::shared_ptr<XHttpSessionDirectory::OwnerWaiter> waiter;
-    void Invoke() noexcept { SessionDirectory(*coordinator).Abandon(*record, waiter); }
+    void Invoke() noexcept {
+        if (!coordinator || !coordinator->HasServices()) return;
+        SessionDirectory(*coordinator).Abandon(*record, waiter);
+    }
 };
 
 // Waits for the downlink of `claim` to bind its session. False when

@@ -1,6 +1,7 @@
 #include "geo/geodata.hpp"
 #include "common/byte_reader.hpp"
 #include "common/domain_name.hpp"
+#include "common/ip_address.hpp"
 
 #include <algorithm>
 #include <array>
@@ -50,11 +51,12 @@ void CidrSet::Insert(std::span<const uint8_t> network, uint8_t prefix) {
 }
 
 bool CidrSet::Match(const net::ip::address& ip) const noexcept {
-    if (ip.is_v4()) {
-        const auto bytes = ip.to_v4().to_bytes();
+    const auto normalized = common::NormalizeAddress(ip);
+    if (normalized.is_v4()) {
+        const auto bytes = normalized.to_v4().to_bytes();
         return MatchBits(v4_, bytes);
     }
-    const auto bytes = ip.to_v6().to_bytes();
+    const auto bytes = normalized.to_v6().to_bytes();
     return MatchBits(v6_, bytes);
 }
 

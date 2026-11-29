@@ -384,12 +384,16 @@ struct SsTcpSession {
     SsTcpSession(const SsTcpSession&) = delete;
     SsTcpSession(SsTcpSession&&) = delete;
 
+    struct UotState {
+        proxy::UotPacketReader reader;
+        proxy::UotPacketWriter writer;
+    };
+
     proxy::SsCipherInfo cipher_info;
     size_t& last_matched_index;
     std::variant<std::monostate, ReadTCPSessionResult, PreparedSsTcpSession> state;
     std::optional<proxy::UotVersion> uot_version;
-    std::optional<proxy::UotPacketReader> uot_reader;
-    std::optional<proxy::UotPacketWriter> uot_writer;
+    std::unique_ptr<UotState> uot;
 
     net::awaitable<tl::expected<AuthenticatedInbound, common::ErrorCode>>
     Authenticate(transport::AsyncStream& stream,
@@ -476,11 +480,13 @@ net::awaitable<InboundPrepared> SsTcpSession::Prepare(
         BindInboundRequestTarget(context.session, InboundRequestTarget{
             common::Network::UDP, std::move(request->destination),
             std::move(request->forwarded)});
-        uot_reader.emplace(prepared.request_reader, is_connect,
-            std::move(reader_destination), std::move(request->pending));
-        uot_writer.emplace(prepared.response_writer, is_connect, context.session.outbound.target);
+        uot = std::make_unique<UotState>(
+            proxy::UotPacketReader{prepared.request_reader, is_connect,
+                std::move(reader_destination), std::move(request->pending)},
+            proxy::UotPacketWriter{
+                prepared.response_writer, is_connect, context.session.outbound.target});
         routing::DispatchRequest uot_request{
-            std::move(stream), transport::Link{&*uot_reader, &*uot_writer},
+            std::move(stream), transport::Link{&uot->reader, &uot->writer},
             std::move(initial_payload)};
         // UoT connect mode carries one destination; otherwise each packet
         // names its own.

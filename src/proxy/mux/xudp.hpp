@@ -173,6 +173,7 @@ private:
     std::deque<ClientSlot> slots_;
     std::vector<uint32_t> free_slots_;
     uint64_t next_token_ = 0;
+    uint32_t next_generation_ = 0;
     // Last: destroyed first, before the maps its receiver touches.
     common::WorkerMeshEndpoint<XudpRelay, XudpRelayMessage, 256> endpoint_;
 

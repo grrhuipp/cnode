@@ -117,6 +117,8 @@ struct TcpStream::Impl {
     TcpStream& owner;
     ConnectionTimeouts<Impl> timeouts;
     common::MultiBuffer pending_data;
+    IoErrorCode pending_read_error;
+    IoErrorCode pending_write_error;
     std::uint64_t cancellation_epoch_ = 0;
     uint8_t read_drain_budget = 0;
     uint8_t flags = 0;
@@ -237,6 +239,10 @@ net::awaitable<common::MultiBuffer> TcpStream::ReadMultiBuffer() {
             TouchActivity();
             co_return pending;
         }
+        if (impl_->pending_read_error) {
+            impl_->read_drain_budget = 0;
+            throw IoSystemError(std::exchange(impl_->pending_read_error, {}));
+        }
 
         common::BufferGuard buffer{common::Buffer::New()};
         if (!buffer) {
@@ -321,7 +327,7 @@ bool TcpStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
         TouchActivity();
         return true;
     }
-    if (impl_->read_drain_budget == 0) {
+    if (impl_->pending_read_error || impl_->read_drain_budget == 0) {
         return false;
     }
     common::BufferGuard buffer{common::Buffer::New()};
@@ -346,6 +352,9 @@ bool TcpStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
         TouchActivity();
         return true;
     }
+    if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        impl_->pending_read_error = IoErrorCode(errno, io_error::get_system_category());
+    }
     impl_->read_drain_budget = 0;
     return false;
 }
@@ -354,6 +363,9 @@ bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
     impl_->SetFlag(kWriteBlockedHint, false);
     if (!CanWrite() || Cancellation().Stopped() ||
         impl_->timeouts.Stopped() || impl_->timeouts.IsPending(false)) {
+        return false;
+    }
+    if (impl_->pending_write_error) {
         return false;
     }
     const auto bytes = mb.FrontSpan();
@@ -369,6 +381,8 @@ bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
     if (sent < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             impl_->SetFlag(kWriteBlockedHint, true);
+        } else {
+            impl_->pending_write_error = IoErrorCode(errno, io_error::get_system_category());
         }
         return false;
     }
@@ -458,6 +472,7 @@ net::awaitable<void> TcpStream::WriteBuffersFrom(
 
 void TcpStream::ShutdownRead() {
     ReleasePendingData();
+    impl_->pending_read_error.clear();
     impl_->read_drain_budget = 0;
     if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
         return;
@@ -470,6 +485,7 @@ void TcpStream::ShutdownRead() {
 
 void TcpStream::ShutdownWrite() {
     impl_->SetFlag(kWriteBlockedHint, false);
+    impl_->pending_write_error.clear();
     if (!impl_->socket.is_open() || impl_->HasFlag(kWriteShutdown)) {
         return;
     }
@@ -481,6 +497,8 @@ void TcpStream::ShutdownWrite() {
 
 void TcpStream::Close() {
     ReleasePendingData();
+    impl_->pending_read_error.clear();
+    impl_->pending_write_error.clear();
     impl_->MarkCancelled();
     impl_->timeouts.Stop();
     NotifyClosed();
@@ -548,6 +566,10 @@ std::optional<TcpStream::ReceiveResult> TcpStream::ReceiveAvailable(
     if (aborted) {
         impl_->read_drain_budget = 0;
         return ReceiveResult{io_error::operation_aborted, 0};
+    }
+    if (impl_->pending_read_error) {
+        impl_->read_drain_budget = 0;
+        return ReceiveResult{std::exchange(impl_->pending_read_error, {}), 0};
     }
     for (;;) {
         const auto received = ::recv(impl_->socket.native_handle(), buffer.data(), buffer.size(),
@@ -727,7 +749,7 @@ std::optional<IoErrorCode> TcpStream::ReadableWithoutWait() noexcept {
         impl_->read_drain_budget = 0;
         return io_error::eof;
     }
-    if (impl_->pending_data.byte_size() != 0) {
+    if (impl_->pending_data.byte_size() != 0 || impl_->pending_read_error) {
         return IoErrorCode{};
     }
     return std::nullopt;
@@ -768,7 +790,7 @@ bool TcpStream::TryConsumeReadableBudget() noexcept {
         impl_->read_drain_budget = 0;
         return false;
     }
-    if (!impl_->pending_data.empty()) {
+    if (!impl_->pending_data.empty() || impl_->pending_read_error) {
         return true;
     }
     if (impl_->read_drain_budget != 0) {
@@ -793,6 +815,11 @@ std::size_t TcpStream::ReadAvailable(
     if (target.size() == 0) return 0;
     std::size_t n = ConsumePendingData(target);
     if (n == 0) {
+        if (impl_->pending_read_error) {
+            impl_->read_drain_budget = 0;
+            error = std::exchange(impl_->pending_read_error, {});
+            return 0;
+        }
         ssize_t received = 0;
         do {
             received = ::recv(
@@ -824,6 +851,10 @@ std::size_t TcpStream::WriteAvailable(
     error.clear();
     if (!CanWrite()) {
         error = io_error::broken_pipe;
+        return 0;
+    }
+    if (impl_->pending_write_error) {
+        error = std::exchange(impl_->pending_write_error, {});
         return 0;
     }
     ssize_t sent;

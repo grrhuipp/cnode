@@ -1,6 +1,7 @@
 #include "proxy/vless/vless_encryption.hpp"
 #include "proxy/blake3.hpp"
 #include "app/group_coordinator.hpp"
+#include "common/allocator.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -133,9 +134,15 @@ struct StoreKeyEqual {
 };
 
 struct StoreEntry {
-    std::shared_ptr<const VlessEncryptionConfig> config;
+    std::weak_ptr<const VlessEncryptionConfig> config;
     VlessEncryptionServerTicketStore tickets;
 };
+
+[[nodiscard]] bool SameConfigIdentity(
+    const std::weak_ptr<const VlessEncryptionConfig>& weak,
+    const std::shared_ptr<const VlessEncryptionConfig>& shared) noexcept {
+    return !weak.expired() && !weak.owner_before(shared) && !shared.owner_before(weak);
+}
 
 class TicketDirectoryService final : public net::execution_context::service {
 public:
@@ -145,8 +152,12 @@ public:
     VlessEncryptionServerTicketStore& GetOrCreate(
         std::shared_ptr<const VlessEncryptionConfig> config, std::string_view tag) {
         if (auto it = stores_.find(StoreKeyView{config.get(), tag}); it != stores_.end()) {
-            return it->second.tickets;
+            if (SameConfigIdentity(it->second.config, config)) {
+                return it->second.tickets;
+            }
+            stores_.erase(it);
         }
+        PurgeExpired();
         StoreKey key{config.get(), std::string(tag)};
         auto [it, inserted] = stores_.try_emplace(std::move(key));
         if (inserted) it->second.config = std::move(config);
@@ -154,12 +165,26 @@ public:
     }
 
     VlessEncryptionServerTicketStore* Find(
-        const VlessEncryptionConfig* config, std::string_view tag) {
-        auto it = stores_.find(StoreKeyView{config, tag});
-        return it == stores_.end() ? nullptr : &it->second.tickets;
+        const std::shared_ptr<const VlessEncryptionConfig>& config, std::string_view tag) {
+        auto it = stores_.find(StoreKeyView{config.get(), tag});
+        if (it == stores_.end()) return nullptr;
+        if (!SameConfigIdentity(it->second.config, config)) {
+            stores_.erase(it);
+            common::MaybeShrinkHashContainer(stores_, 8);
+            return nullptr;
+        }
+        return &it->second.tickets;
     }
 
 private:
+    void PurgeExpired() noexcept {
+        if (std::erase_if(stores_, [](const auto& kv) {
+                return kv.second.config.expired();
+            }) != 0) {
+            common::MaybeShrinkHashContainer(stores_, 8);
+        }
+    }
+
     void shutdown() override { stores_.clear(); }
     std::unordered_map<StoreKey, StoreEntry, StoreKeyHash, StoreKeyEqual> stores_;
 };
@@ -199,7 +224,7 @@ net::awaitable<std::optional<Resumed>> LookupVlessTicket(
         [&coordinator, config = std::move(config), tag = std::move(owned_tag),
          ticket, nfs = std::move(nfs)]() -> std::optional<Resumed> {
             auto* store = net::use_service<TicketDirectoryService>(
-                coordinator.Services()).Find(config.get(), tag);
+                coordinator.Services()).Find(config, tag);
             return store ? store->Lookup(ticket, nfs, Clock::now()) : std::nullopt;
         });
 }

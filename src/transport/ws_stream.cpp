@@ -389,14 +389,14 @@ size_t EncodeInlineMaskedWsFrame(
     uint8_t* dst,
     std::span<const uint8_t> header_bytes,
     std::span<const net::const_buffer> buffers,
-    const uint8_t (&mask)[4]) noexcept {
+    std::span<const uint8_t, 4> mask) noexcept {
     std::memcpy(dst, header_bytes.data(), header_bytes.size());
     size_t write_pos = header_bytes.size();
     size_t offset = 0;
     for (const auto& buffer : buffers) {
         if (buffer.size() == 0) continue;
         std::memcpy(dst + write_pos, buffer.data(), buffer.size());
-        MaskData(dst + write_pos, buffer.size(), mask, offset);
+        MaskData(dst + write_pos, buffer.size(), mask.data(), offset);
         write_pos += buffer.size();
         offset += buffer.size();
     }
@@ -404,6 +404,17 @@ size_t EncodeInlineMaskedWsFrame(
 }
 
 }  // namespace
+
+[[gnu::noinline]] net::awaitable<void> BaseWsStream::WriteInlineMaskedFrame(
+    std::span<const uint8_t> header,
+    std::span<const net::const_buffer> buffers,
+    std::span<const uint8_t, 4> mask) {
+    std::array<uint8_t, kInlineWsClientFrameCapacity> inline_frame;
+    const size_t frame_len = EncodeInlineMaskedWsFrame(
+        inline_frame.data(), header, buffers, mask);
+    const net::const_buffer output(inline_frame.data(), frame_len);
+    co_await inner_->WriteBuffers({&output, 1});
+}
 
 net::awaitable<void> BaseWsStream::WriteDataFrame(
     std::span<const net::const_buffer> buffers, size_t size) {
@@ -426,14 +437,10 @@ net::awaitable<void> BaseWsStream::WriteDataFrame(
             co_await inner_->WriteBuffers(output.Span());
         } else {
             if (header.size + size <= kInlineWsClientFrameCapacity) {
-                std::array<uint8_t, kInlineWsClientFrameCapacity> inline_frame;
-                const size_t frame_len = EncodeInlineMaskedWsFrame(
-                    inline_frame.data(),
+                co_await WriteInlineMaskedFrame(
                     std::span<const uint8_t>(header.bytes.data(), header.size),
                     buffers,
                     mask);
-                const net::const_buffer output(inline_frame.data(), frame_len);
-                co_await inner_->WriteBuffers({&output, 1});
             } else {
                 common::BufferGuard scratch{common::Buffer::New()};
                 if (!scratch) throw std::bad_alloc();
@@ -571,21 +578,21 @@ void BaseWsStream::ShutdownRead() {
 }
 
 void BaseWsStream::Close() {
-    NotifyClosed();
-    write_gate_.Cancel();
     if (closed_) return;
     closed_ = true;
     close_requested_ = true;
+    NotifyClosed();
+    write_gate_.Cancel();
     pending_data_.clear();
     inner_->Close();
 }
 
 void BaseWsStream::CloseAbortive() {
-    NotifyClosed();
-    write_gate_.Cancel();
     if (closed_) return;
     closed_ = true;
     close_requested_ = true;
+    NotifyClosed();
+    write_gate_.Cancel();
     pending_data_.clear();
     inner_->CloseAbortive();
 }

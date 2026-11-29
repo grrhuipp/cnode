@@ -198,7 +198,7 @@ private:
     };
 
     void WakeReader() noexcept {
-        (void)read_signal_.try_send(IoErrorCode{});
+        common::TrySendNoexcept(read_signal_);
     }
 
     common::SignalChannel read_signal_;
@@ -350,22 +350,27 @@ public:
     // its own copy of the target in its context.
     void FinishFlow(const std::shared_ptr<UdpRouteFlow>& flow) noexcept {
         auto& target = *const_cast<UdpTargetState*>(flow->key.target);
+        bool erased_alias = false;
         for (const auto& cid : flow->aliases) {
             auto found = aliases_.find(QuicAliasKey{&target, cid});
             if (found == aliases_.end() || --found->second.claims != 0) continue;
             aliases_.erase(found);
+            erased_alias = true;
             --target.references;
         }
+        if (erased_alias) common::MaybeShrinkHashContainer(aliases_);
         flow->aliases.clear();
         if (auto found = flows_.find(flow->key);
             found != flows_.end() && found->second.get() == flow.get()) {
             flows_.erase(found);
+            common::MaybeShrinkHashContainer(flows_);
             --target.references;
         }
         ReleaseTargetIfUnused(target);
     }
 
     void FinishInputs() noexcept {
+        input_finished_ = true;
         for (auto& [key, flow] : flows_) {
             (void)key;
             flow->FinishInput();
@@ -421,6 +426,10 @@ public:
         RecordResult(child);
         FinishFlow(flow);
         if (end_link) {
+            if (input_finished_) {
+                Fail(child.error);
+                return;
+            }
             const auto self = shared_from_this();
             try {
                 // A datagram read meanwhile may have started another flow,
@@ -429,8 +438,7 @@ public:
                     if (self->active_ && self->flows_.empty()) self->Fail(error);
                 });
             } catch (...) {
-                failed_ = common::ErrorCode::RESOURCE_EXHAUSTED;
-                write_gate_.Cancel();
+                Fail(common::ErrorCode::RESOURCE_EXHAUSTED);
             }
         }
     }
@@ -461,7 +469,7 @@ public:
         private:
             void OnCancellation(common::Cancellation) noexcept override {
                 cancelled = true;
-                (void)signal.try_send(IoErrorCode{});
+                common::TrySendNoexcept(signal);
             }
         } watch{room_signal_};
         if (parent_.reader) watch.Resubscribe(parent_.reader->Cancellation());
@@ -469,7 +477,7 @@ public:
         auto [error] = co_await room_signal_.async_receive(net::as_tuple(net::use_awaitable));
         co_return !error && !watch.cancelled && failed_ == common::ErrorCode::OK;
     }
-    void WakeRoomWaiter() noexcept { (void)room_signal_.try_send(IoErrorCode{}); }
+    void WakeRoomWaiter() noexcept { common::TrySendNoexcept(room_signal_); }
 
     void Reject(
         const common::TargetAddress& target,
@@ -629,6 +637,7 @@ private:
     size_t total_queued_bytes_ = 0;
     uint32_t cid_lengths_ = 0;
     bool active_ = true;
+    bool input_finished_ = false;
     common::ErrorCode failed_ = common::ErrorCode::OK;
 };
 
@@ -881,7 +890,9 @@ net::awaitable<void> DispatchUdpFlows(
 
     if (failure) std::rethrow_exception(failure);
     result = state->Aggregate();
-    result.error = cancellation_reason;
+    result.error = cancellation_reason != common::ErrorCode::OK
+        ? cancellation_reason
+        : state->Failure();
     co_return;
 }
 

@@ -40,6 +40,7 @@ public:
     void ConsumeStream(int64_t stream_id, size_t bytes) noexcept;
     void ShutdownStreamWrite(int64_t stream_id) noexcept;
     void CancelStream(int64_t stream_id) noexcept;
+    void WakeConnectionOutputWaiters() noexcept;
     [[nodiscard]] HysteriaUdpSend SendUdpMessage(uint32_t session_id, const common::TargetAddress& target,
                                                  std::span<const uint8_t> payload);
     // `session` waits for the datagram queue to drain; woken once it does.
@@ -66,6 +67,7 @@ private:
         uint32_t output_offset = 0;
         StreamRecord* output_previous = nullptr;
         StreamRecord* output_next = nullptr;
+        uint32_t pending_output_bytes = 0;
         bool fin_pending = false;
         bool flow_blocked = false;
         bool raw = false;
@@ -93,6 +95,9 @@ private:
         std::unordered_map<int64_t, StreamRecord> streams;
         StreamRecord* next_output_stream = nullptr;
         size_t unsent_stream_bytes = 0;
+        size_t total_queued_output_bytes = 0;
+        common::RingDeque<int64_t> output_waiters;
+        bool wake_output_waiters = false;
         std::unordered_map<int64_t, H3Request> h3_requests;
         common::RingDeque<std::vector<uint8_t>> datagrams;
         std::unordered_map<uint32_t, UdpSessionStream*> udp_sessions;
@@ -198,6 +203,9 @@ private:
         }
         return 0;
     }
+    static int ReceiveCryptoData(ngtcp2_conn*, ngtcp2_encryption_level, uint64_t,
+        const uint8_t*, size_t, void*);
+    static int HandshakeCompleted(ngtcp2_conn*, void*);
     static int ReceiveTxKey(ngtcp2_conn*, ngtcp2_encryption_level, void*);
     static int ReceiveDatagram(ngtcp2_conn*, uint32_t, const uint8_t*, size_t, void*);
     static int PathValidated(ngtcp2_conn*, uint32_t, const ngtcp2_path*, const ngtcp2_path*,
@@ -207,8 +215,8 @@ private:
     common::AwaitableTaskGroup* tasks_ = nullptr;
     common::SignalChannel closed_signal_;
     std::optional<Core> core_;
-    common::Context base_context_;
-    common::SignalChannel physical_ready_;
+    std::shared_ptr<common::Context> base_context_;
+    std::unique_ptr<common::SignalChannel> physical_ready_;
     app::ConnectionLimiter::Reservation physical_reservation_;
     std::optional<app::UserOnlineSessionGuard> online_session_;
     std::shared_ptr<InboundTransportStreamHandler> stream_sink_;

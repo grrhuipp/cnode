@@ -29,13 +29,18 @@ struct transport::TimeoutScheduler::Impl {
         }
         return fd;
     }
-    explicit Impl(net::io_context& context) : context(context), timer(context, CreateTimerFd()) {
-        heap.reserve(1024);
+    explicit Impl(net::io_context& context) : context(context), timer(context) {
+        struct FdGuard {
+            int fd = -1;
+            ~FdGuard() noexcept {
+                if (fd >= 0) ::close(fd);
+            }
+        } guard{CreateTimerFd()};
+        timer.assign(guard.fd);
+        guard.fd = -1;
     }
 #else
-    explicit Impl(net::io_context& context) : context(context), timer(context) {
-        heap.reserve(1024);
-    }
+    explicit Impl(net::io_context& context) : context(context), timer(context) {}
 #endif
 
     net::io_context& context;
@@ -95,6 +100,9 @@ struct transport::TimeoutScheduler::Impl {
         if (index != heap.size()) {
             Place(index, last);
             Repair(index);
+        }
+        if (heap.empty() && heap.capacity() > 64) {
+            std::vector<transport::TimeoutEvent*>{}.swap(heap);
         }
     }
     void Reserve(std::size_t count) {

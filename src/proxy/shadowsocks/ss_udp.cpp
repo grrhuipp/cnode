@@ -210,7 +210,7 @@ struct PlaintextScratch {
 
     ~PlaintextScratch() noexcept {
         if (pooled) {
-            OPENSSL_cleanse(pooled->Tail().data(), len);
+            OPENSSL_cleanse(pooled->data, std::min(len, pooled->capacity));
         }
     }
 
@@ -240,12 +240,12 @@ struct PlaintextScratch {
         if (!pooled || offset > len) {
             return false;
         }
+        pooled->SetUDP(target);
         if (offset != 0) {
             OPENSSL_cleanse(pooled->Tail().data(), offset);
         }
         pooled->Produce(len);
         pooled->Advance(offset);
-        pooled->SetUDP(target);
         out = common::MultiBuffer{std::move(pooled)};
         len = 0;
         return true;

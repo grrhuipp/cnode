@@ -512,7 +512,7 @@ SendVlessHandshake(
     std::chrono::seconds handshake_timeout,
     proxy::BufferedStreamReader& protocol_reader,
     transport::MultiBufferWriter& protocol_writer,
-    std::optional<::proxy::VlessEncryptedIo>& encrypted_io,
+    std::unique_ptr<::proxy::VlessEncryptedIo>& encrypted_io,
     const transport::OutboundDialer& dialer,
     const common::Context& ctx) {
     auto* active_reader = &protocol_reader;
@@ -542,7 +542,7 @@ SendVlessHandshake(
                 }
                 co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
             }
-            encrypted_io.emplace(
+            encrypted_io = std::make_unique<::proxy::VlessEncryptedIo>(
                 protocol_reader, protocol_writer, std::move(*runtime));
             active_reader = &encrypted_io->plain_reader;
             active_writer = &encrypted_io->writer;
@@ -590,7 +590,7 @@ struct VlessOutboundHandler::Session final : OutboundSession {
     std::unique_ptr<transport::AsyncStream> stream;
     VlessClientTicketLease tickets;
     std::optional<proxy::BufferedStreamReader> protocol_reader;
-    std::optional<proxy::VlessEncryptedIo> encrypted_io;
+    std::unique_ptr<proxy::VlessEncryptedIo> encrypted_io;
     proxy::VisionTrafficState traffic;
     std::optional<proxy::VisionReader> vision_reader;
     std::optional<proxy::VisionWriter> vision_writer;

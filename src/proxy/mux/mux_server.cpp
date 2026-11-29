@@ -1023,6 +1023,84 @@ private:
         }
         return header_len;
     }
+    [[gnu::noinline]] size_t PrepareRejectedNewFrame(
+        bool duplicate_sid,
+        bool is_udp,
+        common::FrameHeader& hdr) {
+        common::Context rejected_ctx;
+        rejected_ctx.InitSubstreamFrom(parent_ctx);
+        proxy::BindInboundRequestTarget(
+            rejected_ctx,
+            proxy::InboundRequestTarget{
+                is_udp ? common::Network::UDP : common::Network::TCP,
+                std::move(hdr.target),
+                std::move(hdr.forwarded)});
+        LOG_CONN_DEBUG(rejected_ctx,
+            "refused NEW sid={} active={}",
+            hdr.session_id, sub_sessions.size());
+        LOG_ACCESS(common::FormatAccessLog(rejected_ctx, common::AccessStatus::Rejected,
+            duplicate_sid ? "duplicate stream ID" : "concurrent stream limit"));
+        return common::EncodeEndTo(
+            std::span<uint8_t>(write_frame_).first<6>(), hdr.session_id, true);
+    }
+    [[gnu::noinline]] void StartSubSession(
+        common::AwaitableTaskGroup& tasks,
+        bool is_udp,
+        common::FrameHeader& hdr,
+        common::MultiBuffer&& frame_payload) {
+        const uint16_t sid = hdr.session_id;
+        std::unique_ptr<MuxSubSession> sub_state;
+        if (is_udp) {
+            LOG_CONN_DEBUG(parent_ctx,
+                "new UDP sid={} target={} data={}B",
+                sid, hdr.target, hdr.data_len);
+            sub_state = std::make_unique<UdpSubState>(
+                io_context,
+                sid,
+                reply_queue,
+                hdr.target);
+        } else {
+            LOG_CONN_DEBUG(parent_ctx, "new TCP sid={} -> {}",
+                sid, hdr.target);
+            sub_state = std::make_unique<TcpSubState>(
+                io_context, sid, reply_queue);
+        }
+        sub_state->ctx.InitSubstreamFrom(parent_ctx);
+        proxy::BindInboundRequestTarget(
+            sub_state->ctx,
+            proxy::InboundRequestTarget{
+                is_udp ? common::Network::UDP : common::Network::TCP,
+                std::move(hdr.target),
+                std::move(hdr.forwarded)});
+        if (hdr.has_data) {
+            sub_state->PushClientFramePayload(
+                std::move(frame_payload), hdr.data_len);
+        }
+
+        auto [insert_it, inserted] = sub_sessions.try_emplace(
+            sid, std::move(sub_state));
+        (void)inserted;
+        MuxSubSession* sub_ptr = insert_it->second.get();
+
+        // 计数仅用于正常 EOF 排空；任务组持有并 join 真正的完成回调。
+        try {
+            tasks.Spawn(RunSubDispatch(
+                    io_context,
+                    dispatcher,
+                    policy,
+                    environment,
+                    sub_ptr,
+                    stats,
+                    timeouts,
+                    SubLoopLease{reply_queue},
+                    is_udp ? hdr.global_id : std::nullopt));
+        } catch (...) {
+            sub_ptr->Cancel();
+            sub_ptr->MarkDispatchDone();
+            result.error = common::ErrorCode::RESOURCE_EXHAUSTED;
+            running = false;
+        }
+    }
     net::awaitable<void> ProcessFrames(common::AwaitableTaskGroup& tasks) {
         try {
             LOG_CONN_DEBUG(parent_ctx, "starting mux relay");
@@ -1208,79 +1286,15 @@ private:
                     const bool duplicate_sid = sub_sessions.contains(hdr.session_id);
                     if (duplicate_sid ||
                         sub_sessions.size() >= kMaxConcurrentSubSessions) {
-                        common::Context rejected_ctx;
-                        rejected_ctx.InitSubstreamFrom(parent_ctx);
-                        proxy::BindInboundRequestTarget(
-                            rejected_ctx,
-                            proxy::InboundRequestTarget{
-                                is_udp ? common::Network::UDP : common::Network::TCP,
-                                std::move(hdr.target),
-                                std::move(hdr.forwarded)});
-                        LOG_CONN_DEBUG(rejected_ctx,
-                            "refused NEW sid={} active={}",
-                            hdr.session_id, sub_sessions.size());
-                        LOG_ACCESS(common::FormatAccessLog(rejected_ctx, common::AccessStatus::Rejected,
-                            duplicate_sid ? "duplicate stream ID" : "concurrent stream limit"));
-                        const size_t header_len = common::EncodeEndTo(
-                            std::span<uint8_t>(write_frame_).first<6>(), hdr.session_id, true);
+                        const size_t header_len = PrepareRejectedNewFrame(
+                            duplicate_sid, is_udp, hdr);
                         if (!co_await WriteFrameToClient(
                                 std::span<const uint8_t>(write_frame_.data(), header_len))) {
                             running = false;
                         }
                         break;
                     }
-                    const uint16_t sid = hdr.session_id;
-                    std::unique_ptr<MuxSubSession> sub_state;
-                    if (is_udp) {
-                        LOG_CONN_DEBUG(parent_ctx,
-                            "new UDP sid={} target={} data={}B",
-                            sid, hdr.target, hdr.data_len);
-                        sub_state = std::make_unique<UdpSubState>(
-                            io_context,
-                            sid,
-                            reply_queue,
-                            hdr.target);
-                    } else {
-                        LOG_CONN_DEBUG(parent_ctx, "new TCP sid={} -> {}",
-                            sid, hdr.target);
-                        sub_state = std::make_unique<TcpSubState>(
-                            io_context, sid, reply_queue);
-                    }
-                    sub_state->ctx.InitSubstreamFrom(parent_ctx);
-                    proxy::BindInboundRequestTarget(
-                        sub_state->ctx,
-                        proxy::InboundRequestTarget{
-                            is_udp ? common::Network::UDP : common::Network::TCP,
-                            std::move(hdr.target),
-                            std::move(hdr.forwarded)});
-                    if (hdr.has_data) {
-                        sub_state->PushClientFramePayload(
-                            std::move(frame_payload), hdr.data_len);
-                    }
-
-                    auto [insert_it, inserted] = sub_sessions.try_emplace(
-                        sid, std::move(sub_state));
-                    (void)inserted;
-                    MuxSubSession* sub_ptr = insert_it->second.get();
-
-                    // 计数仅用于正常 EOF 排空；任务组持有并 join 真正的完成回调。
-                    try {
-                        tasks.Spawn(RunSubDispatch(
-                                io_context,
-                                dispatcher,
-                                policy,
-                                environment,
-                                sub_ptr,
-                                stats,
-                                timeouts,
-                                SubLoopLease{reply_queue},
-                                is_udp ? hdr.global_id : std::nullopt));
-                    } catch (...) {
-                        sub_ptr->Cancel();
-                        sub_ptr->MarkDispatchDone();
-                        result.error = common::ErrorCode::RESOURCE_EXHAUSTED;
-                        running = false;
-                    }
+                    StartSubSession(tasks, is_udp, hdr, std::move(frame_payload));
                     break;
                 }
 

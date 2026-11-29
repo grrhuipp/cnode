@@ -190,4 +190,29 @@ TEST(TcpRead, TryReadMultiBufferDrainsBudgetBoundedBySingleBufferThroughEof) {
     EXPECT_EQ(common::test_buffers_live, 0u);
     EXPECT_LE(common::test_buffers_peak, 1u);
 }
+
+TEST(TcpRead, TryReadMultiBufferPreservesResetErrorAcrossFallbackRead) {
+    ReadFixture fixture;
+    const auto payload = Payload(common::Buffer::kSize);
+    fixture.Preload(payload);
+    fixture.Start();
+    auto exercise = [&]() -> net::awaitable<void> {
+        auto first = co_await fixture.stream->ReadMultiBuffer();
+        EXPECT_EQ(first.byte_size(), common::Buffer::kSize);
+        fixture.peer.set_option(net::socket_base::linger(true, 0));
+        fixture.peer.close();
+        common::MultiBuffer empty;
+        EXPECT_FALSE(fixture.stream->TryReadMultiBuffer(empty));
+        EXPECT_TRUE(empty.empty());
+        (void)co_await fixture.stream->ReadMultiBuffer();
+    };
+    auto reading = net::co_spawn(fixture.io, exercise(), net::use_future);
+    try {
+        fixture.Finish(std::move(reading));
+        FAIL() << "reset captured during TryReadMultiBuffer was reported as clean EOF";
+    } catch (const IoSystemError& error) {
+        EXPECT_EQ(error.code(), io_error::connection_reset);
+    }
+    EXPECT_EQ(common::test_buffers_live, 0u);
+}
 } // namespace

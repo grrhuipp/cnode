@@ -621,8 +621,8 @@ private:
         UdpResourceBudget::PayloadReservation reservation;
     };
 
-    void WakeReader() {
-        (void)reader_signal_.try_send(IoErrorCode{});
+    void WakeReader() noexcept {
+        common::TrySendNoexcept(reader_signal_);
     }
     void CloseWithError(common::ErrorCode error) noexcept;
 

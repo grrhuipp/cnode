@@ -345,7 +345,14 @@ private:
     };
 
     void NotifyJoined() noexcept {
-        if (stopping_ && active_ == 0) joined_.close();
+        if (stopping_ && active_ == 0) {
+            try { joined_.close(); }
+            catch (const std::exception& error) {
+                common::FailRuntime("dns-upstream-join", error.what());
+            } catch (...) {
+                common::FailRuntime("dns-upstream-join", "unknown completion failure");
+            }
+        }
     }
 
     template <typename Socket>
@@ -604,7 +611,12 @@ public:
         for (const auto& [domain, pending] : table_) {
             pending->result.emplace();
             pending->result->error = common::ErrorCode::CANCELLED;
-            pending->completion.close();
+            try { pending->completion.close(); }
+            catch (const std::exception& error) {
+                common::FailRuntime("dns-inflight-stop", error.what());
+            } catch (...) {
+                common::FailRuntime("dns-inflight-stop", "unknown completion failure");
+            }
         }
         tasks_.Cancel();
     }

@@ -22,8 +22,8 @@ using udp = net::ip::udp;
 using IoErrorCode = std::error_code;
 using IoSystemError = std::system_error;
 
-// asio's default channel traits store queued values in std::deque; RingDeque
-// keeps an idle channel at zero bytes and returns storage once drained.
+// asio's default channel traits store queued values in std::deque; using RingDeque
+// releases heap capacity back to mimalloc when the overflow queue drains.
 namespace common {
 
 template <typename... Signatures>
@@ -67,6 +67,14 @@ using SignalChannel = net::experimental::basic_channel<
     net::any_io_executor,
     ChannelTraits<>,
     void(IoErrorCode)>;
+
+inline void TrySendNoexcept(SignalChannel& channel, IoErrorCode ec = {}) noexcept {
+    try { (void)channel.try_send(ec); } catch (...) {}
+}
+
+inline void CloseNoexcept(SignalChannel& channel) noexcept {
+    try { channel.close(); } catch (...) {}
+}
 
 
 // 读到 EOF 时区分对端关闭与本端取消：调用协程已被取消则抛出 operation_aborted。

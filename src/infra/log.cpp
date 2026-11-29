@@ -677,11 +677,11 @@ public:
     }
 
     void Stop() {
-        accepting_.store(false, std::memory_order_release);
-        auto producers = producers_.load(std::memory_order_acquire);
+        accepting_.store(false, std::memory_order_seq_cst);
+        auto producers = producers_.load(std::memory_order_seq_cst);
         while (producers != 0) {
-            producers_.wait(producers, std::memory_order_acquire);
-            producers = producers_.load(std::memory_order_acquire);
+            producers_.wait(producers, std::memory_order_seq_cst);
+            producers = producers_.load(std::memory_order_seq_cst);
         }
         running_.store(false, std::memory_order_release);
         wakeup_.signal();
@@ -697,14 +697,14 @@ public:
     void Enqueue(std::string line, bool error) {
         line.push_back('\n');
         {
-            producers_.fetch_add(1, std::memory_order_acq_rel);
+            producers_.fetch_add(1, std::memory_order_seq_cst);
             struct ReleaseProducer {
                 std::atomic<size_t>& count;
                 ~ReleaseProducer() {
                     if (count.fetch_sub(1, std::memory_order_acq_rel) == 1) count.notify_all();
                 }
             } release{producers_};
-            if (accepting_.load(std::memory_order_acquire)) {
+            if (accepting_.load(std::memory_order_seq_cst)) {
                 if (line.size() > kMaxRecordBytes) {
                     dropped_.fetch_add(1, std::memory_order_relaxed);
                     wakeup_.signal();
@@ -954,11 +954,11 @@ public:
     }
 
     void Stop() {
-        accepting_.store(false, std::memory_order_release);
-        auto producers = producers_.load(std::memory_order_acquire);
+        accepting_.store(false, std::memory_order_seq_cst);
+        auto producers = producers_.load(std::memory_order_seq_cst);
         while (producers != 0) {
-            producers_.wait(producers, std::memory_order_acquire);
-            producers = producers_.load(std::memory_order_acquire);
+            producers_.wait(producers, std::memory_order_seq_cst);
+            producers = producers_.load(std::memory_order_seq_cst);
         }
         if (running_.exchange(false, std::memory_order_acq_rel)) {
             writer_wakeup_.signal();
@@ -974,14 +974,14 @@ public:
     }
 
     void Enqueue(LogRecord record) {
-        producers_.fetch_add(1, std::memory_order_acq_rel);
+        producers_.fetch_add(1, std::memory_order_seq_cst);
         struct ReleaseProducer {
             std::atomic<size_t>& count;
             ~ReleaseProducer() {
                 if (count.fetch_sub(1, std::memory_order_acq_rel) == 1) count.notify_all();
             }
         } release{producers_};
-        if (!accepting_.load(std::memory_order_acquire)) return;
+        if (!accepting_.load(std::memory_order_seq_cst)) return;
 
         if (pending_.fetch_add(1, std::memory_order_acq_rel) >= kAsyncLogQueueCapacity ||
             !queue_.enqueue(std::move(record))) {

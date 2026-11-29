@@ -46,6 +46,7 @@ public:
         });
     }
     [[nodiscard]] net::io_context& Reactor() noexcept { return reactor_; }
+    [[nodiscard]] bool HasServices() const noexcept { return services_ != nullptr; }
     [[nodiscard]] net::execution_context& Services() noexcept { return *services_; }
     void CloseAdmission() noexcept { mailbox_.CloseAdmission(); }
     net::awaitable<void> AsyncJoin();

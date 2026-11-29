@@ -4,6 +4,7 @@
 #include "common/scoped_cleanse.hpp"
 #include "infra/log.hpp"
 
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
@@ -221,7 +222,11 @@ BuildVlessEncryptionClientNfsHello(
     if (!RandomBytes(hello.iv)) {
         return std::nullopt;
     }
-    hello.bytes.resize(hello.iv.size() + *relays_length);
+    try {
+        hello.bytes.resize(hello.iv.size() + *relays_length);
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    }
     std::copy(hello.iv.begin(), hello.iv.end(), hello.bytes.begin());
 
     std::optional<VlessEncryptionCtr> last_ctr;
@@ -360,7 +365,7 @@ OpenVlessEncryptionClientNfsHello(
         }
         std::array<uint8_t, kHashSize> expected_hash;
         Blake3Digest(config.server_keys[i + 1].public_key, expected_hash);
-        if (!std::ranges::equal(expected_hash, relays.first(kHashSize))) {
+        if (CRYPTO_memcmp(expected_hash.data(), relays.data(), kHashSize) != 0) {
             return std::nullopt;
         }
         relays = relays.subspan(kHashSize);
@@ -566,7 +571,12 @@ std::optional<std::vector<uint8_t>> BuildVlessEncryptionPadding(
     common::StoreU16BE(
         encoded_length.data(), static_cast<uint16_t>(encrypted_body_length));
 
-    std::vector<uint8_t> out(*padding_length);
+    std::vector<uint8_t> out;
+    try {
+        out.resize(*padding_length, 0);
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    }
     auto sealed_length = aead.Seal(
         encoded_length,
         {},

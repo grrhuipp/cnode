@@ -100,41 +100,27 @@ struct InboundHandler::AcceptedStreamRequest {
 
 struct InboundHandler::LogicalStreamRequest {
     std::unique_ptr<transport::AsyncStream> stream;
-    common::Context& context;
+    const common::Context& context;
     transport::InboundTransportMetadata metadata;
 };
 
 class InboundHandler::LogicalTransportStreamSink final
     : public transport::InboundTransportStreamHandler {
 public:
-    // HTTP/2-family transports authenticate per stream in the protocol, so
-    // their children start anonymous; a transport that authenticated the
-    // session (Hysteria) passes its bound identity to every child.
     LogicalTransportStreamSink(std::shared_ptr<InboundHandler> handler,
                                net::io_context& io_context,
                                routing::Dispatcher& dispatcher,
                                app::StatsShard& stats,
                                app::RequestLoadState& request_load,
                                const infra::TimeoutsConfig& timeouts,
-                               const common::Context& base_ctx,
-                               bool authenticated,
-                               std::shared_ptr<app::ConnectionLimiter::Family> family)
+                               std::shared_ptr<const common::Context> base_ctx)
         : handler_(std::move(handler))
         , io_context_(io_context)
         , dispatcher_(dispatcher)
         , stats_(stats)
         , request_load_(request_load)
-        , timeouts_(timeouts) {
-        // TCP 与 Hysteria 的 base_ctx 已携带本监听器的 accounting_key；
-        // 子流经 InitSubstreamFrom 继承 connection_family 作为逻辑准入的物理族。
-        base_ctx_.InitSubstreamFrom(base_ctx);
-        base_ctx_.conn_id = base_ctx.conn_id;
-        base_ctx_.inbound.connection_family = std::move(family);
-        if (!authenticated) {
-            base_ctx_.inbound.user_id = 0;
-            base_ctx_.inbound.user_email.clear();
-        }
-    }
+        , timeouts_(timeouts)
+        , base_ctx_(std::move(base_ctx)) {}
     void OnInboundTransportReady(transport::AsyncStream& stream) override {
         if (stream.ConsumePhaseDeadline()) {
             throw transport::LinkError(common::ErrorCode::TIMEOUT);
@@ -153,7 +139,7 @@ public:
         transport::InboundTransportMetadata metadata) override {
         return handler_->ProcessStream(
             io_context_, dispatcher_, stats_, request_load_, timeouts_,
-            LogicalStreamRequest{std::move(stream), base_ctx_, std::move(metadata)},
+            LogicalStreamRequest{std::move(stream), *base_ctx_, std::move(metadata)},
             nullptr);
     }
 
@@ -164,7 +150,7 @@ private:
     app::StatsShard& stats_;
     app::RequestLoadState& request_load_;
     infra::TimeoutsConfig timeouts_;
-    common::Context base_ctx_;
+    std::shared_ptr<const common::Context> base_ctx_;
 };
 
 InboundHandler::InboundHandler(app::ReceiverSettings receiver, std::unique_ptr<proxy::Inbound> proxy,
@@ -186,11 +172,10 @@ std::shared_ptr<transport::InboundTransportStreamHandler> InboundHandler::NewAut
     app::StatsShard& stats,
     app::RequestLoadState& request_load,
     const infra::TimeoutsConfig& timeouts,
-    const common::Context& session_ctx,
-    std::shared_ptr<app::ConnectionLimiter::Family> family) {
+    std::shared_ptr<const common::Context> session_ctx) {
     return std::make_shared<LogicalTransportStreamSink>(
         shared_from_this(), io_context, dispatcher, stats, request_load, timeouts,
-        session_ctx, true, std::move(family));
+        std::move(session_ctx));
 }
 
 struct InboundHandler::AcceptedTcpTransport {
@@ -322,6 +307,12 @@ InboundHandler::PrepareAcceptedTCP(
     if (listener.stream_settings.IsGrpc() ||
         listener.stream_settings.IsHttp() ||
         listener.stream_settings.IsXHttp()) {
+        auto child_ctx = std::make_shared<common::Context>();
+        child_ctx->InitSubstreamFrom(ctx);
+        child_ctx->conn_id = ctx.conn_id;
+        child_ctx->inbound.connection_family = connection_limit.FamilyLease();
+        child_ctx->inbound.user_id = 0;
+        child_ctx->inbound.user_email.clear();
         logical_stream_handler = std::make_shared<LogicalTransportStreamSink>(
             shared_from_this(),
             io_context,
@@ -329,9 +320,7 @@ InboundHandler::PrepareAcceptedTCP(
             stats,
             request_load,
             timeouts,
-            ctx,
-            false,
-            connection_limit.FamilyLease());
+            std::move(child_ctx));
     }
     // The physical reservation above stays held while a REALITY fallback runs
     // inside the transport build.
@@ -418,7 +407,7 @@ net::awaitable<void> InboundHandler::ProcessStream(
     // Physical requests borrow their caller's context; only logical requests
     // construct a child in this frame, with no move after it becomes visible.
     std::conditional_t<logical, common::Context, std::monostate> child_context;
-    common::Context* context = &request.context;
+    const common::Context* context = nullptr;
     if constexpr (logical) {
         child_context.InitSubstreamFrom(request.context);
         ApplyHttpRealIp(child_context, request.metadata.real_ip);
@@ -428,8 +417,10 @@ net::awaitable<void> InboundHandler::ProcessStream(
         }
         request.metadata = {};
         context = &child_context;
+    } else {
+        context = &request.context;
     }
-    auto& ctx = *context;
+    auto& ctx = const_cast<common::Context&>(*context);
 
     std::conditional_t<logical, proxy::InboundSubstreamAdmission,
                        app::ConnectionStatsScope> accounting(stats);

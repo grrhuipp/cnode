@@ -202,21 +202,9 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
     StatsShard& stats,
     const RelayConfig& config,
     common::MultiBufferBatch initial_payload);
-// A null client control denotes split/logical input. It changes only the
-// available transport controls, never EOF, error, accounting or join semantics.
-// The reader cancellation source and the joined watchdog cover this case too.
 template <typename TargetEndpoint>
-net::awaitable<RelayResult> DoRelayLink(
-    net::io_context& io_context,
-    transport::MultiBufferReader& client_reader,
-    transport::MultiBufferWriter& client_writer,
-    transport::AsyncStream* client_control,
-    TargetEndpoint& target,
-    common::Context& ctx,
-    StatsShard& stats,
-    const RelayConfig& config = RelayConfig{},
-    common::MultiBufferBatch initial_payload = {}) {
-    RelayTargetAdapter adapter{
+RelayTargetAdapter MakeRelayTargetAdapter(TargetEndpoint& target) noexcept {
+    return RelayTargetAdapter{
         .target = std::addressof(target),
         .cancellation = std::addressof(target.Cancellation()),
         .read = +[](void* p) -> net::awaitable<common::MultiBuffer> {
@@ -270,9 +258,25 @@ net::awaitable<RelayResult> DoRelayLink(
             CloseAbortiveIfSupported(*static_cast<TargetEndpoint*>(p));
         },
     };
+}
+
+// A null client control denotes split/logical input. It changes only the
+// available transport controls, never EOF, error, accounting or join semantics.
+// The reader cancellation source and the joined watchdog cover this case too.
+template <typename TargetEndpoint>
+net::awaitable<RelayResult> DoRelayLink(
+    net::io_context& io_context,
+    transport::MultiBufferReader& client_reader,
+    transport::MultiBufferWriter& client_writer,
+    transport::AsyncStream* client_control,
+    TargetEndpoint& target,
+    common::Context& ctx,
+    StatsShard& stats,
+    const RelayConfig& config = RelayConfig{},
+    common::MultiBufferBatch initial_payload = {}) {
     return DoRelayLinkImpl(
         io_context, client_reader, client_writer, client_control,
-        adapter, ctx, stats, config, std::move(initial_payload));
+        MakeRelayTargetAdapter(target), ctx, stats, config, std::move(initial_payload));
 }
 
 }  // namespace app

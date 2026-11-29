@@ -130,7 +130,7 @@ net::awaitable<DnsResult> DNSWorker::Impl::ResolveOwned(std::string owned_domain
     if (const auto address = common::ParseLiteral(domain)) {
         DnsResult result;
         result.addresses.reserve(1);
-        result.addresses.push_back(*address);
+        result.addresses.push_back(common::NormalizeAddress(*address));
         co_return result;
     }
     if (!common::IsValidDnsHostname(
@@ -385,6 +385,7 @@ DnsResult DNSWorker::Impl::ParseResponse(std::span<const uint8_t> response, bool
     for (;;) {
         pos = answers_begin;
         const size_t chain_before = chain_size;
+        bool skipped_address = false;
         for (uint16_t i = 0; i < ancount; ++i) {
             if (!ReadWireName(response, pos, owner) || pos + 10 > response.size()) {
                 return Failed(common::ErrorCode::DNS_FORMAT_ERROR, "DNS answer header truncated");
@@ -428,24 +429,31 @@ DnsResult DNSWorker::Impl::ParseResponse(std::span<const uint8_t> response, bool
                 // addresses that preceded its CNAME.
                 addresses.clear();
                 address_ttl = UINT32_MAX;
-            } else if (owner == sname && type == (query_aaaa ? TYPE_AAAA : TYPE_A)) {
-                // Records past the budget still bound the TTL.
-                address_ttl = std::min(address_ttl, ttl);
-                if (addresses.size() < kMaxAnswerAddresses) {
-                    if (query_aaaa) {
-                        net::ip::address_v6::bytes_type bytes;
-                        std::memcpy(bytes.data(), &response[pos], 16);
-                        addresses.emplace_back(net::ip::address_v6(bytes));
-                    } else {
-                        net::ip::address_v4::bytes_type bytes;
-                        std::memcpy(bytes.data(), &response[pos], 4);
-                        addresses.emplace_back(net::ip::address_v4(bytes));
+            } else if (type == (query_aaaa ? TYPE_AAAA : TYPE_A)) {
+                if (owner != sname) {
+                    skipped_address = true;
+                } else {
+                    // Records past the budget still bound the TTL.
+                    address_ttl = std::min(address_ttl, ttl);
+                    if (addresses.size() < kMaxAnswerAddresses) {
+                        if (query_aaaa) {
+                            net::ip::address_v6::bytes_type bytes;
+                            std::memcpy(bytes.data(), &response[pos], 16);
+                            addresses.emplace_back(
+                                common::NormalizeAddress(net::ip::address_v6(bytes)));
+                        } else {
+                            net::ip::address_v4::bytes_type bytes;
+                            std::memcpy(bytes.data(), &response[pos], 4);
+                            addresses.emplace_back(net::ip::address_v4(bytes));
+                        }
                     }
                 }
             }
             pos = rdata_end;
         }
-        if (!addresses.empty() || chain_size == chain_before) break;
+        if (chain_size == chain_before || (!addresses.empty() && !skipped_address)) break;
+        addresses.clear();
+        address_ttl = UINT32_MAX;
     }
 
     if (rcode != RCODE_NAME_ERROR && !addresses.empty()) {

@@ -570,9 +570,12 @@ struct proxy::SsOutboundHandler::Session final : OutboundSession {
     OutboundPrepareContext& context;
     const SsPreparedSettings& prepared;
     std::unique_ptr<transport::AsyncStream> stream;
-    std::optional<SsUdpRequest> datagram;
-    std::optional<ShadowsocksOutboundEndpoint> endpoint;
-    std::optional<UotEndpoint> uot;
+    std::variant<
+        std::monostate,
+        std::optional<SsUdpRequest>,
+        std::optional<ShadowsocksOutboundEndpoint>>
+        target;
+    std::unique_ptr<UotEndpoint> uot;
 
     Session(OutboundPrepareContext& context, const SsPreparedSettings& prepared) noexcept
         : context(context), prepared(prepared) {}
@@ -596,6 +599,7 @@ private:
         if (!server_target.IsValid()) {
             return tl::unexpected(common::ErrorCode::PROTOCOL_INVALID_ADDRESS);
         }
+        auto& datagram = target.emplace<std::optional<SsUdpRequest>>();
         if (auto opened = dialer.OpenDatagram(
                 ctx,
                 transport::OutboundDialer::DatagramRemote{
@@ -617,12 +621,13 @@ private:
 
     net::awaitable<Prepared> PrepareStream(bool use_uot) {
         auto& [ctx, dialer, timeouts] = context;
+        auto& endpoint = target.emplace<std::optional<ShadowsocksOutboundEndpoint>>();
         auto dialed = co_await DialAndHandshakeShadowsocks(
             ctx, dialer, prepared, use_uot, timeouts.HandshakeTimeout(), endpoint);
         if (!dialed) co_return tl::unexpected(dialed.error());
         stream = std::move(*dialed);
         if (use_uot) {
-            uot.emplace(*endpoint, false, ctx.outbound.target);
+            uot = std::make_unique<UotEndpoint>(*endpoint, false, ctx.outbound.target);
             co_return std::ref(*uot);
         }
         co_return std::ref(*endpoint);

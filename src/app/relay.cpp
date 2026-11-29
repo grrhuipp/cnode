@@ -145,13 +145,13 @@ struct RelayState {
             (reason == common::ErrorCode::CANCELLED && error != common::ErrorCode::CANCELLED))
             reason = error;
         phase = RelayPhase::Stopping;
-        wake.close();
+        common::CloseNoexcept(wake);
     }
 
     void Complete() noexcept {
         if (reason != common::ErrorCode::OK) return;
         phase = RelayPhase::Completing;
-        wake.close();
+        common::CloseNoexcept(wake);
     }
 
     [[nodiscard]] bool Ending() const noexcept {

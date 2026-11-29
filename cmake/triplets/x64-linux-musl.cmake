@@ -10,3 +10,7 @@ if(PORT STREQUAL "mimalloc")
     # mimalloc itself sets PR_SET_THP_DISABLE for the process at startup.
     list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS "-DMI_LIBC_MUSL=ON" "-DMI_NO_THP=ON")
 endif()
+if(PORT STREQUAL "ngtcp2" OR PORT STREQUAL "nghttp3")
+    set(VCPKG_C_FLAGS "-DNOMEMPOOL")
+    set(VCPKG_CXX_FLAGS "-DNOMEMPOOL")
+endif()

@@ -23,8 +23,7 @@ namespace transport {
 namespace {
 constexpr std::size_t kMaxActiveSockets = 4096;
 constexpr int kDatagramReceiveBuffer = 1024 * 1024;
-constexpr std::size_t kMaxReceiveBuffers = 8;
-constexpr std::size_t kMaxDatagramBytes = kMaxReceiveBuffers * common::Buffer::kSize;
+constexpr std::size_t kMaxDatagramBytes = 65536;
 constexpr std::size_t kMaxUdpPayloadV4 = 65507;
 constexpr std::size_t kMaxUdpPayloadV6 = 65527;
 constexpr std::size_t kMaxNativeBuffers = 64;
