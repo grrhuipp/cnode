@@ -390,6 +390,21 @@ TEST_F(TimeoutSchedulerCases, DelayCancellationAfterSchedulerReleaseCompletesWai
     waiting.get();
 }
 
+TEST_F(TimeoutSchedulerCases, ScheduleAtSupportsSubMillisecondDeadlineAndZeroAllocRearm) {
+    net::io_context io;
+    auto& scheduler = transport::TimeoutScheduler::ForIoContext(io);
+    std::size_t calls = 0;
+    CounterEvent event;
+    event.counter = &calls;
+    const auto now = std::chrono::steady_clock::now();
+    ASSERT_TRUE(scheduler.ScheduleAt(now + 1h, event));
+    reject_allocations = timeout_allocation_test::reject_asio_allocations = true;
+    EXPECT_TRUE(scheduler.ScheduleAt(now + 200us, event));
+    timeout_allocation_test::reject_asio_allocations = reject_allocations = false;
+    io.run();
+    EXPECT_EQ(calls, 1u);
+    EXPECT_FALSE(event.Valid());
+}
 
 }  // namespace
 

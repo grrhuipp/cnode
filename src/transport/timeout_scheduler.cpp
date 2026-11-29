@@ -176,6 +176,10 @@ TimeoutEvent::~TimeoutEvent() noexcept { Cancel(); }
 void TimeoutEvent::Cancel() noexcept {
     if (owner_) owner_->Cancel(*this);
 }
+bool TimeoutEvent::ScheduleAt(std::chrono::steady_clock::time_point deadline) {
+    if (!context_) throw std::logic_error("timeout event has no scheduling context");
+    return TimeoutScheduler::ForIoContext(*context_).ScheduleAt(deadline, *this);
+}
 bool TimeoutEvent::ScheduleAfter(std::chrono::milliseconds delay) {
     if (!context_) throw std::logic_error("timeout event has no scheduling context");
     return TimeoutScheduler::ForIoContext(*context_).ScheduleAfter(delay, *this);
@@ -211,15 +215,10 @@ net::awaitable<void> TimeoutScheduler::AsyncReleaseForIoContext(net::io_context&
 }
 void TimeoutScheduler::Release() noexcept { impl_->Release(); }
 
-bool TimeoutScheduler::ScheduleAfter(std::chrono::milliseconds delay, TimeoutEvent& event) {
+bool TimeoutScheduler::ScheduleAt(std::chrono::steady_clock::time_point deadline, TimeoutEvent& event) {
     if (impl_->released) return false;
     if (event.owner_ && event.owner_ != this)
         throw std::logic_error("timeout event belongs to another scheduler");
-    using Clock = std::chrono::steady_clock;
-    const auto now = Clock::now();
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
-    delay = std::max(delay, std::chrono::milliseconds::zero());
-    const auto deadline = delay >= remaining ? Clock::time_point::max() : now + delay;
     if (event.owner_) {
         event.deadline_ = deadline;
         event.sequence_ = ++impl_->next_sequence;
@@ -234,6 +233,15 @@ bool TimeoutScheduler::ScheduleAfter(std::chrono::milliseconds delay, TimeoutEve
     try { impl_->ArmTimer(); }
     catch (...) { event.Cancel(); throw; }
     return true;
+}
+
+bool TimeoutScheduler::ScheduleAfter(std::chrono::milliseconds delay, TimeoutEvent& event) {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
+    delay = std::max(delay, std::chrono::milliseconds::zero());
+    const auto deadline = delay >= remaining ? Clock::time_point::max() : now + delay;
+    return ScheduleAt(deadline, event);
 }
 void TimeoutScheduler::Cancel(TimeoutEvent& event) noexcept {
     if (event.owner_ != this) return;

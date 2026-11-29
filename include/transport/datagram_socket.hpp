@@ -153,31 +153,92 @@ private:
 // （无连接监听上它只属于某个对端，不代表本地 socket 故障）。
 [[nodiscard]] bool IsTransientUdpReceiveError(const IoErrorCode& error) noexcept;
 
+// Discard the head datagram cleanly without retaining a buffer when OOM prevents
+// receiving or batch-buffering it. Returns false only if the queue is empty or
+// a fatal socket error occurred (reported via |error|).
+[[nodiscard]] bool DiscardHeadDatagram(
+    udp::socket& socket, IoErrorCode& error) noexcept;
+
+// Single non-blocking recvfrom(MSG_TRUNC) into caller storage, avoiding a
+// separate MSG_PEEK probe syscall.
+[[nodiscard]] bool ReceiveSingleDatagram(
+    int fd, net::mutable_buffer storage, udp::endpoint& peer,
+    std::size_t& received_bytes, IoErrorCode& error) noexcept;
+
+// On-demand recvmmsg(2) scratch buffer for bounded-MTU UDP protocols (e.g. QUIC).
+// Uses a 3-slot probe buffer first to avoid medium/large allocations on single-packet
+// traffic, escalating to a 32-slot burst buffer only when the queue is full.
+// Allocated only after readiness arrives and released before awaiting wait_read.
+class UdpBatchReceiveBuffer final {
+public:
+    static constexpr std::size_t kProbeBatchSize = 3;
+    static constexpr std::size_t kBatchSize = 32;
+    static constexpr std::size_t kMaxSlotBytes = 2048;
+
+    struct ProbeImpl;
+    struct BurstImpl;
+    struct ProbeDeleter {
+        void operator()(ProbeImpl* ptr) const noexcept;
+    };
+    struct BurstDeleter {
+        void operator()(BurstImpl* ptr) const noexcept;
+    };
+
+    void Release() noexcept;
+    [[nodiscard]] bool EnsurePrepared(std::size_t max_wire_bytes, bool burst) noexcept;
+    [[nodiscard]] bool Empty() const noexcept { return !probe_ && !burst_; }
+    [[nodiscard]] int ReceiveBatch(
+        int fd, std::size_t max_wire_bytes, bool burst, IoErrorCode& error) noexcept;
+    void PacketAt(std::size_t index, udp::endpoint& peer,
+                  std::span<const uint8_t>& payload, bool& truncated) const noexcept;
+
+private:
+    std::unique_ptr<ProbeImpl, ProbeDeleter> probe_;
+    std::unique_ptr<BurstImpl, BurstDeleter> burst_;
+    bool active_burst_ = false;
+};
+
+struct NoopUdpBatchEnd {
+    void operator()() const noexcept {}
+};
+
 // 共享 UDP 监听 socket 的唯一收包循环（原生 UDP 入口与 QUIC 入口共用）。
-// 每次可读至多同步排空 kMaxBatch 个数据报再让出事件循环；每个数据报先探测长度
-// 再按需借用缓冲，借用失败或超长则丢弃队首并调用 |on_resource_drop|。
+// 等待可读时不持有载荷缓冲；就绪后按 `max_wire_bytes` 选择 recvmmsg 批量收包（短包）
+// 或单次 recvfrom(MSG_TRUNC)（全长 UDP），消除逐包 MSG_PEEK 双系统调用。
 // |is_owned| 在每次挂起前后与每个数据报前重新检查，返回 false 即结束循环；
 // |process_datagram| 同步消费借用视图，返回后视图失效，其抛出的 bad_alloc 计为
-// 资源丢弃，其他异常与非瞬时 socket 错误一并结束循环并向上传播。
-template <class IsOwned, class ProcessDatagram, class OnResourceDrop>
+// 资源丢弃；|on_batch_end| 在每批收包排空结束时调用，其他异常与非瞬时 socket 错误
+// 一并结束循环并向上传播。
+template <class IsOwned, class ProcessDatagram, class OnResourceDrop,
+          class OnBatchEnd = NoopUdpBatchEnd>
 net::awaitable<void> RunUdpReceiveLoop(
     std::shared_ptr<udp::socket> socket,
     IsOwned is_owned,
     ProcessDatagram process_datagram,
-    OnResourceDrop on_resource_drop) {
+    OnResourceDrop on_resource_drop,
+    std::size_t max_wire_bytes = UdpReceiveBuffer::kMaxWireBytes,
+    OnBatchEnd on_batch_end = {}) {
     static_assert(std::is_nothrow_invocable_r_v<
         bool, IsOwned&, const std::shared_ptr<udp::socket>&>);
     static_assert(std::is_same_v<std::invoke_result_t<
         ProcessDatagram&, const udp::endpoint&, std::span<const uint8_t>>, void>);
     static_assert(std::is_nothrow_invocable_v<OnResourceDrop&>);
+    static_assert(std::is_nothrow_invocable_v<OnBatchEnd&>);
     static constexpr std::size_t kMaxBatch = 32;
+    const bool use_batch = max_wire_bytes > 0 &&
+        max_wire_bytes <= UdpBatchReceiveBuffer::kMaxSlotBytes;
     if (socket && socket->is_open() && !socket->non_blocking()) {
         IoErrorCode ignored;
         socket->non_blocking(true, ignored);
     }
-    UdpReceiveBuffer receive_buffer;
+    UdpBatchReceiveBuffer batch_buffer;
+    UdpReceiveBuffer single_buffer;
+    const auto release_buffers = [&]() noexcept {
+        batch_buffer.Release();
+        single_buffer.Release();
+    };
     while (true) {
-        receive_buffer.Release();
+        release_buffers();
         if (!is_owned(socket)) {
             co_return;
         }
@@ -194,77 +255,146 @@ net::awaitable<void> RunUdpReceiveLoop(
             throw IoSystemError(wait_error);
         }
 
+        if (use_batch) {
+            bool burst_mode = false;
+            bool pending_batch_end = false;
+            for (std::size_t round = 0; round < 3; ++round) {
+                if (!is_owned(socket)) {
+                    release_buffers();
+                    co_return;
+                }
+                if (!batch_buffer.EnsurePrepared(max_wire_bytes, burst_mode)) {
+                    if (!burst_mode) {
+                        IoErrorCode discard_error;
+                        if (DiscardHeadDatagram(*socket, discard_error)) {
+                            on_resource_drop();
+                        } else if (discard_error) {
+                            throw IoSystemError(discard_error);
+                        }
+                        goto wait_next_read;
+                    }
+                    break;
+                }
+                IoErrorCode receive_error;
+                const int fd = static_cast<int>(socket->native_handle());
+                const int received_count = batch_buffer.ReceiveBatch(
+                    fd, max_wire_bytes, burst_mode, receive_error);
+                if (received_count < 0) {
+                    if (receive_error == io_error::would_block ||
+                        receive_error == io_error::try_again) {
+                        break;
+                    }
+                    if (IsTransientUdpReceiveError(receive_error)) {
+                        continue;
+                    }
+                    throw IoSystemError(receive_error);
+                }
+                if (received_count == 0) break;
+
+                pending_batch_end = true;
+                for (int i = 0; i < received_count; ++i) {
+                    if (!is_owned(socket)) {
+                        release_buffers();
+                        co_return;
+                    }
+                    udp::endpoint peer;
+                    std::span<const uint8_t> payload;
+                    bool truncated = false;
+                    batch_buffer.PacketAt(static_cast<std::size_t>(i), peer, payload, truncated);
+                    if (truncated) {
+                        on_resource_drop();
+                        continue;
+                    }
+                    if (payload.empty()) {
+                        continue;
+                    }
+                    try {
+                        process_datagram(peer, payload);
+                    } catch (const std::bad_alloc&) {
+                        on_resource_drop();
+                    }
+                }
+                if (!is_owned(socket)) {
+                    release_buffers();
+                    co_return;
+                }
+                if (!burst_mode) {
+                    if (static_cast<std::size_t>(received_count) <
+                        UdpBatchReceiveBuffer::kProbeBatchSize) {
+                        on_batch_end();
+                        pending_batch_end = false;
+                        break;
+                    }
+                    burst_mode = true;
+                } else {
+                    on_batch_end();
+                    pending_batch_end = false;
+                    if (static_cast<std::size_t>(received_count) <
+                        UdpBatchReceiveBuffer::kBatchSize) {
+                        break;
+                    }
+                }
+            }
+            if (pending_batch_end && is_owned(socket)) {
+                on_batch_end();
+            }
+            wait_next_read:
+            continue;
+        }
+
+        const auto storage = single_buffer.Prepare(max_wire_bytes);
+        if (storage.size() == 0) {
+            IoErrorCode discard_error;
+            if (DiscardHeadDatagram(*socket, discard_error)) {
+                on_resource_drop();
+            } else if (discard_error) {
+                throw IoSystemError(discard_error);
+            }
+            continue;
+        }
+        bool processed_any = false;
         for (std::size_t drained = 0; drained < kMaxBatch; ++drained) {
             if (!is_owned(socket)) {
-                receive_buffer.Release();
+                release_buffers();
                 co_return;
             }
-            IoErrorCode probe_error;
-            const std::size_t datagram_size = PeekDatagramSize(*socket, probe_error);
-            if (probe_error) {
-                if (probe_error == io_error::would_block ||
-                    probe_error == io_error::try_again) {
-                    break;
-                }
-                if (IsTransientUdpReceiveError(probe_error)) {
-                    continue;
-                }
-                throw IoSystemError(probe_error);
-            }
-
-            const auto storage = receive_buffer.Prepare(datagram_size);
-            if (storage.size() == 0) {
-                udp::endpoint discarded_peer;
-                std::array<uint8_t, 1> discard_byte{};
-                IoErrorCode discard_error;
-                (void)socket->receive_from(
-                    net::buffer(discard_byte), discarded_peer, 0, discard_error);
-                if (discard_error == io_error::would_block ||
-                    discard_error == io_error::try_again) {
-                    break;
-                }
-                if (IsTransientUdpReceiveError(discard_error)) {
-                    continue;
-                }
-                if (discard_error && discard_error != io_error::message_size) {
-                    throw IoSystemError(discard_error);
-                }
-                on_resource_drop();
-                continue;
-            }
-
             udp::endpoint peer;
+            std::size_t received_bytes = 0;
             IoErrorCode receive_error;
-            const std::size_t received_bytes = socket->receive_from(
-                storage, peer, 0, receive_error);
+            const int fd = static_cast<int>(socket->native_handle());
+            const bool got = ReceiveSingleDatagram(
+                fd, storage, peer, received_bytes, receive_error);
             if (!is_owned(socket)) {
-                receive_buffer.Release();
+                release_buffers();
                 co_return;
             }
-            if (receive_error == io_error::would_block ||
-                receive_error == io_error::try_again) {
-                break;
-            }
-            if (receive_error == io_error::message_size) {
-                on_resource_drop();
-                continue;
-            }
-            if (receive_error) {
+            if (!got) {
+                if (receive_error == io_error::would_block ||
+                    receive_error == io_error::try_again) {
+                    break;
+                }
                 if (IsTransientUdpReceiveError(receive_error)) {
                     continue;
                 }
                 throw IoSystemError(receive_error);
             }
+            if (received_bytes > storage.size()) {
+                on_resource_drop();
+                continue;
+            }
             if (received_bytes == 0) {
                 continue;
             }
-
-            const auto payload = receive_buffer.Bytes(received_bytes);
+            const auto payload = single_buffer.Bytes(received_bytes);
             try {
                 process_datagram(peer, payload);
+                processed_any = true;
             } catch (const std::bad_alloc&) {
                 on_resource_drop();
             }
+        }
+        if (processed_any && is_owned(socket)) {
+            on_batch_end();
         }
     }
 }

@@ -103,6 +103,14 @@ public:
     virtual ~MultiBufferWriter() noexcept = default;
 
     virtual net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) = 0;
+    // Synchronous fast path of WriteMultiBuffer(). True: |mb| was fully
+    // consumed and written without suspending. False: caller falls back to
+    // co_await WriteMultiBuffer(std::move(mb)) (any partial progress stays
+    // reflected in |mb|; errors and closure are reported by WriteMultiBuffer).
+    [[nodiscard]] virtual bool TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
+        (void)mb;
+        return false;
+    }
     virtual net::awaitable<void> WriteBuffers(
         std::span<const net::const_buffer> buffers) = 0;
     virtual net::awaitable<void> AsyncShutdownWrite() { co_return; }

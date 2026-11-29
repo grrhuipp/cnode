@@ -384,8 +384,14 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
                     throw transport::LinkError(common::ErrorCode::CANCELLED);
                 operation_side_is_client = !upload;
                 writing = true;
-                if (upload) co_await target.write(target.target, std::move(payload));
-                else co_await client_writer.WriteMultiBuffer(std::move(payload));
+                const bool written_sync =
+                    direction_cancellation.cancelled() == net::cancellation_type::none &&
+                    (upload ? target.try_write(target.target, payload)
+                            : client_writer.TryWriteMultiBuffer(payload));
+                if (!written_sync) {
+                    if (upload) co_await target.write(target.target, std::move(payload));
+                    else co_await client_writer.WriteMultiBuffer(std::move(payload));
+                }
                 bytes += count;
                 unreported += count;
                 if (unreported >= kRelayStatsFlushBytes) flush_stats();

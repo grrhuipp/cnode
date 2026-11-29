@@ -37,8 +37,10 @@ public:
     // ReadMultiBuffer : 可读后才借用单个 8 KiB Buffer，不为空闲连接预借 payload
     // WriteBuffers   : scatter-write (WSASend / writev)，多 Buffer 合并为单次系统调用
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override;
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override;
     bool EnableRawRead() noexcept override { return true; }
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override;
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept override;
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override;
     void ShutdownRead() override;
     void ShutdownWrite() override;

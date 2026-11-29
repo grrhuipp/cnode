@@ -180,6 +180,7 @@ struct RelayTargetAdapter {
     net::awaitable<common::MultiBuffer> (*read)(void*) = nullptr;
     bool (*try_read)(void*, common::MultiBuffer&) noexcept = nullptr;
     net::awaitable<void> (*write)(void*, common::MultiBuffer) = nullptr;
+    bool (*try_write)(void*, common::MultiBuffer&) noexcept = nullptr;
     net::awaitable<void> (*shutdown_write)(void*, bool preserve_phase_deadline) = nullptr;
     transport::EofAction (*read_eof_action)(const void*) noexcept = nullptr;
     bool (*write_shutdown_closes_link)(const void*) noexcept = nullptr;
@@ -231,6 +232,14 @@ net::awaitable<RelayResult> DoRelayLink(
         },
         .write = +[](void* p, common::MultiBuffer payload) -> net::awaitable<void> {
             return static_cast<TargetEndpoint*>(p)->WriteMultiBuffer(std::move(payload));
+        },
+        .try_write = +[](void* p, common::MultiBuffer& payload) noexcept -> bool {
+            auto& endpoint = *static_cast<TargetEndpoint*>(p);
+            if constexpr (requires { endpoint.TryWriteMultiBuffer(payload); }) {
+                return endpoint.TryWriteMultiBuffer(payload);
+            } else {
+                return false;
+            }
         },
         .shutdown_write = +[](void* p, bool preserve_phase_deadline) -> net::awaitable<void> {
             auto& ep = *static_cast<TargetEndpoint*>(p);

@@ -33,8 +33,10 @@ target_compile_options(cnode_build_options INTERFACE
     "$<$<AND:$<CONFIG:Release>,$<BOOL:${CNODE_RELEASE_FRAME_POINTERS}>>:-fno-omit-frame-pointer>")
 # Allocation reuse belongs to mimalloc alone: Asio's per-thread handler and
 # awaitable-frame caches would be a second cache layer over it.
+# musl 不定义 __GLIBC__，需显式开启 ASIO_HAS_TIMERFD=1 避免 epoll_reactor
+# 退化为整数毫秒 epoll_wait 并导致亚毫秒 QUIC pacing 失真。
 target_compile_definitions(cnode_build_options INTERFACE
-    ASIO_STANDALONE ASIO_NO_DEPRECATED
+    ASIO_STANDALONE ASIO_NO_DEPRECATED ASIO_HAS_TIMERFD=1
     ASIO_DISABLE_SMALL_BLOCK_RECYCLING ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING)
 find_package(Threads REQUIRED)
 find_package(asio CONFIG REQUIRED)

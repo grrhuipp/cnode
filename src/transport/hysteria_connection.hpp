@@ -24,7 +24,8 @@ public:
     ~HysteriaConnection() noexcept { Close(); }
     HysteriaConnection(const HysteriaConnection&) = delete;
     HysteriaConnection& operator=(const HysteriaConnection&) = delete;
-    void Feed(HysteriaSocketState& socket, const udp::endpoint& remote, std::span<const uint8_t> packet);
+    void Feed(HysteriaSocketState& socket, const udp::endpoint& remote,
+              std::span<const uint8_t> packet, ngtcp2_tstamp now, bool defer_flush);
     void OnExpiry();
     [[nodiscard]] ngtcp2_tstamp Expiry() const noexcept {
         return std::min(fragment_expiry_, core_ && core_->quic
@@ -54,22 +55,24 @@ private:
         std::string auth;
     };
     struct StreamRecord {
-        explicit StreamRecord(std::shared_ptr<QuicStreamState> state_value)
-            : state(std::move(state_value)) {}
+        explicit StreamRecord(int64_t id, std::shared_ptr<QuicStreamState> state_value)
+            : stream_id(id), state(std::move(state_value)) {}
+        int64_t stream_id = -1;
         std::shared_ptr<QuicStreamState> state;
         common::RingDeque<common::MultiBuffer> output;
         size_t queued_bytes = 0;
+        size_t unsent_stream_bytes = 0;
         uint32_t output_index = 0;
         uint32_t output_offset = 0;
-        int64_t output_previous = -1;
-        int64_t output_next = -1;
+        StreamRecord* output_previous = nullptr;
+        StreamRecord* output_next = nullptr;
         bool fin_pending = false;
         bool flow_blocked = false;
         bool raw = false;
         bool delivered = false;
     };
-    void ScheduleStreamOutput(int64_t stream_id, StreamRecord& stream) noexcept;
-    void UnscheduleStreamOutput(int64_t stream_id, StreamRecord& stream) noexcept;
+    void ScheduleStreamOutput(StreamRecord& stream) noexcept;
+    void UnscheduleStreamOutput(StreamRecord& stream) noexcept;
     struct Core {
         Core() = default;
         ~Core() {
@@ -82,11 +85,14 @@ private:
         SSL* ssl = nullptr;
         ngtcp2_crypto_conn_ref conn_ref{};
         struct PathBinding {} path_binding;
+        HysteriaSocketState* default_socket = nullptr;
         udp::endpoint local;
         udp::endpoint remote;
         ngtcp2_cid server_cid{};
+        ngtcp2_tstamp last_ts = 0;
         std::unordered_map<int64_t, StreamRecord> streams;
-        int64_t next_output_stream = -1;
+        StreamRecord* next_output_stream = nullptr;
+        size_t unsent_stream_bytes = 0;
         std::unordered_map<int64_t, H3Request> h3_requests;
         common::RingDeque<std::vector<uint8_t>> datagrams;
         std::unordered_map<uint32_t, UdpSessionStream*> udp_sessions;
@@ -117,12 +123,17 @@ private:
     net::awaitable<void> Run();
     net::awaitable<void> WaitClosed();
     HysteriaSocketState* OutputSocket(const ngtcp2_path& path) const noexcept;
-    void PublishExpiry() noexcept;
+    void PublishExpiry(ngtcp2_tstamp now) noexcept;
+    [[nodiscard]] ngtcp2_tstamp SyncTimestamp(ngtcp2_tstamp ts) noexcept {
+        if (ts > core_->last_ts) core_->last_ts = ts;
+        return core_->last_ts;
+    }
     void OnTimeout() override;
     // The socket queue drained: run timers that came due meanwhile and write.
     void ResumeOutput();
     void InitializeBaseContext(const udp::endpoint& remote);
     void Flush();
+    void Flush(ngtcp2_tstamp now);
     bool TrySendImmediateDatagram(
         std::span<const uint8_t> header, std::span<const uint8_t> payload);
     void Refuse() noexcept;
@@ -163,17 +174,26 @@ private:
         ngtcp2_crypto_aead_ctx*, uint8_t*, const uint8_t*, const uint8_t*, size_t, void*);
     static int ExtendMaxStreams(ngtcp2_conn*, uint64_t maximum, void* user_data) {
         auto& self = *static_cast<HysteriaConnection*>(user_data);
-        if (self.core_->http) nghttp3_conn_set_max_client_streams_bidi(self.core_->http, maximum);
+        if (self.core_->http) {
+            nghttp3_conn_set_max_client_streams_bidi(self.core_->http, maximum);
+            self.http_write_pending_ = true;
+        }
         return 0;
     }
     static int ExtendMaxStreamData(ngtcp2_conn*, int64_t stream_id, uint64_t,
         void* user_data, void*) {
         auto& self = *static_cast<HysteriaConnection*>(user_data);
+        bool raw_stream = false;
         if (auto it = self.core_->streams.find(stream_id); it != self.core_->streams.end()) {
             it->second.flow_blocked = false;
-            self.ScheduleStreamOutput(stream_id, it->second);
+            raw_stream = it->second.raw;
+            self.ScheduleStreamOutput(it->second);
         }
-        return self.core_->http ? nghttp3_conn_unblock_stream(self.core_->http, stream_id) : 0;
+        if (!raw_stream && self.core_->http) {
+            self.http_write_pending_ = true;
+            return nghttp3_conn_unblock_stream(self.core_->http, stream_id);
+        }
+        return 0;
     }
     static int ReceiveTxKey(ngtcp2_conn*, ngtcp2_encryption_level, void*);
     static int ReceiveDatagram(ngtcp2_conn*, uint32_t, const uint8_t*, size_t, void*);
@@ -191,11 +211,16 @@ private:
     std::shared_ptr<InboundTransportStreamHandler> stream_sink_;
     std::unordered_map<uint64_t, PendingFragments> fragments_;
     ngtcp2_tstamp fragment_expiry_ = std::numeric_limits<ngtcp2_tstamp>::max();
+    ngtcp2_tstamp scheduled_expiry_ = std::numeric_limits<ngtcp2_tstamp>::max();
+    HysteriaConnection* pending_flush_prev_ = nullptr;
+    HysteriaConnection* pending_flush_next_ = nullptr;
     uint32_t next_udp_session_id_ = 1;
     uint16_t next_udp_packet_id_ = 0;
     PhysicalAdmission physical_ = PhysicalAdmission::Pending;
     bool admitting_ = false;
     bool authenticated_ = false;
+    bool http_write_pending_ = false;
+    bool in_flush_list_ = false;
     bool stats_open_ = false;
     bool in_ngtcp2_callback_ = false;
     bool closed_ = false;

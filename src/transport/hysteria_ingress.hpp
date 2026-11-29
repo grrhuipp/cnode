@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 #include <memory>
@@ -67,15 +68,29 @@ struct ConnectionId {
     uint8_t size = 0;
     explicit ConnectionId(const ngtcp2_cid& cid) noexcept;
     ConnectionId(const uint8_t* data, size_t length) noexcept
-        : size(static_cast<uint8_t>(length)) {
-        std::copy_n(data, length, bytes.begin());
+        : size(static_cast<uint8_t>(std::min(length, kMaxConnectionIdLength))) {
+        if (size != 0) std::memcpy(bytes.data(), data, size);
     }
     bool operator==(const ConnectionId&) const noexcept = default;
 };
 
 struct ConnectionIdHash {
     size_t operator()(const ConnectionId& id) const noexcept {
-        return common::Fnv1a64(std::span<const uint8_t>(id.bytes.data(), id.size)) ^ id.size;
+        uint64_t a = 0;
+        uint64_t b = 0;
+        uint32_t c = 0;
+        std::memcpy(&a, id.bytes.data(), sizeof(a));
+        std::memcpy(&b, id.bytes.data() + 8, sizeof(b));
+        std::memcpy(&c, id.bytes.data() + 16, sizeof(c));
+        uint64_t h = (a ^ 0x9e3779b97f4a7c15ULL) +
+            ((b ^ 0xbf58476d1ce4e5b9ULL) * 0x94d049bb133111ebULL);
+        h ^= (static_cast<uint64_t>(c) << 8) | id.size;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        return static_cast<size_t>(h);
     }
 };
 
@@ -95,14 +110,16 @@ public:
     [[nodiscard]] bool PushInput(std::span<const uint8_t> data, bool fin);
     // Bytes received but not yet read; the transport inspects a request
     // prefix here before deciding who reads the stream.
-    [[nodiscard]] const common::MultiBuffer& PendingInput() const noexcept { return input_; }
+    [[nodiscard]] const common::MultiBuffer& PendingInput() noexcept;
     void DiscardInput(size_t bytes) noexcept;
     void OnStreamClosed() noexcept;
     void RemoteReset() noexcept;
     void Cancel() noexcept;
     net::awaitable<size_t> Read(net::mutable_buffer buffer);
     net::awaitable<common::MultiBuffer> ReadMultiBuffer();
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept;
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer payload);
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& payload) noexcept;
     void ShutdownWrite() noexcept;
     void CheckWriteOpen() const;
     // A notification is only a hint: the connection must recheck its queue
@@ -112,10 +129,11 @@ public:
     void NotifyWritable() noexcept;
 
     [[nodiscard]] bool Open() const noexcept { return !cancelled_; }
+    [[nodiscard]] bool Cancelled() const noexcept { return cancelled_; }
     // Application completion does not retire transport output: queued bytes
     // and FIN remain owned by the connection until native stream closure.
     [[nodiscard]] bool DuplexFinished() const noexcept {
-        return !cancelled_ && input_done_ && input_.empty() && write_done_;
+        return !cancelled_ && input_done_ && input_chunks_.empty() && write_done_;
     }
 
 private:
@@ -141,7 +159,8 @@ private:
     common::SignalChannel input_signal_;
     // Borrowed only while writers actually wait; idle streams retain no node.
     std::unique_ptr<OutputWait> output_wait_;
-    common::MultiBuffer input_;
+    common::RingDeque<common::MultiBuffer> input_chunks_;
+    size_t input_bytes_ = 0;
     bool input_done_ = false;
     bool write_done_ = false;
     bool cancelled_ = false;
@@ -158,7 +177,9 @@ public:
 
     net::awaitable<size_t> AsyncRead(net::mutable_buffer buffer) override;
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override;
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override;
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer payload) override;
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& payload) noexcept override;
     net::awaitable<void> WriteBuffers(
         std::span<const net::const_buffer> buffers) override;
     void ShutdownWrite() override;
@@ -213,7 +234,9 @@ public:
     net::awaitable<size_t> AsyncRead(net::mutable_buffer buffer) override;
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override;
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override;
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override;
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer packet) override;
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& packet) noexcept override;
     void ShutdownWrite() override {}
     void Cancel() noexcept override;
     void Close() override;
@@ -271,17 +294,25 @@ private:
     [[nodiscard]] SocketOutput Queue(HysteriaSocketState& socket, std::span<const uint8_t> data,
                                      const udp::endpoint& remote,
                                      HysteriaConnection& connection, bool terminal = false);
+    [[nodiscard]] SocketOutput QueueGso(HysteriaSocketState& socket, std::span<const uint8_t> data,
+                                        uint16_t segment_size, const udp::endpoint& remote,
+                                        HysteriaConnection& connection);
     // True when |socket|'s queue is full; |connection| then stops writing and
     // is resumed once the queue drains.
     [[nodiscard]] bool AwaitSocketRoom(HysteriaSocketState& socket, HysteriaConnection& connection);
     void ResumeBlockedConnections(HysteriaSocketState& socket) noexcept;
+    void QueueFlush(HysteriaConnection& connection) noexcept;
+    void ScheduleFlush(HysteriaConnection& connection) noexcept;
+    void UnlinkPendingFlush(HysteriaConnection& connection) noexcept;
+    void DrainPendingFlushes() noexcept;
+    net::awaitable<void> FlushLoop();
     void Associate(const ngtcp2_cid& cid, std::shared_ptr<HysteriaConnection> connection);
     void Dissociate(const ngtcp2_cid& cid) noexcept;
     void DissociateAll(HysteriaConnection& connection) noexcept;
     HysteriaSocketState* Resolve(const udp::endpoint& local) noexcept;
     net::awaitable<void> ReceiveLoop(std::shared_ptr<HysteriaSocketState> socket);
     void ProcessPacket(HysteriaSocketState& socket, const udp::endpoint& remote,
-                       std::span<const uint8_t> packet);
+                       std::span<const uint8_t> packet, uint64_t now_ns, bool defer_flush);
     net::awaitable<void> SendLoop(std::shared_ptr<HysteriaSocketState> socket);
 
     app::DatagramSessionEnvironment environment;
@@ -295,6 +326,10 @@ private:
         std::shared_ptr<HysteriaSocketState>, common::TransparentStringHash, common::TransparentStringEq> sockets;
     std::unordered_map<
         ConnectionId, std::shared_ptr<HysteriaConnection>, ConnectionIdHash> connections;
+    HysteriaConnection* pending_flush_head_ = nullptr;
+    HysteriaConnection* pending_flush_tail_ = nullptr;
+    common::SignalChannel flush_signal;
+    bool flush_scheduled_ = false;
     // AsyncJoin 的唤醒信号：每个已启动任务结束时取消一次等待。
     net::steady_timer changed;
     size_t tasks = 0;

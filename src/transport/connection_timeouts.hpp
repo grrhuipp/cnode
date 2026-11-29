@@ -82,6 +82,7 @@ public:
     [[nodiscard]] bool IsPending(bool is_read) const noexcept {
         return is_read ? read_pending_ : write_pending_;
     }
+    [[nodiscard]] bool Stopped() const noexcept { return stopped_; }
     void CheckCanBeginRead() const { CheckCanBegin(read_pending_); }
     void CheckCanBeginWrite() const { CheckCanBegin(write_pending_); }
     void BeginRead() {

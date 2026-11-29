@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <new>
 #include <optional>
 #include <utility>
@@ -126,6 +127,200 @@ bool IsTransientUdpReceiveError(const IoErrorCode& error) noexcept {
     return error == io_error::would_block || error == io_error::try_again ||
         error == io_error::interrupted || error == io_error::connection_refused ||
         error == io_error::connection_reset;
+}
+
+namespace {
+bool AssignEndpointFromSockaddr(
+    const sockaddr_storage& addr, socklen_t len, udp::endpoint& out) noexcept {
+    const size_t expected = addr.ss_family == AF_INET ? sizeof(sockaddr_in)
+        : addr.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : 0;
+    if (expected == 0 || len != expected || expected > out.capacity()) return false;
+    std::memcpy(out.data(), &addr, expected);
+    out.resize(expected);
+    return true;
+}
+}  // namespace
+
+bool DiscardHeadDatagram(udp::socket& socket, IoErrorCode& error) noexcept {
+    std::array<uint8_t, 1> discard_byte{};
+    udp::endpoint discarded_peer;
+    socket.receive_from(net::buffer(discard_byte), discarded_peer, 0, error);
+    if (error == io_error::would_block || error == io_error::try_again ||
+        IsTransientUdpReceiveError(error)) {
+        error.clear();
+        return false;
+    }
+    if (error == io_error::message_size) {
+        error.clear();
+        return true;
+    }
+    return !error;
+}
+
+bool ReceiveSingleDatagram(
+    int fd, net::mutable_buffer storage, udp::endpoint& peer,
+    std::size_t& received_bytes, IoErrorCode& error) noexcept {
+    sockaddr_storage addr{};
+    socklen_t addrlen = sizeof(addr);
+    const ssize_t received = ::recvfrom(
+        fd, storage.data(), storage.size(), MSG_DONTWAIT | MSG_TRUNC,
+        reinterpret_cast<sockaddr*>(&addr), &addrlen);
+    if (received < 0) {
+        error = IoErrorCode(errno, io_error::get_system_category());
+        received_bytes = 0;
+        return false;
+    }
+    error.clear();
+    received_bytes = static_cast<std::size_t>(received);
+    if (received_bytes <= storage.size() &&
+        !AssignEndpointFromSockaddr(addr, addrlen, peer)) {
+        received_bytes = 0;
+    }
+    return true;
+}
+
+namespace {
+template <std::size_t N>
+struct UdpBatchStorage final {
+    uint8_t payloads[N][UdpBatchReceiveBuffer::kMaxSlotBytes];
+    std::array<iovec, N> iovecs;
+    std::array<sockaddr_storage, N> addrs;
+    std::array<mmsghdr, N> msgs;
+    std::size_t reset_count = N;
+    std::size_t prepared_slot_len = 0;
+
+    void EnsureInit(std::size_t slot_len) noexcept {
+        if (prepared_slot_len == 0) {
+            for (std::size_t i = 0; i < N; ++i) {
+                iovecs[i].iov_base = payloads[i];
+                iovecs[i].iov_len = slot_len;
+            }
+            prepared_slot_len = slot_len;
+            reset_count = N;
+        } else if (prepared_slot_len != slot_len) {
+            for (std::size_t i = 0; i < N; ++i) {
+                iovecs[i].iov_len = slot_len;
+            }
+            prepared_slot_len = slot_len;
+        }
+    }
+
+    int Receive(int fd, std::size_t slot_len, IoErrorCode& error) noexcept {
+        EnsureInit(slot_len);
+        for (std::size_t i = 0; i < reset_count; ++i) {
+            auto& hdr = msgs[i].msg_hdr;
+            hdr.msg_name = &addrs[i];
+            hdr.msg_namelen = sizeof(sockaddr_storage);
+            hdr.msg_iov = &iovecs[i];
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = nullptr;
+            hdr.msg_controllen = 0;
+            hdr.msg_flags = 0;
+            msgs[i].msg_len = 0;
+        }
+        int count = 0;
+        for (;;) {
+            count = ::recvmmsg(
+                fd, msgs.data(), static_cast<unsigned int>(N),
+                MSG_DONTWAIT | MSG_TRUNC, nullptr);
+            if (count >= 0) break;
+            if (errno == EINTR) continue;
+            error = IoErrorCode(errno, io_error::get_system_category());
+            reset_count = N;
+            return -1;
+        }
+        error.clear();
+        reset_count = std::min<std::size_t>(N, static_cast<std::size_t>(count) + 1);
+        return count;
+    }
+
+    void PacketAt(std::size_t index, udp::endpoint& peer,
+                  std::span<const uint8_t>& payload, bool& truncated) const noexcept {
+        const auto& hdr = msgs[index].msg_hdr;
+        const std::size_t len = msgs[index].msg_len;
+        truncated = (hdr.msg_flags & MSG_TRUNC) != 0;
+        if (truncated || len > prepared_slot_len) {
+            truncated = true;
+            payload = {};
+            return;
+        }
+        if (len == 0 || !AssignEndpointFromSockaddr(addrs[index], hdr.msg_namelen, peer)) {
+            payload = {};
+            return;
+        }
+        payload = {payloads[index], len};
+    }
+};
+}  // namespace
+
+struct UdpBatchReceiveBuffer::ProbeImpl final {
+    UdpBatchStorage<kProbeBatchSize> storage;
+};
+
+struct UdpBatchReceiveBuffer::BurstImpl final {
+    alignas(64) UdpBatchStorage<kBatchSize> storage;
+};
+
+void UdpBatchReceiveBuffer::ProbeDeleter::operator()(ProbeImpl* ptr) const noexcept {
+    if (!ptr) return;
+    ptr->~ProbeImpl();
+    mi_free(ptr);
+}
+
+void UdpBatchReceiveBuffer::BurstDeleter::operator()(BurstImpl* ptr) const noexcept {
+    if (!ptr) return;
+    ptr->~BurstImpl();
+    mi_free(ptr);
+}
+
+void UdpBatchReceiveBuffer::Release() noexcept {
+    probe_.reset();
+    burst_.reset();
+    active_burst_ = false;
+}
+
+bool UdpBatchReceiveBuffer::EnsurePrepared(std::size_t max_wire_bytes, bool burst) noexcept {
+    const std::size_t slot_len = std::clamp<std::size_t>(max_wire_bytes, 1, kMaxSlotBytes);
+    if (burst) {
+        // Release the probe buffer first so both buffers are never held simultaneously.
+        probe_.reset();
+        if (!burst_) {
+            void* raw = common::TryAllocateProcessRaw(sizeof(BurstImpl), alignof(BurstImpl));
+            if (!raw) return false;
+            burst_.reset(::new (raw) BurstImpl);
+        }
+        burst_->storage.EnsureInit(slot_len);
+        return true;
+    }
+    if (!probe_) {
+        void* raw = common::TryAllocateProcessRaw(sizeof(ProbeImpl), alignof(ProbeImpl));
+        if (!raw) return false;
+        probe_.reset(::new (raw) ProbeImpl);
+    }
+    probe_->storage.EnsureInit(slot_len);
+    return true;
+}
+
+int UdpBatchReceiveBuffer::ReceiveBatch(
+    int fd, std::size_t max_wire_bytes, bool burst, IoErrorCode& error) noexcept {
+    if (!EnsurePrepared(max_wire_bytes, burst)) {
+        error = IoErrorCode(ENOMEM, io_error::get_system_category());
+        return -1;
+    }
+    const std::size_t slot_len = std::clamp<std::size_t>(max_wire_bytes, 1, kMaxSlotBytes);
+    active_burst_ = burst;
+    return burst ? burst_->storage.Receive(fd, slot_len, error)
+                 : probe_->storage.Receive(fd, slot_len, error);
+}
+
+void UdpBatchReceiveBuffer::PacketAt(
+    std::size_t index, udp::endpoint& peer,
+    std::span<const uint8_t>& payload, bool& truncated) const noexcept {
+    if (active_burst_) {
+        burst_->storage.PacketAt(index, peer, payload, truncated);
+    } else {
+        probe_->storage.PacketAt(index, peer, payload, truncated);
+    }
 }
 
 struct DatagramSocket::Impl final {

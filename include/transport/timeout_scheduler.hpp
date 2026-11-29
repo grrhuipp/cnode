@@ -25,6 +25,7 @@ public:
     TimeoutEvent& operator=(TimeoutEvent&&) = delete;
 
     [[nodiscard]] bool Valid() const noexcept { return owner_ != nullptr; }
+    [[nodiscard]] bool ScheduleAt(std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] bool ScheduleAfter(std::chrono::milliseconds delay);
     void Cancel() noexcept;
 
@@ -59,6 +60,7 @@ public:
 
     // Rearming an existing event reuses its heap slot. False means released.
     // Failure leaves this event unarmed; unrelated events remain scheduled.
+    [[nodiscard]] bool ScheduleAt(std::chrono::steady_clock::time_point deadline, TimeoutEvent& event);
     [[nodiscard]] bool ScheduleAfter(std::chrono::milliseconds delay, TimeoutEvent& event);
     void Cancel(TimeoutEvent& event) noexcept;
 

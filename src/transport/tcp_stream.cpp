@@ -310,6 +310,43 @@ bool TcpStream::DrainWriteAvailable(
     return true;
 }
 
+bool TcpStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
+    if (!CanRead() || Cancellation().Stopped() || impl_->pending_data.empty()) {
+        return false;
+    }
+    out = std::move(impl_->pending_data);
+    TouchActivity();
+    return true;
+}
+
+bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
+    if (!CanWrite() || Cancellation().Stopped() ||
+        impl_->timeouts.Stopped() || impl_->timeouts.IsPending(false)) {
+        return false;
+    }
+    const auto bytes = mb.FrontSpan();
+    if (bytes.empty()) {
+        mb.clear();
+        return true;
+    }
+    ssize_t sent = 0;
+    do {
+        sent = ::send(impl_->socket.native_handle(), bytes.data(),
+                      bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    if (sent <= 0) {
+        return false;
+    }
+    TouchActivity();
+    const auto written = static_cast<std::size_t>(sent);
+    if (written >= bytes.size()) {
+        mb.clear();
+        return true;
+    }
+    (void)mb.DropPrefixBytes(written);
+    return false;
+}
+
 net::awaitable<void> TcpStream::WriteMultiBuffer(common::MultiBuffer mb) {
     return WriteBuffersFrom({}, 0, false, std::move(mb), true);
 }

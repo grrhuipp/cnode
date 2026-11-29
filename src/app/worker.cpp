@@ -652,10 +652,12 @@ bool Worker::ListenerState::OpenAndBindUdpSocket(
     if (!error) {
         // Every client of the listener shares this kernel queue; the
         // default holds under a hundred full-size packets. Best effort:
-        // the kernel caps it at net.core.rmem_max.
-        constexpr int kListenerReceiveBuffer = 4 * 1024 * 1024;
+        // the kernel caps it at net.core.rmem_max / net.core.wmem_max.
+        constexpr int kListenerSocketBuffer = 4 * 1024 * 1024;
         IoErrorCode ignored;
-        socket.set_option(net::socket_base::receive_buffer_size(kListenerReceiveBuffer), ignored);
+        socket.set_option(net::socket_base::receive_buffer_size(kListenerSocketBuffer), ignored);
+        ignored.clear();
+        socket.set_option(net::socket_base::send_buffer_size(kListenerSocketBuffer), ignored);
     }
     if (!error) {
         return true;
