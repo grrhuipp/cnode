@@ -181,8 +181,8 @@ private:
 
     void OnTimeout() noexcept override { Close(); }
     net::awaitable<void> Run(std::shared_ptr<XudpSession> self);
-    // Ends the current attachment from this side and starts the expiry.
-    void ReleaseAttachment() noexcept;
+    // Ends the current attachment from this side without arming expiry.
+    void DetachCurrentAttachment() noexcept;
     void Unattached() noexcept;
     void Deliver(common::MultiBuffer datagram) noexcept;
     void WakeReader() noexcept { (void)reader_signal_.try_send(IoErrorCode{}); }
@@ -343,14 +343,14 @@ void XudpSession::Close() noexcept {
     parked_.Clear();
     WakeReader();
     WakeCarrier();
-    ReleaseAttachment();
+    DetachCurrentAttachment();
     TimeoutEvent::Cancel();
     table_.Erase(key_, this);
     ownership.Release();
     if (relay_ && token != 0) relay_->ReleaseToken(std::exchange(token, 0));
 }
 
-void XudpSession::ReleaseAttachment() noexcept {
+void XudpSession::DetachCurrentAttachment() noexcept {
     if (auto* client = std::exchange(local_, nullptr)) {
         client->ForgetReplyRoom();
         client->Release();
@@ -361,7 +361,6 @@ void XudpSession::ReleaseAttachment() noexcept {
         relay_->ForgetAttachment(remote.from, remote.slot, remote.generation);
         relay_->SendDetached(remote.from, remote.slot, remote.generation);
     }
-    Unattached();
 }
 
 void XudpSession::Unattached() noexcept {
@@ -376,7 +375,11 @@ void XudpSession::Unattached() noexcept {
 }
 
 void XudpSession::AttachLocal(XudpClient& client) {
-    ReleaseAttachment();
+    if (closed_) {
+        client.Release();
+        return;
+    }
+    DetachCurrentAttachment();
     TimeoutEvent::Cancel();
     local_ = &client;
     common::MultiBuffer datagram;
@@ -392,8 +395,12 @@ void XudpSession::DetachLocal(XudpClient& client) noexcept {
 }
 
 void XudpSession::AttachRemote(uint32_t from, uint32_t slot, uint32_t generation) {
+    if (closed_) {
+        relay_->SendDetached(from, slot, generation);
+        return;
+    }
     relay_->BindAttachment(from, slot, generation, *this);
-    ReleaseAttachment();
+    DetachCurrentAttachment();
     TimeoutEvent::Cancel();
     remote_ = Remote{from, slot, generation};
     relay_->SendAttached(from, slot, generation);
@@ -750,7 +757,9 @@ namespace {
 // until the sub-session ends or the flow leaves it.
 net::awaitable<void> CarryLocal(std::shared_ptr<XudpSession> flow, XudpClient& client,
                                 transport::MultiBufferReader& uplink) {
+    if (flow->Closed()) co_return;
     flow->AttachLocal(client);
+    if (flow->Closed()) co_return;
     try {
         for (;;) {
             auto datagram = co_await uplink.ReadMultiBuffer();

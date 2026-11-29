@@ -45,6 +45,10 @@ public:
         return WriteFirstMultiBuffer(std::move(mb));
     }
 
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept override {
+        return header_sent_ && dst_.TryWriteMultiBuffer(mb);
+    }
+
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
         if (header_sent_) {
             return dst_.WriteBuffers(buffers);

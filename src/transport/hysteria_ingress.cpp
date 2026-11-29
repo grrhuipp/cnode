@@ -38,6 +38,7 @@
 #include <openssl/ssl.h>
 
 #include <asio/as_tuple.hpp>
+#include <asio/bind_cancellation_slot.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
@@ -124,7 +125,7 @@ constexpr size_t kMaxQuicRxPacketBytes = 2048;
 constexpr size_t kMaxTxUdpPayloadSize = NGTCP2_MAX_PMTUD_UDP_PAYLOAD_SIZE;
 constexpr size_t kMaxGsoPayloadBytesV4 = 65507;
 constexpr size_t kMaxGsoPayloadBytesV6 = 65527;
-constexpr size_t kMaxGsoSegments = 44;
+constexpr size_t kMaxGsoSegments = 45;
 constexpr uint64_t kMaxConnectionData = 16 * 1024 * 1024;
 constexpr uint64_t kMaxStreamData = QuicStreamState::kMaxQueuedInputBytes;
 constexpr uint64_t kMaxStreams = 1024;
@@ -209,6 +210,7 @@ struct HysteriaSocketState final {
     // resume threshold afterwards and empties this list.
     std::vector<std::weak_ptr<HysteriaConnection>> blocked;
     common::SignalChannel changed;
+    uint64_t receive_batch_now_ns = 0;
     bool gso_supported = true;
 };
 
@@ -906,7 +908,7 @@ void HysteriaConnection::Flush(ngtcp2_tstamp now) {
 
     const uint64_t cwnd_left = ngtcp2_conn_get_cwnd_left2(core_->quic);
     const size_t cwnd_packets = cwnd_left == 0 ? 1
-        : std::max<size_t>(1, static_cast<size_t>((cwnd_left + max_pkt_len - 1) / max_pkt_len));
+        : static_cast<size_t>(std::min<uint64_t>(1 + (cwnd_left - 1) / max_pkt_len, packet_limit));
     const size_t queued_budget =
         (default_socket && default_socket->output.size() < kMaxQueuedSocketPackets)
             ? (kMaxQueuedSocketPackets - default_socket->output.size()) : 0;
@@ -939,19 +941,21 @@ void HysteriaConnection::Flush(ngtcp2_tstamp now) {
 
     const auto submit_batch = [&]() -> HysteriaIngress::SocketOutput {
         if (batch_segments == 0) return HysteriaIngress::SocketOutput::Accepted;
+        HysteriaSocketState* submitted = batch_socket;
         const udp::endpoint& target_remote =
             batch_is_default_remote ? core_->remote : batch_remote;
         const auto res = batch_segments == 1
-            ? listener_->Queue(*batch_socket, {batch_buf, batch_bytes}, target_remote, *this)
-            : listener_->QueueGso(*batch_socket, {batch_buf, batch_bytes},
+            ? listener_->Queue(*submitted, {batch_buf, batch_bytes}, target_remote, *this)
+            : listener_->QueueGso(*submitted, {batch_buf, batch_bytes},
                                   batch_gso_size, target_remote, *this);
         batch_socket = nullptr;
         batch_is_default_remote = false;
         batch_bytes = 0;
         batch_segments = 0;
         batch_gso_size = 0;
-        if (default_socket &&
-            (!default_socket->output.empty() || !default_socket->gso_supported || !gso_supported_)) {
+        if ((submitted && (!submitted->output.empty() || !submitted->gso_supported)) ||
+            (default_socket && (!default_socket->output.empty() || !default_socket->gso_supported)) ||
+            !gso_supported_) {
             batch_buf = nullptr;
         }
         return res;
@@ -1069,7 +1073,7 @@ void HysteriaConnection::Flush(ngtcp2_tstamp now) {
         if (default_socket &&
             default_socket->output.size() + batch_segments >= kMaxQueuedSocketPackets) {
             finish_batch();
-            if (listener_->AwaitSocketRoom(*default_socket, *this)) return;
+            if (closed_ || listener_->AwaitSocketRoom(*default_socket, *this)) return;
         } else if (default_socket && listener_->AwaitSocketRoom(*default_socket, *this)) {
             finish_batch();
             return;
@@ -1621,7 +1625,7 @@ void HysteriaConnection::SubmitHttpStatus(
         return;
     }
     http_write_pending_ = true;
-    Flush();
+    FlushOrClose(Timestamp());
 }
 
 net::awaitable<void> HysteriaConnection::AuthenticateV2(int64_t stream_id) {
@@ -1877,10 +1881,21 @@ bool HysteriaConnection::TrySendImmediateDatagram(
             resolved_remote = EndpointFromAddress(write_path.path.remote);
             if (resolved_remote) output_remote = &*resolved_remote;
         }
-        if (!output_socket || !output_remote ||
-            listener_->Queue(*output_socket,
+        if (!output_socket || !output_remote) {
+            Close();
+            return true;
+        }
+        HysteriaIngress::SocketOutput queued = HysteriaIngress::SocketOutput::Closed;
+        try {
+            queued = listener_->Queue(*output_socket,
                 std::span<const uint8_t>(packet.data(), static_cast<size_t>(written)),
-                *output_remote, *this) == HysteriaIngress::SocketOutput::Closed) {
+                *output_remote, *this);
+        } catch (...) {
+            Close();
+            listener_->environment.admission->stats.OnError();
+            return true;
+        }
+        if (queued == HysteriaIngress::SocketOutput::Closed) {
             Close();
             return true;
         }
@@ -2266,11 +2281,17 @@ net::awaitable<void> HysteriaIngress::ReceiveLoop(std::shared_ptr<HysteriaSocket
             return !stopping && socket->socket == current && current && current->is_open();
         },
         [this, socket](const udp::endpoint& remote, std::span<const uint8_t> packet) {
-            ProcessPacket(*socket, remote, packet, Timestamp(), true);
+            if (socket->receive_batch_now_ns == 0) {
+                socket->receive_batch_now_ns = Timestamp();
+            }
+            ProcessPacket(*socket, remote, packet, socket->receive_batch_now_ns, true);
         },
         [this]() noexcept { environment.admission->stats.OnError(); },
         kMaxQuicRxPacketBytes,
-        [this]() noexcept { DrainPendingFlushes(); });
+        [this, socket]() noexcept {
+            socket->receive_batch_now_ns = 0;
+            DrainPendingFlushes();
+        });
 }
 
 void HysteriaIngress::ProcessPacket(
@@ -2418,10 +2439,12 @@ void HysteriaIngress::RequestStop() noexcept {
 }
 
 net::awaitable<void> HysteriaIngress::AsyncJoin() {
+    co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
     RequestStop();
     while (tasks != 0) {
         auto [error] = co_await changed.async_wait(
-            net::as_tuple(net::use_awaitable));
+            net::bind_cancellation_slot(
+                net::cancellation_slot{}, net::as_tuple(net::use_awaitable)));
         (void)error;
     }
 }
@@ -2892,6 +2915,10 @@ net::awaitable<void> UdpSessionStream::WriteMultiBuffer(common::MultiBuffer pack
         }
         if (owner->SendUdpMessage(session_id_, *datagram.target,
                                   datagram.single_buffer->Bytes()) != HysteriaUdpSend::Full) {
+            if (closed_ || cancelled_) {
+                packet.clear();
+                throw transport::LinkError(common::ErrorCode::CONNECTION_CLOSED);
+            }
             break;
         }
         owner->AwaitDatagramRoom(*this);

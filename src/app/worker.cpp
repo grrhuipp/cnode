@@ -1185,10 +1185,29 @@ net::awaitable<bool> Worker::ListenerState::StartQuicListening(
     }
     if (bound == 0) co_return false;
 
+    auto cancellation = co_await net::this_coro::cancellation_state;
+    if (cancellation.cancelled() != net::cancellation_type::none) {
+        throw IoSystemError(net::error::operation_aborted);
+    }
+    const bool cancel_throwing = co_await net::this_coro::throw_if_cancelled();
+    co_await net::this_coro::throw_if_cancelled(false);
     // 槽位本身在退役等待期间保持存活；冷变更守卫保证同 tag 无并发变更。
+    try {
+        co_await RetireUdpListening(binding.tag);
+    } catch (const std::exception& error) {
+        common::FailRuntime("quic-retirement", error.what());
+    } catch (...) {
+        common::FailRuntime("quic-retirement", "unknown QUIC retirement failure");
+    }
+    co_await net::this_coro::throw_if_cancelled(cancel_throwing);
+    cancellation = co_await net::this_coro::cancellation_state;
+    if (stopping ||
+        worker.stop_requested_.load(std::memory_order_acquire) ||
+        worker.drain_requested_.load(std::memory_order_relaxed) ||
+        cancellation.cancelled() != net::cancellation_type::none) {
+        throw IoSystemError(net::error::operation_aborted);
+    }
     const SlotPtr slot = slot_it->second;
-    slot->quic.BeginRetire("quic-retirement");
-    co_await slot->quic.JoinRetired("quic-join");
     replacement->Start();
     slot->quic.active = std::move(replacement);
     slot->udp_binding = ListenerSlot::SocketBinding{binding.port, binding.listen};
@@ -1297,7 +1316,8 @@ net::awaitable<bool> Worker::ListenerState::StartUdpListening(
         throw;
     }
 
-    const bool has_retiring_worker = slot_it->second->udp.active != nullptr;
+    const bool has_retiring_worker =
+        slot_it->second->udp.active != nullptr || slot_it->second->quic.active != nullptr;
     const bool cancel_throwing = co_await net::this_coro::throw_if_cancelled();
     auto cancellation = co_await net::this_coro::cancellation_state;
     if (cancellation.cancelled() != net::cancellation_type::none) {
@@ -1314,9 +1334,12 @@ net::awaitable<bool> Worker::ListenerState::StartUdpListening(
             common::FailRuntime("udp-retirement", "unknown UDP retirement failure");
         }
     }
+    co_await net::this_coro::throw_if_cancelled(cancel_throwing);
+    cancellation = co_await net::this_coro::cancellation_state;
     if (stopping ||
         worker.stop_requested_.load(std::memory_order_acquire) ||
-        worker.drain_requested_.load(std::memory_order_relaxed))
+        worker.drain_requested_.load(std::memory_order_relaxed) ||
+        cancellation.cancelled() != net::cancellation_type::none)
         throw IoSystemError(net::error::operation_aborted);
     try {
         auto& listener_slot = *slot_it->second;

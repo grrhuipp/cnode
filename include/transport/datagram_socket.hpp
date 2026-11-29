@@ -112,6 +112,11 @@ public:
     [[nodiscard]] bool ConsumePhaseDeadline() noexcept;
     void TouchActivity() noexcept;
 
+    // 同步快速收发入口：不分配协程帧也不启动 WriteOperation/ReadOperation 定时器。
+    [[nodiscard]] bool TrySendDirect(
+        const udp::endpoint& destination, const common::MultiBuffer& payload) noexcept;
+    [[nodiscard]] std::optional<ReceivedDatagram> TryReceiveDirect() noexcept;
+
     [[nodiscard]] common::CancellationSource& Cancellation() noexcept;
     void Cancel() noexcept;
     void Close() noexcept;
@@ -269,7 +274,7 @@ net::awaitable<void> RunUdpReceiveLoop(
             bool burst_mode = false;
             bool pending_batch_end = false;
             BatchEndGuard batch_end_guard{on_batch_end, pending_batch_end};
-            for (std::size_t round = 0; round < 3; ++round) {
+            for (std::size_t round = 0; round < 5; ++round) {
                 if (!is_owned(socket)) {
                     release_buffers();
                     co_return;

@@ -157,4 +157,37 @@ TEST(TcpRead, IdleReadBorrowsNoPayloadAndCancellationPreservesQueuedInput) {
     EXPECT_EQ(fixture.Finish(std::move(retry)), payload);
     EXPECT_EQ(common::test_buffers_live, 0u);
 }
+
+TEST(TcpRead, TryReadMultiBufferDrainsBudgetBoundedBySingleBufferThroughEof) {
+    ReadFixture fixture;
+    const auto payload = Payload(65536);
+    fixture.Preload(payload);
+    fixture.peer.shutdown(tcp::socket::shutdown_send);
+    fixture.Start();
+    common::test_buffers_peak = 0;
+
+    std::size_t sync_chunks = 0;
+    auto read_all = [&]() -> net::awaitable<std::vector<uint8_t>> {
+        std::vector<uint8_t> out;
+        for (;;) {
+            common::MultiBuffer batch;
+            if (fixture.stream->TryReadMultiBuffer(batch)) {
+                ++sync_chunks;
+            } else {
+                batch = co_await fixture.stream->ReadMultiBuffer();
+            }
+            if (batch.empty()) break;
+            EXPECT_LE(batch.byte_size(), common::Buffer::kSize);
+            const auto bytes = batch.FrontSpan();
+            out.insert(out.end(), bytes.begin(), bytes.end());
+        }
+        co_return out;
+    };
+
+    auto reading = net::co_spawn(fixture.io, read_all(), net::use_future);
+    EXPECT_EQ(fixture.Finish(std::move(reading)), payload);
+    EXPECT_GT(sync_chunks, 0u);
+    EXPECT_EQ(common::test_buffers_live, 0u);
+    EXPECT_LE(common::test_buffers_peak, 1u);
+}
 } // namespace

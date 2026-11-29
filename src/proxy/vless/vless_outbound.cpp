@@ -112,8 +112,16 @@ public:
         return ReadInitialMultiBuffer();
     }
 
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        return response_header_.complete && reader_.TryReadMultiBuffer(out);
+    }
+
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
         return writer_.WriteMultiBuffer(std::move(mb));
+    }
+
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept override {
+        return writer_.TryWriteMultiBuffer(mb);
     }
 
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {

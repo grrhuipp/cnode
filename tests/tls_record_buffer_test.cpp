@@ -501,4 +501,39 @@ TEST_P(TlsReadShutdown, PendingReadEndsWithoutClosingWriteDirection) {
 
 INSTANTIATE_TEST_SUITE_P(ReadModes, TlsReadShutdown,
     testing::Values("multi-idle", "span-idle", "multi-partial", "span-partial"));
+
+TEST(TlsRecordBuffer, TryReadMultiBufferDrainsSslPendingPlaintextSynchronously) {
+    transport::TlsStream::InitializeIo();
+    Fixture fixture;
+    const auto idle_buffers = ::common::test_buffers_live;
+    const std::string expected = [] {
+        std::string s(12000, '\0');
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            s[i] = static_cast<char>('A' + (i % 26));
+        }
+        return s;
+    }();
+    const auto encrypted = fixture.peer->Encrypt(expected);
+    net::write(fixture.peer->socket, net::buffer(encrypted));
+
+    auto first_read = net::co_spawn(fixture.io, fixture.stream->ReadMultiBuffer(), net::use_future);
+    std::string plain = Flatten(fixture.Wait(first_read));
+    ASSERT_LT(plain.size(), expected.size());
+
+    std::size_t sync_chunks = 0;
+    while (plain.size() < expected.size()) {
+        common::MultiBuffer extra;
+        if (fixture.stream->TryReadMultiBuffer(extra)) {
+            ++sync_chunks;
+        } else {
+            auto next = net::co_spawn(fixture.io, fixture.stream->ReadMultiBuffer(), net::use_future);
+            extra = fixture.Wait(next);
+            ASSERT_FALSE(extra.empty());
+        }
+        plain += Flatten(std::move(extra));
+    }
+    EXPECT_GT(sync_chunks, 0u);
+    EXPECT_EQ(plain, expected);
+    EXPECT_EQ(::common::test_buffers_live, idle_buffers);
+}
 } // namespace

@@ -416,6 +416,8 @@ struct DatagramSocket::Impl final {
         std::span<const net::const_buffer> buffers, const udp::endpoint& destination,
         std::size_t total);
     bool TrySendFrom(const udp::endpoint& destination, const common::MultiBuffer& payload);
+    bool TrySendDirect(const udp::endpoint& destination, const common::MultiBuffer& payload) noexcept;
+    std::optional<ReceivedDatagram> TryReceiveDirect() noexcept;
     template <typename Payload>
     net::awaitable<void> SendFrom(
         WriteOperation& operation, udp::endpoint destination, Payload payload);
@@ -425,6 +427,8 @@ struct DatagramSocket::Impl final {
     uint64_t generation = 0;
     uint64_t cancellation_epoch_ = 0;
     common::ErrorCode cancellation_reason = common::ErrorCode::OK;
+    IoErrorCode pending_read_error;
+    bool pending_internal_read_error = false;
     uint8_t read_drain_budget = 0;
     bool ipv6 = false;
     bool closed = false;
@@ -485,6 +489,14 @@ std::optional<ReceivedDatagram> DatagramSocket::Impl::TryReceive(
         throw IoSystemError(io_error::operation_aborted);
     if (operation.Cancelled()) ThrowCancelled(operation.CancellationReason());
     if (closed) ThrowCancelled(cancellation_reason);
+    if (pending_internal_read_error) {
+        pending_internal_read_error = false;
+        throw LinkError(common::ErrorCode::INTERNAL);
+    }
+    if (pending_read_error) {
+        const auto ec = std::exchange(pending_read_error, IoErrorCode{});
+        throw IoSystemError(ec);
+    }
     while (read_drain_budget != 0) {
         --read_drain_budget;
         if (auto datagram = TakeQueuedDatagram(false)) return datagram;
@@ -496,6 +508,14 @@ net::awaitable<ReceivedDatagram> DatagramSocket::Impl::Receive(ReadOperation& op
     if (operation.Cancelled()) ThrowCancelled(operation.CancellationReason());
     if (closed) ThrowCancelled(cancellation_reason);
     const auto cancellation_state = co_await net::this_coro::cancellation_state;
+    if (pending_internal_read_error) {
+        pending_internal_read_error = false;
+        throw LinkError(common::ErrorCode::INTERNAL);
+    }
+    if (pending_read_error) {
+        const auto ec = std::exchange(pending_read_error, IoErrorCode{});
+        throw IoSystemError(ec);
+    }
 
     for (;;) {
         if (operation.Cancelled()) ThrowCancelled(operation.CancellationReason());
@@ -544,6 +564,82 @@ bool DatagramSocket::Impl::TrySendFrom(
     std::array<net::const_buffer, 1> single{};
     const std::size_t total = OwnedDatagramBuffer(payload, MaxUdpPayload(ipv6), single[0]);
     return SendQueued(single, destination, total);
+}
+
+bool DatagramSocket::Impl::TrySendDirect(
+    const udp::endpoint& destination, const common::MultiBuffer& payload) noexcept {
+    if (closed || write_active || cancellation.Stopped() ||
+        timeouts.Stopped() || timeouts.IsPending(false)) {
+        return false;
+    }
+    if (destination.port() == 0 || destination.address().is_v6() != ipv6) {
+        return false;
+    }
+    const std::size_t total = payload.byte_size();
+    if (total > MaxUdpPayload(ipv6)) {
+        return false;
+    }
+    std::array<net::const_buffer, 1> single{};
+    if (const auto bytes = payload.FrontSpan(); !bytes.empty()) {
+        single[0] = net::buffer(bytes.data(), bytes.size());
+    }
+    IoErrorCode send_ec;
+    const auto sent = socket.send_to(single, destination, 0, send_ec);
+    if (!send_ec && sent == total) {
+        timeouts.TouchActivity();
+        return true;
+    }
+    return false;
+}
+
+std::optional<ReceivedDatagram> DatagramSocket::Impl::TryReceiveDirect() noexcept {
+    if (closed || read_active || cancellation.Stopped() ||
+        timeouts.Stopped() || timeouts.IsPending(true) ||
+        pending_internal_read_error || pending_read_error) {
+        return std::nullopt;
+    }
+    while (read_drain_budget != 0) {
+        --read_drain_budget;
+        IoErrorCode probe_ec;
+        const std::size_t datagram_size = PeekDatagramSize(socket, probe_ec);
+        if (probe_ec == io_error::would_block || probe_ec == io_error::try_again) {
+            read_drain_budget = 0;
+            return std::nullopt;
+        }
+        if (probe_ec) {
+            read_drain_budget = 0;
+            pending_read_error = probe_ec;
+            return std::nullopt;
+        }
+        const std::size_t wanted = std::clamp<std::size_t>(datagram_size, 1, kMaxDatagramBytes);
+        common::BufferGuard guard(common::Buffer::New(wanted));
+        if (!guard) {
+            return std::nullopt;
+        }
+        const net::mutable_buffer buffer(guard->Tail().data(), guard->Available());
+        udp::endpoint source;
+        IoErrorCode receive_ec;
+        const std::size_t received = socket.receive_from(
+            buffer, source, MSG_TRUNC, receive_ec);
+        if (receive_ec == io_error::would_block || receive_ec == io_error::try_again) {
+            read_drain_budget = 0;
+            return std::nullopt;
+        }
+        if (receive_ec) {
+            read_drain_budget = 0;
+            pending_read_error = receive_ec;
+            return std::nullopt;
+        }
+        if (received > guard->Available()) continue;
+        if (source.address().is_v6() != ipv6) {
+            read_drain_budget = 0;
+            pending_internal_read_error = true;
+            return std::nullopt;
+        }
+        guard->Produce(received);
+        return ReceivedDatagram{std::move(source), common::MultiBuffer{std::move(guard)}};
+    }
+    return std::nullopt;
 }
 
 template <typename Payload>
@@ -711,6 +807,13 @@ bool DatagramSocket::ConsumeIdleTimeout() noexcept { return impl_->timeouts.Cons
 bool DatagramSocket::ConsumeWriteTimeout() noexcept { return impl_->timeouts.ConsumeWriteTimeout(); }
 bool DatagramSocket::ConsumePhaseDeadline() noexcept { return impl_->timeouts.ConsumePhaseDeadline(); }
 void DatagramSocket::TouchActivity() noexcept { impl_->timeouts.TouchActivity(); }
+bool DatagramSocket::TrySendDirect(
+    const udp::endpoint& destination, const common::MultiBuffer& payload) noexcept {
+    return impl_->TrySendDirect(destination, payload);
+}
+std::optional<ReceivedDatagram> DatagramSocket::TryReceiveDirect() noexcept {
+    return impl_->TryReceiveDirect();
+}
 common::CancellationSource& DatagramSocket::Cancellation() noexcept { return impl_->cancellation; }
 void DatagramSocket::Cancel() noexcept { impl_->Cancel(); }
 void DatagramSocket::Close() noexcept { impl_->Close(common::ErrorCode::CANCELLED); }

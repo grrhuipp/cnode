@@ -43,6 +43,21 @@ public:
         }
     }
 
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        while (auto packet = socket_.TryReceiveDirect()) {
+            if (packet->source.port() == 0) {
+                continue;
+            }
+            const common::TargetAddress source(
+                common::NormalizeAddress(packet->source.address()), packet->source.port());
+            (void)common::SetUdpTarget(packet->payload, source);
+            socket_.TouchActivity();
+            out = std::move(packet->payload);
+            return true;
+        }
+        return false;
+    }
+
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer payload) override {
         // Native socket arguments are not a UDP-over-stream protocol frame.
         const auto datagram = common::InspectUdpDatagram(payload);
@@ -65,6 +80,25 @@ public:
         // target 借用 payload 的元数据：端点已取出，此后才移交 payload。
         if (!write.TrySendTo(endpoint, payload, co_await net::this_coro::cancellation_state))
             co_await write.SendTo(endpoint, std::move(payload));
+    }
+
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& payload) noexcept override {
+        const auto datagram = common::InspectUdpDatagram(payload);
+        if (datagram.status == common::UdpDatagramStatus::Empty) {
+            payload.clear();
+            return true;
+        }
+        if (!datagram.Valid() || !datagram.target || !datagram.target->IsValid() ||
+            !datagram.target->resolved_addr || write_closed_ ||
+            datagram.target->resolved_addr->is_v6() != socket_.IsIPv6()) {
+            return false;
+        }
+        const udp::endpoint endpoint(*datagram.target->resolved_addr, datagram.target->port);
+        if (!socket_.TrySendDirect(endpoint, payload)) {
+            return false;
+        }
+        payload.clear();
+        return true;
     }
 
 private:

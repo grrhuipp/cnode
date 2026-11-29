@@ -3,7 +3,14 @@
 
 #include <asio/as_tuple.hpp>
 #include <asio/execution_context.hpp>
+#if defined(__linux__)
+#include <asio/posix/stream_descriptor.hpp>
+#include <cerrno>
+#include <sys/timerfd.h>
+#include <unistd.h>
+#else
 #include <asio/steady_timer.hpp>
+#endif
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <algorithm>
@@ -14,12 +21,29 @@
 
 
 struct transport::TimeoutScheduler::Impl {
+#if defined(__linux__)
+    static int CreateTimerFd() {
+        const int fd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (fd < 0) {
+            throw IoSystemError(IoErrorCode(errno, io_error::get_system_category()));
+        }
+        return fd;
+    }
+    explicit Impl(net::io_context& context) : context(context), timer(context, CreateTimerFd()) {
+        heap.reserve(1024);
+    }
+#else
     explicit Impl(net::io_context& context) : context(context), timer(context) {
         heap.reserve(1024);
     }
+#endif
 
     net::io_context& context;
+#if defined(__linux__)
+    net::posix::stream_descriptor timer;
+#else
     net::steady_timer timer;
+#endif
     std::vector<transport::TimeoutEvent*> heap;
     uint64_t next_sequence = 0;
     std::optional<common::SignalChannel> join;
@@ -83,15 +107,52 @@ struct transport::TimeoutScheduler::Impl {
         event.index_ = heap.size() - 1;
         SiftUp(event.index_);
     }
+#if defined(__linux__)
+    void SetTimerFd(std::chrono::steady_clock::time_point deadline) noexcept {
+        // CLOCK_MONOTONIC time_point::max() 超出内核 ktime_t 范围；
+        // 且 {0, 0} 会 disarm timerfd，因此 <= 0 映射为 {0, 1} 立即触发。
+        static constexpr int64_t kMaxTimerSeconds = 4'000'000'000LL;
+        static constexpr auto kMaxDeadline =
+            std::chrono::steady_clock::time_point(std::chrono::seconds(kMaxTimerSeconds));
+        itimerspec spec{};
+        if (deadline >= kMaxDeadline) {
+            spec.it_value.tv_sec = kMaxTimerSeconds;
+        } else {
+            const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline.time_since_epoch()).count();
+            if (ns <= 0) {
+                spec.it_value.tv_nsec = 1;
+            } else {
+                spec.it_value.tv_sec = static_cast<time_t>(ns / 1'000'000'000LL);
+                spec.it_value.tv_nsec = static_cast<long>(ns % 1'000'000'000LL);
+            }
+        }
+        (void)::timerfd_settime(timer.native_handle(), TFD_TIMER_ABSTIME, &spec, nullptr);
+    }
+#endif
     void RequestWakeup() noexcept {
         if (!wait_pending || wakeup_requested) return;
-        timer.cancel();
+        IoErrorCode ignored;
+        timer.cancel(ignored);
         wakeup_requested = true;
     }
     void ArmTimer() {
         // A live event at max() still needs a cancellable native wait.
         if (released || dispatching || heap.empty()) return;
         const auto deadline = heap.front()->deadline_;
+#if defined(__linux__)
+        if (wait_pending) {
+            if (deadline < armed_deadline && !wakeup_requested) {
+                SetTimerFd(deadline);
+                armed_deadline = deadline;
+            }
+            return;
+        }
+        common::CheckTestAllocationFault();
+        SetTimerFd(deadline);
+        timer.async_wait(net::posix::stream_descriptor::wait_read,
+                         [this](const IoErrorCode& ec) { OnTimer(ec); });
+#else
         if (wait_pending) {
             if (deadline < armed_deadline) RequestWakeup();
             return;
@@ -99,6 +160,7 @@ struct transport::TimeoutScheduler::Impl {
         timer.expires_at(deadline);
         common::CheckTestAllocationFault();
         timer.async_wait([this](const IoErrorCode& ec) { OnTimer(ec); });
+#endif
         armed_deadline = deadline;
         wait_pending = true;
         wakeup_requested = false;
@@ -115,6 +177,15 @@ namespace transport {
 void TimeoutScheduler::Impl::OnTimer(const IoErrorCode& ec) {
     wait_pending = false;
     wakeup_requested = false;
+#if defined(__linux__)
+    if (!ec) {
+        uint64_t expirations = 0;
+        ssize_t n = 0;
+        do {
+            n = ::read(timer.native_handle(), &expirations, sizeof(expirations));
+        } while (n < 0 && errno == EINTR);
+    }
+#endif
     if (released) {
         if (join) (void)join->try_send(IoErrorCode{});
         return;

@@ -421,6 +421,7 @@ private:
     size_t active_requests_ = 0;
     bool ready_ = false;
     bool cancelled_ = false;
+    bool read_eof_ = false;
     H2SendWindow conn_send_window_;
     uint32_t peer_initial_window_ = H2SendWindow::kDefault;
     int64_t connection_receive_window_ = kHttp2ConnectionReceiveWindow;

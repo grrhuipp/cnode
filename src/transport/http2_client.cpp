@@ -211,14 +211,13 @@ private:
             received_.pop_front();
 
             if (credit != 0) {
-                // After END_STREAM the peer sends no more DATA on this stream.
+                // 在挂起写 WINDOW_UPDATE 前先入账本地接收窗口，避免并发对端 DATA 触发误判。
+                conn_recv_window_ += credit;
                 if (!input_done_) {
-                    co_await SendWindowUpdates(*inner_, credit, stream_id_, credit);
-                    conn_recv_window_ += credit;
                     stream_recv_window_ += credit;
+                    co_await SendWindowUpdates(*inner_, credit, stream_id_, credit);
                 } else {
                     co_await SendWindowUpdates(*inner_, credit, stream_id_, 0);
-                    conn_recv_window_ += credit;
                 }
             }
         }

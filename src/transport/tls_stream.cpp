@@ -313,7 +313,7 @@ struct TlsStream::Impl final : private common::CancellationSubscription {
             OperationTimeoutScope<TcpStream, true> timeout_scope{*tcp, true};
             IoErrorCode wait_ec = io_error::operation_aborted;
             if (!completion.Cancelled() &&
-                cancellation.cancelled() == net::cancellation_type::none)
+                (deferred || cancellation.cancelled() == net::cancellation_type::none))
                 wait_ec = co_await tcp->WaitSocketReadable(waiting.bridge.Slot());
             ready = tcp->FinishReadableWait(wait_ec, completion.Cancelled());
         }
@@ -855,6 +855,49 @@ net::awaitable<common::MultiBuffer> TlsStream::ReadMultiBuffer() {
         return impl_->ReadMultiBuffer();
     }
     return ReadMultiBufferSlow();
+}
+
+bool TlsStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
+    if (!impl_->tcp->CanRead() || Cancellation().Stopped() || impl_->read_active) {
+        return false;
+    }
+    if (impl_->prepended_plaintext) {
+        out = std::move(impl_->prepended_plaintext->data);
+        impl_->prepended_plaintext.reset();
+        return true;
+    }
+    if (!handshake_done_) {
+        return false;
+    }
+    if (impl_->raw_read && SSL_pending(NativeSsl()) == 0) {
+        return impl_->tcp->TryReadMultiBuffer(out);
+    }
+    if ((SSL_get_shutdown(NativeSsl()) & SSL_RECEIVED_SHUTDOWN) != 0) {
+        return false;
+    }
+    const int pending = SSL_pending(NativeSsl());
+    if (pending <= 0) {
+        return false;
+    }
+    auto lease = impl_->engine_gate.TryAcquire();
+    if (!lease) {
+        return false;
+    }
+    common::BufferGuard buf{common::Buffer::New()};
+    if (!buf) {
+        return false;
+    }
+    const int wanted = static_cast<int>(
+        std::min<std::size_t>(buf->Available(), static_cast<std::size_t>(pending)));
+    if (ERR_peek_error() != 0) ERR_clear_error();
+    const int n = SSL_read(NativeSsl(), buf->Tail().data(), wanted);
+    if (ERR_peek_error() != 0) ERR_clear_error();
+    if (n <= 0) {
+        return false;
+    }
+    buf->Produce(static_cast<uint32_t>(n));
+    out = common::MultiBuffer{std::move(buf)};
+    return true;
 }
 
 net::awaitable<common::MultiBuffer> TlsStream::ReadMultiBufferSlow() {

@@ -312,12 +312,42 @@ bool TcpStream::DrainWriteAvailable(
 }
 
 bool TcpStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
-    if (!CanRead() || Cancellation().Stopped() || impl_->pending_data.empty()) {
+    if (!CanRead() || Cancellation().Stopped() ||
+        impl_->timeouts.Stopped() || impl_->timeouts.IsPending(true)) {
         return false;
     }
-    out = std::move(impl_->pending_data);
-    TouchActivity();
-    return true;
+    if (!impl_->pending_data.empty()) {
+        out = std::move(impl_->pending_data);
+        TouchActivity();
+        return true;
+    }
+    if (impl_->read_drain_budget == 0) {
+        return false;
+    }
+    common::BufferGuard buffer{common::Buffer::New()};
+    if (!buffer) {
+        return false;
+    }
+    --impl_->read_drain_budget;
+    ssize_t received = 0;
+    do {
+        received = ::recv(
+            impl_->socket.native_handle(),
+            buffer->Tail().data(),
+            buffer->Available(),
+            MSG_DONTWAIT);
+    } while (received < 0 && errno == EINTR);
+    if (received > 0) {
+        if (static_cast<size_t>(received) < buffer->Available()) {
+            impl_->read_drain_budget = 0;
+        }
+        buffer->Produce(static_cast<uint32_t>(received));
+        out = common::MultiBuffer{std::move(buffer)};
+        TouchActivity();
+        return true;
+    }
+    impl_->read_drain_budget = 0;
+    return false;
 }
 
 bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
@@ -971,6 +1001,7 @@ void SetupConnectedSocket(tcp::socket& sock) {
     IoErrorCode ec;
     auto fd = sock.native_handle();
 
+    sock.set_option(tcp::no_delay(true), ec);
     sock.set_option(net::socket_base::keep_alive(true), ec);
 
     // 60 seconds idle, then six probes 10 seconds apart.

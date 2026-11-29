@@ -331,6 +331,8 @@ private:
         };
         Http1MessageHead head;
         while (true) {
+            bool retry = false;
+            std::exception_ptr aborted;
             try {
                 const auto res = co_await ReadHttp1MessageHead(stream, head);
                 if (!res) {
@@ -349,16 +351,21 @@ private:
                 if (!should_retry(e)) {
                     throw;
                 }
+                retry = true;
+                aborted = std::current_exception();
             }
-            if ((co_await net::this_coro::cancellation_state).cancelled() !=
-                net::cancellation_type::none) {
-                co_await net::this_coro::reset_cancellation_state();
+            if (retry &&
+                (co_await net::this_coro::cancellation_state).cancelled() !=
+                    net::cancellation_type::none) {
+                std::rethrow_exception(aborted);
             }
         }
         // Connection: close forbids a following response. Discard read-ahead
         // and subsequent wire bytes, including optional chunk framing.
         head.storage = common::BufferGuard{};
         while (true) {
+            bool retry = false;
+            std::exception_ptr aborted;
             try {
                 if ((co_await stream.ReadMultiBuffer()).empty()) {
                     break;
@@ -367,10 +374,13 @@ private:
                 if (!should_retry(e)) {
                     throw;
                 }
+                retry = true;
+                aborted = std::current_exception();
             }
-            if ((co_await net::this_coro::cancellation_state).cancelled() !=
-                net::cancellation_type::none) {
-                co_await net::this_coro::reset_cancellation_state();
+            if (retry &&
+                (co_await net::this_coro::cancellation_state).cancelled() !=
+                    net::cancellation_type::none) {
+                std::rethrow_exception(aborted);
             }
         }
         co_return true;

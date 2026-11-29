@@ -1396,6 +1396,82 @@ TEST_P(AnyTlsInboundQueueFragments, PreservesPayloadAcrossRandomFrameBoundaries)
 INSTANTIATE_TEST_SUITE_P(Seeds, AnyTlsInboundQueueFragments, testing::Range(uint32_t{0}, uint32_t{16}));
 class MuxUdpLifecycle : public testing::TestWithParam<int> {};
 TEST_P(MuxUdpLifecycle, PreservesDatagramAndControlBoundariesAndReclaimsStorage) { RunMuxUdpCase(GetParam()); }
+
+TEST(MuxUdpLifecycle, LateUdpKeepWithTargetOnClosedSubSessionDoesNotBreakMuxConnection) {
+    net::io_context io;
+    DomainFixture domain(io);
+    StreamState stream(io);
+    MuxUdpDispatcher dispatcher(io);
+    app::StatsShard stats;
+    app::UserOnlineTracker tracker(domain.Coordinator());
+    const app::AdmissionEnvironment environment{
+        domain.Coordinator(), domain.Limiter(), tracker, stats};
+    app::ReceiverSettings receiver{
+        .inbound_tag = {}, .inbound_tags = {}, .protocol = {}, .stream_settings = {},
+        .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
+    const proxy::InboundSettings settings{
+        receiver.dispatch_policy, receiver.stream_settings.network_mode == transport::NetworkMode::Tcp,
+        receiver.stream_settings.IsTlsLike()};
+    common::Context context;
+    context.inbound.tag = "mux-udp-late-keep";
+    infra::TimeoutsConfig timeouts;
+    const common::TargetAddress target("127.0.0.1", 53);
+    const common::TargetAddress late_target("127.0.0.2", 5353);
+    std::array<uint8_t, common::kMaxFrameHeaderBytes> header{};
+    auto append = [&](size_t size) {
+        ASSERT_NE(size, 0u);
+        stream.input.insert(stream.input.end(), header.begin(), header.begin() + size);
+    };
+    append(common::EncodeNewHeaderTo(header, 1, common::NetworkType::UDP, target, 0, false));
+    append(common::EncodeNewHeaderTo(header, 2, common::NetworkType::UDP, target, 0, false));
+
+    bool returned = false;
+    std::exception_ptr failure;
+    net::cancellation_signal cancellation;
+    CleanupGuard cleanup([&] {
+        cancellation.emit(net::cancellation_type::all);
+        stream.closed = true;
+        stream.wake.cancel();
+        stream.write_wake.cancel();
+        dispatcher.gate.cancel();
+        io.restart();
+        while (!returned) io.run_one();
+        domain.Shutdown();
+    });
+    net::co_spawn(domain.Executor(),
+        RunMux(std::make_unique<Stream>(stream), dispatcher, settings, io, environment, context, stats, timeouts),
+        net::bind_cancellation_slot(cancellation.slot(),
+            [&](std::exception_ptr error, app::RelayResult) { failure = error; returned = true; }));
+    io.poll();
+    ASSERT_EQ(dispatcher.active, 2);
+
+    // Close sub-session 1 and let it retire, then send a late UDP KEEP carrying
+    // has_target for sid=1 before a valid KEEP + END on sub-session 2.
+    append(common::EncodeEndTo(header, 1));
+    stream.wake.cancel();
+    io.poll();
+    ASSERT_EQ(dispatcher.finished, 1);
+
+    append(common::EncodeKeepUDPHeaderTo(header, 1, late_target, 1));
+    stream.input.push_back(0x77);
+    append(common::EncodeKeepDataHeaderTo(header, 2, 1));
+    stream.input.push_back(0x42);
+    append(common::EncodeEndTo(header, 2));
+    stream.wake.cancel();
+    io.poll();
+    ASSERT_EQ(dispatcher.finished, 2);
+    EXPECT_FALSE(dispatcher.failure);
+    ASSERT_EQ(dispatcher.received.size(), 1u);
+    EXPECT_EQ(dispatcher.received[0].bytes, (std::vector<uint8_t>{0x42}));
+
+    cancellation.emit(net::cancellation_type::all);
+    stream.closed = true;
+    stream.wake.cancel();
+    io.run_for(100ms);
+    EXPECT_TRUE(returned);
+    EXPECT_FALSE(failure);
+    EXPECT_EQ(BufferCount(), 0);
+}
 INSTANTIATE_TEST_SUITE_P(Behaviors, MuxUdpLifecycle, testing::Range(0, 6),
     ([](const auto& info) {
         constexpr std::array names{"EndPayload", "EmptyNewAndEndData", "DrainQueuedEmptyDatagrams", "CancelQueuedEmptyDatagrams", "EmptyEndData", "NonemptyEndData"};

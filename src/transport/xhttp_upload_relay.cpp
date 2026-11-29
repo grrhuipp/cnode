@@ -139,9 +139,13 @@ struct XHttpUploadRelay::State {
         return index_in_link;
     }
 
-    void FreeSlot(Link& link, uint32_t index_in_link) {
+    void FreeSlot(Link& link, uint32_t index_in_link) noexcept {
         link.slots[index_in_link].busy = false;
-        link.free_slots.push_back(index_in_link);
+        try {
+            link.free_slots.push_back(index_in_link);
+        } catch (const std::bad_alloc&) {
+            // 槽位在溢出复用前保留，不让 OOM 破坏 noexcept 收尾。
+        }
     }
 
     [[nodiscard]] UploadSlot* SlotFor(Link& link, const RelayMessage& message) noexcept {
@@ -269,7 +273,7 @@ private:
         inbox_storage_ -= std::min(inbox_storage_, storage);
         pending_credit_ += storage;
         if (!relay_ || finished_ || ended_) return;
-        if (pending_credit_ < kCreditBatch && !inbox_.empty()) return;
+        if (pending_credit_ < kCreditBatch) return;
         relay_->Post(from_, RelayMessage{
             .kind = RelayKind::StreamCredit, .slot = slot_, .generation = generation_,
             .value = std::exchange(pending_credit_, 0)});

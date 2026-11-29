@@ -210,11 +210,11 @@ struct AnyTlsOutboundHandler::ClientSession {
     };
 
     ClientSession(net::io_context& io_context, std::unique_ptr<transport::AsyncStream> s,
-                  std::shared_ptr<const AnyTlsPaddingScheme>& published_scheme,
+                  std::weak_ptr<SessionPool> pool,
                   std::shared_ptr<const AnyTlsPaddingScheme> opening_scheme)
         : io_context_(io_context)
         , stream(std::move(s))
-        , published_scheme_(published_scheme)
+        , pool_(std::move(pool))
         , opening_scheme_(std::move(opening_scheme))
         , scheme_(opening_scheme_)
         , local_endpoint(stream->LocalEndpoint())
@@ -222,7 +222,7 @@ struct AnyTlsOutboundHandler::ClientSession {
 
     net::io_context& io_context_;
     std::unique_ptr<transport::AsyncStream> stream;
-    std::shared_ptr<const AnyTlsPaddingScheme>& published_scheme_;
+    std::weak_ptr<SessionPool> pool_;
     // Authentication, first settings, and first framed write use one snapshot.
     // Releasing it also records that settings have been sent successfully.
     std::shared_ptr<const AnyTlsPaddingScheme> opening_scheme_;
@@ -244,6 +244,9 @@ struct AnyTlsOutboundHandler::ClientSession {
     common::ErrorCode close_error = common::ErrorCode::OK;
 
     [[nodiscard]] bool IsClosed() const noexcept { return closed || !stream; }
+    static void PublishPoolPadding(
+        const std::weak_ptr<SessionPool>& pool,
+        std::shared_ptr<const AnyTlsPaddingScheme> scheme) noexcept;
 
     [[nodiscard]] common::ErrorCode ClosedError() const noexcept {
         return close_error != common::ErrorCode::OK ? close_error : common::ErrorCode::CONNECTION_CLOSED;
@@ -517,10 +520,12 @@ struct AnyTlsOutboundHandler::ClientSession {
                                 CloseAll(text.error());
                                 co_return;
                             }
-                            if (auto parsed = ParseAnyTlsPaddingScheme(*text)) {
-                                scheme_ = std::make_shared<const AnyTlsPaddingScheme>(
-                                    std::move(*parsed));
-                                published_scheme_ = scheme_;
+                            if (!closed) {
+                                if (auto parsed = ParseAnyTlsPaddingScheme(*text)) {
+                                    scheme_ = std::make_shared<const AnyTlsPaddingScheme>(
+                                        std::move(*parsed));
+                                    PublishPoolPadding(pool_, scheme_);
+                                }
                             }
                         }
                         break;
@@ -695,13 +700,18 @@ public:
         , check_interval_(check)
         , idle_timeout_(timeout)
         , minimum_idle_(minimum)
-        , tag_(name) {
+        , tag_(name)
+        , padding_(DefaultAnyTlsPaddingScheme()) {
         if (check <= Clock::duration::zero() || timeout <= Clock::duration::zero()) {
             throw std::invalid_argument("AnyTLS session intervals must be positive");
         }
     }
     SessionPool(const SessionPool&) = delete;
     SessionPool& operator=(const SessionPool&) = delete;
+
+    void PublishPadding(std::shared_ptr<const AnyTlsPaddingScheme> scheme) noexcept {
+        if (!retired_ && scheme) padding_ = std::move(scheme);
+    }
 
     template<class Accept>
     [[nodiscard]] Lease AcquireIf(Accept&& accept) {
@@ -740,7 +750,6 @@ public:
         common::Context& ctx,
         transport::OutboundDialer& dialer,
         const infra::AnyTlsSettings& settings,
-        std::shared_ptr<const AnyTlsPaddingScheme>& padding,
         const infra::TimeoutsConfig& timeouts);
 
     void Retire() noexcept {
@@ -873,9 +882,16 @@ private:
     const size_t minimum_idle_;
     const std::string tag_;
     std::vector<Entry> entries_;
+    std::shared_ptr<const AnyTlsPaddingScheme> padding_;
     bool retired_ = false;
     std::exception_ptr failure_;
 };
+
+void AnyTlsOutboundHandler::ClientSession::PublishPoolPadding(
+    const std::weak_ptr<SessionPool>& pool,
+    std::shared_ptr<const AnyTlsPaddingScheme> scheme) noexcept {
+    if (auto owner = pool.lock()) owner->PublishPadding(std::move(scheme));
+}
 
 struct AnyTlsOutboundHandler::LogicalStreamLease {
     bool& reusable;
@@ -1035,10 +1051,9 @@ AnyTlsOutboundHandler::SessionPool::AcquireOrDial(
     common::Context& ctx,
     transport::OutboundDialer& dialer,
     const infra::AnyTlsSettings& settings,
-    std::shared_ptr<const AnyTlsPaddingScheme>& padding,
     const infra::TimeoutsConfig& timeouts) {
     const auto ordered_bind = dialer.SelectOrderedBind(ctx);
-    auto opening_scheme = padding;
+    auto opening_scheme = padding_;
     auto transport_lease = ordered_bind
         ? AcquireIf([&](const ClientSession& physical) {
             const auto& remote = physical.remote_endpoint;
@@ -1060,7 +1075,7 @@ AnyTlsOutboundHandler::SessionPool::AcquireOrDial(
         co_return tl::unexpected(dialed.error());
     }
     auto session = std::make_shared<ClientSession>(
-        dialer.IoContext(), std::move(*dialed), padding,
+        dialer.IoContext(), std::move(*dialed), this->weak_from_this(),
         std::move(opening_scheme));
     co_return Adopt(session);
 }
@@ -1147,7 +1162,7 @@ struct AnyTlsOutboundHandler::Session final : OutboundSession {
     net::awaitable<OutboundPrepareResult<LogicalEndpoint, UotEndpoint>> Prepare() {
         auto& [ctx, dialer, timeouts] = context;
         auto acquired = co_await owner.pool_->AcquireOrDial(
-            ctx, dialer, *owner.settings_, owner.padding_, timeouts);
+            ctx, dialer, *owner.settings_, timeouts);
         if (!acquired) co_return tl::unexpected(acquired.error());
         transport_lease = std::move(*acquired);
         session = transport_lease.Get().get();
@@ -1230,7 +1245,6 @@ AnyTlsOutboundHandler::AnyTlsOutboundHandler(std::string_view tag,
                  common::AwaitableTaskGroup& tasks)
     : Outbound(std::in_place_type<AnyTlsOutboundHandler>)
     , settings_(std::move(settings))
-    , padding_(DefaultAnyTlsPaddingScheme())
     , pool_(std::make_shared<SessionPool>(
           io_context, tasks, settings_->idle_session_check_interval,
           settings_->idle_session_timeout, settings_->min_idle_sessions, tag)) {}

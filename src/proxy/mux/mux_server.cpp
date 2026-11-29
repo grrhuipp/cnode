@@ -1290,7 +1290,7 @@ private:
                     MuxSubSession* sub = session_it == sub_sessions.end()
                         ? nullptr
                         : session_it->second.get();
-                    if ((!sub || !sub->IsUdp()) && hdr.has_target) {
+                    if (sub && !sub->IsUdp() && hdr.has_target) {
                         result.error = common::ErrorCode::PROTOCOL_DECODE_FAILED;
                         running = false;
                         break;

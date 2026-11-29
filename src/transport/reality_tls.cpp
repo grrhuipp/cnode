@@ -450,24 +450,29 @@ void RealityClientMsgCallback(int is_write,
                               const void* buf,
                               size_t len,
                               SSL* /*ssl*/,
-                              void* arg) {
+                              void* arg) noexcept {
     if (content_type != SSL3_RT_HANDSHAKE || !buf || len < 4 || !arg) {
         return;
     }
     auto* state = static_cast<RealityClientState*>(arg);
-    const auto* bytes = static_cast<const uint8_t*>(buf);
-    if (is_write && bytes[0] == SSL3_MT_CLIENT_HELLO) {
-        if (state->client_hello_raw.empty()) {
-            state->client_hello_raw.assign(bytes, bytes + len);
+    try {
+        const auto* bytes = static_cast<const uint8_t*>(buf);
+        if (is_write && bytes[0] == SSL3_MT_CLIENT_HELLO) {
+            if (state->client_hello_raw.empty()) {
+                state->client_hello_raw.assign(bytes, bytes + len);
+            }
+        } else if (!is_write && bytes[0] == SSL3_MT_SERVER_HELLO) {
+            if (len >= 4 + 2 + kTls13HelloRetryRequestRandom.size() &&
+                std::equal(kTls13HelloRetryRequestRandom.begin(),
+                           kTls13HelloRetryRequestRandom.end(),
+                           bytes + 6)) {
+                return;
+            }
+            state->server_hello_raw.assign(bytes, bytes + len);
         }
-    } else if (!is_write && bytes[0] == SSL3_MT_SERVER_HELLO) {
-        if (len >= 4 + 2 + kTls13HelloRetryRequestRandom.size() &&
-            std::equal(kTls13HelloRetryRequestRandom.begin(),
-                       kTls13HelloRetryRequestRandom.end(),
-                       bytes + 6)) {
-            return;
-        }
-        state->server_hello_raw.assign(bytes, bytes + len);
+    } catch (...) {
+        state->client_hello_raw.clear();
+        state->server_hello_raw.clear();
     }
 }
 int RealityClientHelloCallback(SSL* /*ssl*/,
@@ -479,47 +484,51 @@ int RealityClientHelloCallback(SSL* /*ssl*/,
                                size_t client_hello_len,
                                uint8_t* out_session_id,
                                size_t out_session_id_len,
-                               void* arg) {
-    auto* state = static_cast<RealityClientState*>(arg);
-    if (!state ||
-        !shared_secret ||
-        shared_secret_len != kRealityX25519KeySize ||
-        !client_random ||
-        client_random_len != kRealityRandomSize ||
-        !client_hello ||
-        client_hello_len == 0 ||
-        !out_session_id ||
-        out_session_id_len != kRealitySessionIdSize) {
+                               void* arg) noexcept {
+    try {
+        auto* state = static_cast<RealityClientState*>(arg);
+        if (!state ||
+            !shared_secret ||
+            shared_secret_len != kRealityX25519KeySize ||
+            !client_random ||
+            client_random_len != kRealityRandomSize ||
+            !client_hello ||
+            client_hello_len == 0 ||
+            !out_session_id ||
+            out_session_id_len != kRealitySessionIdSize) {
+            return 0;
+        }
+
+        auto auth_key = DeriveRealityAuthKey(
+            std::span<const uint8_t>(shared_secret, shared_secret_len),
+            std::span<const uint8_t, 20>(client_random, 20));
+        if (!auth_key) {
+            return 0;
+        }
+        const common::ScopedCleanse wipe_auth{*auth_key};
+
+        auto plain = BuildRealityClientAuthPlain(
+            std::span<const uint8_t, kRealityShortIdSize>(
+                state->short_id.data(), state->short_id.size()));
+        const common::ScopedCleanse wipe_plain{plain};
+        auto encrypted = SealRealitySessionId(
+            std::span<const uint8_t, 32>(auth_key->data(), auth_key->size()),
+            std::span<const uint8_t, kRealityAesGcmNonceSize>(
+                client_random + 20, kRealityAesGcmNonceSize),
+            std::span<const uint8_t, kRealityPlainAuthSize>(
+                plain.data(), plain.size()),
+            std::span<const uint8_t>(client_hello, client_hello_len));
+        if (!encrypted) {
+            return 0;
+        }
+
+        state->auth_key = *auth_key;
+        state->auth_key_ready = true;
+        std::copy(encrypted->begin(), encrypted->end(), out_session_id);
+        return 1;
+    } catch (...) {
         return 0;
     }
-
-    auto auth_key = DeriveRealityAuthKey(
-        std::span<const uint8_t>(shared_secret, shared_secret_len),
-        std::span<const uint8_t, 20>(client_random, 20));
-    if (!auth_key) {
-        return 0;
-    }
-    const common::ScopedCleanse wipe_auth{*auth_key};
-
-    auto plain = BuildRealityClientAuthPlain(
-        std::span<const uint8_t, kRealityShortIdSize>(
-            state->short_id.data(), state->short_id.size()));
-    const common::ScopedCleanse wipe_plain{plain};
-    auto encrypted = SealRealitySessionId(
-        std::span<const uint8_t, 32>(auth_key->data(), auth_key->size()),
-        std::span<const uint8_t, kRealityAesGcmNonceSize>(
-            client_random + 20, kRealityAesGcmNonceSize),
-        std::span<const uint8_t, kRealityPlainAuthSize>(
-            plain.data(), plain.size()),
-        std::span<const uint8_t>(client_hello, client_hello_len));
-    if (!encrypted) {
-        return 0;
-    }
-
-    state->auth_key = *auth_key;
-    state->auth_key_ready = true;
-    std::copy(encrypted->begin(), encrypted->end(), out_session_id);
-    return 1;
 }
 
 
@@ -803,7 +812,7 @@ void RealityServerMsgCallback(int is_write,
                               const void* buf,
                               size_t len,
                               SSL* ssl,
-                              void* /*arg*/) {
+                              void* /*arg*/) noexcept {
     if (!is_write || content_type != SSL3_RT_HANDSHAKE || !buf || len < 4 || !ssl) {
         return;
     }
@@ -832,35 +841,39 @@ void RealityServerMsgCallback(int is_write,
         }
     } cleanup{ssl};
 
-    auto* conn_state = static_cast<RealityServerConnState*>(
-        SSL_get_ex_data(ssl, RealityConnStateExIndex()));
-    if (!conn_state) {
-        SSL_certs_clear(ssl);
-        return;
-    }
+    try {
+        auto* conn_state = static_cast<RealityServerConnState*>(
+            SSL_get_ex_data(ssl, RealityConnStateExIndex()));
+        if (!conn_state) {
+            SSL_certs_clear(ssl);
+            return;
+        }
 
-    std::array<uint8_t, 64> mldsa_msg{};
-    const common::ScopedCleanse wipe_mldsa_msg{mldsa_msg};
-    if (!ComputeRealityTranscriptHmac(
-            conn_state->auth_key,
-            state->ed25519_public,
-            conn_state->client_hello_raw,
-            std::span<const uint8_t>(bytes, len),
-            mldsa_msg)) {
-        SSL_certs_clear(ssl);
-        return;
-    }
+        std::array<uint8_t, 64> mldsa_msg{};
+        const common::ScopedCleanse wipe_mldsa_msg{mldsa_msg};
+        if (!ComputeRealityTranscriptHmac(
+                conn_state->auth_key,
+                state->ed25519_public,
+                conn_state->client_hello_raw,
+                std::span<const uint8_t>(bytes, len),
+                mldsa_msg)) {
+            SSL_certs_clear(ssl);
+            return;
+        }
 
-    std::array<uint8_t, kRealityMldsa65SignatureSize> mldsa_sig{};
-    static_assert(mldsa_sig.size() == MLDSA65_SIGNATURE_BYTES);
-    if (MLDSA65_sign(mldsa_sig.data(), state->mldsa65_key.get(),
-                     mldsa_msg.data(), mldsa_msg.size(), nullptr, 0) != 1) {
-        SSL_certs_clear(ssl);
-        return;
-    }
+        std::array<uint8_t, kRealityMldsa65SignatureSize> mldsa_sig{};
+        static_assert(mldsa_sig.size() == MLDSA65_SIGNATURE_BYTES);
+        if (MLDSA65_sign(mldsa_sig.data(), state->mldsa65_key.get(),
+                         mldsa_msg.data(), mldsa_msg.size(), nullptr, 0) != 1) {
+            SSL_certs_clear(ssl);
+            return;
+        }
 
-    auto cert = BuildRealityCertificate(*state, conn_state->auth_key, mldsa_sig);
-    if (!cert || SSL_use_certificate(ssl, cert.get()) != 1) {
+        auto cert = BuildRealityCertificate(*state, conn_state->auth_key, mldsa_sig);
+        if (!cert || SSL_use_certificate(ssl, cert.get()) != 1) {
+            SSL_certs_clear(ssl);
+        }
+    } catch (...) {
         SSL_certs_clear(ssl);
     }
 }
@@ -1037,80 +1050,84 @@ VerifyRealityClientHelloHandshake(
 }
 
 [[nodiscard]] ssl_select_cert_result_t RealitySelectCertificateCallback(
-    const SSL_CLIENT_HELLO* hello) {
-    auto fail = [](std::string_view reason) {
-        LOG_NET_DEBUG("REALITY server handshake rejected > {}", reason);
-        return ssl_select_cert_error;
-    };
+    const SSL_CLIENT_HELLO* hello) noexcept {
+    try {
+        auto fail = [](std::string_view reason) {
+            LOG_NET_DEBUG("REALITY server handshake rejected > {}", reason);
+            return ssl_select_cert_error;
+        };
 
-    if (!hello || !hello->ssl || !hello->client_hello ||
-        hello->client_hello_len > 0x00ffffff ||
-        hello->random_len != kRealityRandomSize ||
-        hello->session_id_len != kRealitySessionIdSize) {
-        return fail("invalid client hello shape");
-    }
-
-    auto* ssl_ctx = SSL_get_SSL_CTX(hello->ssl);
-    auto* state = static_cast<RealityServerState*>(
-        SSL_CTX_get_ex_data(ssl_ctx, RealityStateExIndex()));
-    if (!state) {
-        return fail("missing server state");
-    }
-
-    auto* conn_state = static_cast<RealityServerConnState*>(
-        SSL_get_ex_data(hello->ssl, RealityConnStateExIndex()));
-    std::array<uint8_t, 32> stack_auth_key{};
-    const common::ScopedCleanse wipe_stack_auth{stack_auth_key};
-    const uint8_t* auth_key_ptr = nullptr;
-    if (conn_state) {
-        auth_key_ptr = conn_state->auth_key.data();
-    } else if (state->mldsa65_key) {
-        auto verified = VerifyRealityClientHelloHandshake(
-            FramedClientHello(*hello), *state);
-        if (!verified) {
-            return fail("client hello verification failed");
+        if (!hello || !hello->ssl || !hello->client_hello ||
+            hello->client_hello_len > 0x00ffffff ||
+            hello->random_len != kRealityRandomSize ||
+            hello->session_id_len != kRealitySessionIdSize) {
+            return fail("invalid client hello shape");
         }
-        if (SSL_set_ex_data(
-                hello->ssl, RealityConnStateExIndex(), verified.get()) != 1) {
-            return fail("failed to store REALITY connection state");
+
+        auto* ssl_ctx = SSL_get_SSL_CTX(hello->ssl);
+        auto* state = static_cast<RealityServerState*>(
+            SSL_CTX_get_ex_data(ssl_ctx, RealityStateExIndex()));
+        if (!state) {
+            return fail("missing server state");
         }
-        auth_key_ptr = verified.release()->auth_key.data();
-    } else {
-        std::array<uint8_t, 2048> stack_hello{};
-        std::vector<uint8_t> heap_hello;
-        const size_t framed_size = FramedClientHelloSize(*hello);
-        std::span<uint8_t> framed_span;
-        if (framed_size <= stack_hello.size()) {
-            framed_span = {stack_hello.data(), framed_size};
+
+        auto* conn_state = static_cast<RealityServerConnState*>(
+            SSL_get_ex_data(hello->ssl, RealityConnStateExIndex()));
+        std::array<uint8_t, 32> stack_auth_key{};
+        const common::ScopedCleanse wipe_stack_auth{stack_auth_key};
+        const uint8_t* auth_key_ptr = nullptr;
+        if (conn_state) {
+            auth_key_ptr = conn_state->auth_key.data();
+        } else if (state->mldsa65_key) {
+            auto verified = VerifyRealityClientHelloHandshake(
+                FramedClientHello(*hello), *state);
+            if (!verified) {
+                return fail("client hello verification failed");
+            }
+            if (SSL_set_ex_data(
+                    hello->ssl, RealityConnStateExIndex(), verified.get()) != 1) {
+                return fail("failed to store REALITY connection state");
+            }
+            auth_key_ptr = verified.release()->auth_key.data();
         } else {
-            heap_hello.resize(framed_size);
-            framed_span = heap_hello;
+            std::array<uint8_t, 2048> stack_hello{};
+            std::vector<uint8_t> heap_hello;
+            const size_t framed_size = FramedClientHelloSize(*hello);
+            std::span<uint8_t> framed_span;
+            if (framed_size <= stack_hello.size()) {
+                framed_span = {stack_hello.data(), framed_size};
+            } else {
+                heap_hello.resize(framed_size);
+                framed_span = heap_hello;
+            }
+            WriteFramedClientHello(*hello, framed_span);
+            auto verified_key = VerifyRealityClientHelloAuthKey(framed_span, *state);
+            if (!verified_key) {
+                return fail("client hello verification failed");
+            }
+            stack_auth_key = *verified_key;
+            OPENSSL_cleanse(verified_key->data(), verified_key->size());
+            auth_key_ptr = stack_auth_key.data();
         }
-        WriteFramedClientHello(*hello, framed_span);
-        auto verified_key = VerifyRealityClientHelloAuthKey(framed_span, *state);
-        if (!verified_key) {
-            return fail("client hello verification failed");
-        }
-        stack_auth_key = *verified_key;
-        OPENSSL_cleanse(verified_key->data(), verified_key->size());
-        auth_key_ptr = stack_auth_key.data();
-    }
 
-    auto cert = BuildRealityCertificate(
-        *state,
-        std::span<const uint8_t, 32>(auth_key_ptr, 32));
-    if (!cert) {
-        return fail("ephemeral Ed25519 certificate build failed");
+        auto cert = BuildRealityCertificate(
+            *state,
+            std::span<const uint8_t, 32>(auth_key_ptr, 32));
+        if (!cert) {
+            return fail("ephemeral Ed25519 certificate build failed");
+        }
+        if (SSL_use_certificate(hello->ssl, cert.get()) != 1 ||
+            SSL_use_PrivateKey(hello->ssl, state->ed25519_key.get()) != 1) {
+            return fail("failed to install REALITY certificate on SSL connection");
+        }
+        if (!state->mldsa65_key) {
+            ClearRealityServerConnState(hello->ssl);
+        }
+        LOG_NET_DEBUG("REALITY server handshake authenticated");
+        return ssl_select_cert_success;
+    } catch (...) {
+        return ssl_select_cert_error;
     }
-    if (SSL_use_certificate(hello->ssl, cert.get()) != 1 ||
-        SSL_use_PrivateKey(hello->ssl, state->ed25519_key.get()) != 1) {
-        return fail("failed to install REALITY certificate on SSL connection");
-    }
-    if (!state->mldsa65_key) {
-        ClearRealityServerConnState(hello->ssl);
-    }
-    LOG_NET_DEBUG("REALITY server handshake authenticated");
-    return ssl_select_cert_success;
 }
 
 [[nodiscard]] std::unique_ptr<RealityServerState> BuildRealityServerState(

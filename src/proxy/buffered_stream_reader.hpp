@@ -74,6 +74,13 @@ public:
         if (pending_.byte_size() != 0) return TakePending();
         return src_.ReadMultiBuffer();
     }
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        if (pending_.byte_size() != 0) {
+            out = std::move(pending_);
+            return true;
+        }
+        return src_.TryReadMultiBuffer(out);
+    }
 
 private:
     // 精确消费与只缓冲两种读取共用这一处 I/O、追加和取消处理。

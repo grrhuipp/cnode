@@ -662,6 +662,9 @@ net::awaitable<bool> Http2ServerSession::WriteDataSerialized(
                                         conn_send_window_.Available(),
                                         send_window.Available()});
         if (credit == 0) {
+            if (read_eof_) {
+                co_return false;
+            }
             write_lease.Reset();
             const auto sub = it->second;
             co_await sub->WaitSendCredit();
@@ -689,7 +692,14 @@ net::awaitable<void> Http2ServerSession::RunReadLoop() {
             if (!frame) {
                 const bool ended = std::all_of(streams_.begin(), streams_.end(),
                     [](const auto& entry) { return entry.second->InputEnded(); });
-                if (ended) co_return;
+                if (ended) {
+                    read_eof_ = true;
+                    for (auto& [id, sub] : streams_) {
+                        (void)id;
+                        sub->WakeSendWaiter();
+                    }
+                    co_return;
+                }
                 throw IoSystemError(io_error::connection_reset, "HTTP/2 missing END_STREAM");
             }
 
@@ -887,8 +897,16 @@ net::awaitable<void> Http2ServerSession::RunUpload(
                 // Borrows the session `target` owns: ends before `target` lets go.
                 XHttpPacketUpload packet(target, *upload);
                 common::MultiBuffer payload;
-                // The HTTP/2 stream is exactly one POST body; only the upload budget bounds it.
-                while (co_await packet.Read(payload, std::numeric_limits<size_t>::max()) != 0) {
+                // 单次 PacketUp POST 受会话 4 MiB 上限约束，避免跨 Worker 预留超过预算时自锁。
+                while (true) {
+                    const size_t remaining = XHttpPacketQueue::kMaxQueuedBytes - payload.byte_size();
+                    if (remaining == 0) {
+                        uint8_t excess = 0;
+                        if (co_await upload->AsyncRead(net::buffer(&excess, 1)) == 0) break;
+                        throw IoSystemError(io_error::no_buffer_space);
+                    }
+                    const size_t n = co_await packet.Read(payload, remaining);
+                    if (n == 0) break;
                 }
                 const auto commit = packet.Local()
                     ? packet.CommitLocal(seq, std::move(payload))

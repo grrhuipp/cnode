@@ -196,8 +196,8 @@ private:
 class AnyTlsOutboundHandler final : public Outbound {
 public:
     // `tasks` accounts and joins physical readers on the Worker thread.
-    // Idle sessions are pooled locally; negotiated padding is published to
-    // AnyTlsOutboundHandler::padding_ and captured for each new handshake.
+    // Idle sessions and negotiated padding are owned by SessionPool so
+    // outliving physical loops never dangle into the retired outbound handler.
     AnyTlsOutboundHandler(std::string_view tag,
             net::io_context& io_context,
             std::shared_ptr<const infra::AnyTlsSettings> settings,
@@ -213,7 +213,6 @@ private:
     struct LogicalStreamLease;
 
     std::shared_ptr<const infra::AnyTlsSettings> settings_;
-    std::shared_ptr<const AnyTlsPaddingScheme> padding_;
     std::shared_ptr<SessionPool> pool_;
 };
 
