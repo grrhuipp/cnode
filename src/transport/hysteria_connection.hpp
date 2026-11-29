@@ -123,6 +123,9 @@ private:
     net::awaitable<void> Run();
     net::awaitable<void> WaitClosed();
     HysteriaSocketState* OutputSocket(const ngtcp2_path& path) const noexcept;
+    // Consume queued stream output, ACK/control frames, and datagrams cleanly;
+    // any flush error closes the connection instead of leaving queued state half-handled.
+    void FlushOrClose(ngtcp2_tstamp now) noexcept;
     void PublishExpiry(ngtcp2_tstamp now) noexcept;
     [[nodiscard]] ngtcp2_tstamp SyncTimestamp(ngtcp2_tstamp ts) noexcept {
         if (ts > core_->last_ts) core_->last_ts = ts;
@@ -223,6 +226,7 @@ private:
     bool in_flush_list_ = false;
     bool stats_open_ = false;
     bool in_ngtcp2_callback_ = false;
+    bool gso_supported_ = true;
     bool closed_ = false;
     // Socket whose full queue this connection waits on; compared only, never
     // dereferenced. While set, due timers wait for the socket's resume.

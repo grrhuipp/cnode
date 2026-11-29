@@ -3,7 +3,9 @@
 #include "transport/tls_stream.hpp"
 #include "transport/transport_security.hpp"
 #include "transport/link.hpp"
+#include <asio/post.hpp>
 #include <linux/filter.h>
+#include <netinet/in.h>
 #include <netinet/udp.h>
 #include <sys/socket.h>
 #include "common/scoped_cleanse.hpp"
@@ -525,6 +527,7 @@ int HysteriaConnection::PathValidated(ngtcp2_conn*, uint32_t,
         self.core_->local = *local;
         self.core_->remote = *remote;
         self.core_->default_socket = self.listener_->Resolve(*local);
+        self.gso_supported_ = true;
         try {
             LOG_CONN_DEBUG(self.base_context_,
                 "QUIC path validated worker={} remote={}:{} path_evidence=challenge",
@@ -580,6 +583,7 @@ void HysteriaConnection::Feed(HysteriaSocketState& socket, const udp::endpoint& 
             core_->remote = *selected_remote;
             core_->default_socket = (*selected_local == socket.local)
                 ? &socket : listener_->Resolve(*selected_local);
+            gso_supported_ = true;
             try {
                 LOG_CONN_DEBUG(base_context_,
                     "QUIC path updated worker={} remote={}:{} path_evidence=reused",
@@ -674,7 +678,8 @@ std::shared_ptr<QuicStreamState> HysteriaConnection::QueueStreamOutput(
     stream.queued_bytes += bytes;
     ScheduleStreamOutput(stream);
     if (core_->unsent_stream_bytes >= kImmediateFlushThresholdBytes) {
-        Flush(Timestamp());
+        FlushOrClose(Timestamp());
+        if (closed_) throw transport::LinkError(common::ErrorCode::CONNECTION_CLOSED);
     } else {
         listener_->ScheduleFlush(*this);
     }
@@ -712,7 +717,7 @@ void HysteriaConnection::CancelStream(int64_t stream_id) noexcept {
     if (state) state->RemoteReset();
     if (closed_) return;
     ngtcp2_conn_shutdown_stream(core_->quic, 0, stream_id, 0);
-    Flush();
+    listener_->ScheduleFlush(*this);
 }
 
 int HysteriaConnection::AckStreamData(ngtcp2_conn*, int64_t stream_id, uint64_t offset,
@@ -846,6 +851,15 @@ void HysteriaConnection::Flush() {
     Flush(Timestamp());
 }
 
+void HysteriaConnection::FlushOrClose(ngtcp2_tstamp now) noexcept {
+    try {
+        Flush(now);
+    } catch (...) {
+        Close();
+        listener_->environment.admission->stats.OnError();
+    }
+}
+
 void HysteriaConnection::Flush(ngtcp2_tstamp now) {
     if (!core_ || closed_ || in_ngtcp2_callback_) return;
     now = SyncTimestamp(now);
@@ -890,20 +904,30 @@ void HysteriaConnection::Flush(ngtcp2_tstamp now) {
             : listener_->Resolve(core_->local);
     core_->default_socket = default_socket;
 
+    const uint64_t cwnd_left = ngtcp2_conn_get_cwnd_left2(core_->quic);
+    const size_t cwnd_packets = cwnd_left == 0 ? 1
+        : std::max<size_t>(1, static_cast<size_t>((cwnd_left + max_pkt_len - 1) / max_pkt_len));
+    const size_t queued_budget =
+        (default_socket && default_socket->output.size() < kMaxQueuedSocketPackets)
+            ? (kMaxQueuedSocketPackets - default_socket->output.size()) : 0;
+    const bool multi_packet_expected =
+        core_->unsent_stream_bytes > max_pkt_len - 64 ||
+        core_->datagrams.size() > 1 ||
+        (core_->http && http_write_pending_);
     const size_t max_gso_total = core_->local.address().is_v6()
         ? kMaxGsoPayloadBytesV6 : kMaxGsoPayloadBytesV4;
     const size_t max_batch_segments = std::min<size_t>({
-        packet_limit, kMaxGsoSegments, max_gso_total / max_pkt_len});
-    const bool want_gso = max_batch_segments > 1 && default_socket &&
+        packet_limit, cwnd_packets, kMaxGsoSegments,
+        max_gso_total / max_pkt_len, queued_budget});
+    const bool want_gso = gso_supported_ && max_batch_segments > 1 && default_socket &&
         default_socket->output.empty() && default_socket->gso_supported &&
-        (core_->next_output_stream != nullptr || (core_->http && http_write_pending_) ||
-         core_->datagrams.size() > 1);
+        multi_packet_expected;
     std::unique_ptr<uint8_t, MiFreeDeleter> gso_storage;
     if (want_gso) {
         gso_storage.reset(static_cast<uint8_t*>(
             common::TryAllocateProcessRaw(max_batch_segments * max_pkt_len, 64)));
     }
-    uint8_t* const batch_buf = gso_storage.get();
+    uint8_t* batch_buf = gso_storage.get();
     std::array<uint8_t, kMaxTxUdpPayloadSize> single_packet;
 
     HysteriaSocketState* batch_socket = nullptr;
@@ -926,6 +950,10 @@ void HysteriaConnection::Flush(ngtcp2_tstamp now) {
         batch_bytes = 0;
         batch_segments = 0;
         batch_gso_size = 0;
+        if (default_socket &&
+            (!default_socket->output.empty() || !default_socket->gso_supported || !gso_supported_)) {
+            batch_buf = nullptr;
+        }
         return res;
     };
 
@@ -1012,11 +1040,18 @@ void HysteriaConnection::Flush(ngtcp2_tstamp now) {
             Close();
             return false;
         }
-        if (prev_res == HysteriaIngress::SocketOutput::Full) {
+        if (prev_res == HysteriaIngress::SocketOutput::Full || !batch_buf) {
             const auto tail_res = listener_->Queue(
                 *output_socket, {pkt_ptr, pkt_len}, target_remote, *this);
-            if (tail_res == HysteriaIngress::SocketOutput::Closed) Close();
-            return false;
+            if (tail_res == HysteriaIngress::SocketOutput::Closed) {
+                Close();
+                return false;
+            }
+            if (prev_res == HysteriaIngress::SocketOutput::Full ||
+                tail_res == HysteriaIngress::SocketOutput::Full) {
+                return false;
+            }
+            return true;
         }
         std::memmove(batch_buf, pkt_ptr, pkt_len);
         batch_socket = output_socket;
@@ -1031,7 +1066,11 @@ void HysteriaConnection::Flush(ngtcp2_tstamp now) {
     size_t packets = 0;
     for (size_t attempt = 0;
          attempt < attempt_limit && packets < packet_limit; ++attempt) {
-        if (default_socket && listener_->AwaitSocketRoom(*default_socket, *this)) {
+        if (default_socket &&
+            default_socket->output.size() + batch_segments >= kMaxQueuedSocketPackets) {
+            finish_batch();
+            if (listener_->AwaitSocketRoom(*default_socket, *this)) return;
+        } else if (default_socket && listener_->AwaitSocketRoom(*default_socket, *this)) {
             finish_batch();
             return;
         }
@@ -1279,7 +1318,7 @@ void HysteriaConnection::Refuse() noexcept {
         ngtcp2_pkt_info packet_info{};
         const auto written = ngtcp2_conn_write_connection_close(
             core_->quic, &path, &packet_info, packet.data(), packet.size(),
-            &error, Timestamp());
+            &error, SyncTimestamp(Timestamp()));
         if (written > 0) {
             try {
                 if (auto* socket = OutputSocket(path))
@@ -1424,7 +1463,7 @@ void HysteriaConnection::OpenV1UdpSession(
     stream.unsent_stream_bytes += response_size;
     core_->unsent_stream_bytes += response_size;
     ScheduleStreamOutput(stream);
-    Flush();
+    FlushOrClose(Timestamp());
 }
 
 net::awaitable<void> HysteriaConnection::DeliverStream(
@@ -1905,9 +1944,9 @@ HysteriaUdpSend HysteriaConnection::SendUdpMessage(
             if (!closed_ &&
                 (http_write_pending_ || core_->next_output_stream != nullptr ||
                  !core_->datagrams.empty())) {
-                Flush();
+                FlushOrClose(Timestamp());
             }
-            return HysteriaUdpSend::Sent;
+            return closed_ ? kDropped : HysteriaUdpSend::Sent;
         }
         if (closed_) return kDropped;
         std::vector<uint8_t> queued(*hdr_len + payload.size());
@@ -1916,8 +1955,8 @@ HysteriaUdpSend HysteriaConnection::SendUdpMessage(
             std::memcpy(queued.data() + *hdr_len, payload.data(), payload.size());
         }
         core_->datagrams.push_back(std::move(queued));
-        Flush();
-        return HysteriaUdpSend::Sent;
+        FlushOrClose(Timestamp());
+        return closed_ ? kDropped : HysteriaUdpSend::Sent;
     }
     try {
         for (size_t index = 0; index < fragments; ++index) {
@@ -1938,8 +1977,8 @@ HysteriaUdpSend HysteriaConnection::SendUdpMessage(
             core_->datagrams.pop_back();
         throw;
     }
-    Flush();
-    return HysteriaUdpSend::Sent;
+    FlushOrClose(Timestamp());
+    return closed_ ? kDropped : HysteriaUdpSend::Sent;
 }
 
 void HysteriaConnection::AwaitDatagramRoom(UdpSessionStream& session) {
@@ -2039,7 +2078,7 @@ HysteriaIngress::SocketOutput HysteriaIngress::QueueGso(
     uint16_t segment_size, const udp::endpoint& remote, HysteriaConnection& connection) {
     if (stopping || !socket.socket || !socket.socket->is_open()) return SocketOutput::Closed;
     if (segment_size == 0 || data.size() <= segment_size ||
-        !socket.output.empty() || !socket.gso_supported) {
+        !socket.output.empty() || !socket.gso_supported || !connection.gso_supported_) {
         if (segment_size == 0 || data.size() <= segment_size) {
             return Queue(socket, data, remote, connection);
         }
@@ -2074,10 +2113,13 @@ HysteriaIngress::SocketOutput HysteriaIngress::QueueGso(
 
     const int err = errno;
     if (err == EBADF || err == ECANCELED) return SocketOutput::Closed;
-    if (err == EIO || err == EINVAL || err == ENOPROTOOPT || err == EOPNOTSUPP) {
+    if (err == ENOPROTOOPT || err == EOPNOTSUPP) {
         socket.gso_supported = false;
+    } else if (err == EIO || err == EINVAL) {
+        connection.gso_supported_ = false;
     }
-    if (err == EAGAIN || err == EWOULDBLOCK || err == EMSGSIZE || !socket.gso_supported) {
+    if (err == EAGAIN || err == EWOULDBLOCK || err == EMSGSIZE ||
+        !socket.gso_supported || !connection.gso_supported_) {
         for (size_t off = 0; off < data.size(); off += segment_size) {
             const size_t len = std::min<size_t>(segment_size, data.size() - off);
             const auto res = Queue(socket, data.subspan(off, len), remote, connection);
@@ -2154,6 +2196,7 @@ HysteriaSocketState* HysteriaIngress::Resolve(const udp::endpoint& local) noexce
 void HysteriaIngress::QueueFlush(HysteriaConnection& connection) noexcept {
     if (stopping || connection.closed_ || connection.in_flush_list_) return;
     connection.in_flush_list_ = true;
+    ++pending_flush_count_;
     connection.pending_flush_prev_ = pending_flush_tail_;
     connection.pending_flush_next_ = nullptr;
     if (pending_flush_tail_) pending_flush_tail_->pending_flush_next_ = &connection;
@@ -2185,41 +2228,34 @@ void HysteriaIngress::UnlinkPendingFlush(HysteriaConnection& connection) noexcep
     connection.pending_flush_prev_ = nullptr;
     connection.pending_flush_next_ = nullptr;
     connection.in_flush_list_ = false;
+    --pending_flush_count_;
 }
 
 void HysteriaIngress::DrainPendingFlushes() noexcept {
     flush_scheduled_ = false;
-    if (!pending_flush_head_) return;
-    HysteriaConnection* cursor = pending_flush_head_;
-    pending_flush_head_ = nullptr;
-    pending_flush_tail_ = nullptr;
+    size_t budget = pending_flush_count_;
+    if (budget == 0) return;
     const auto now = stopping ? ngtcp2_tstamp{0} : Timestamp();
-    while (cursor) {
-        auto* connection = cursor;
-        cursor = cursor->pending_flush_next_;
-        connection->pending_flush_prev_ = nullptr;
-        connection->pending_flush_next_ = nullptr;
-        connection->in_flush_list_ = false;
+    while (budget-- != 0 && pending_flush_head_) {
+        auto* connection = pending_flush_head_;
+        UnlinkPendingFlush(*connection);
         if (stopping) continue;
         auto keep_alive = connection->shared_from_this();
         if (!connection->Closed() && connection->core_ && connection->core_->quic) {
-            try {
-                connection->Flush(now);
-            } catch (...) {
-                connection->Close();
-                environment.admission->stats.OnError();
-            }
+            connection->FlushOrClose(now);
         }
+    }
+    if (pending_flush_head_ && !stopping && !flush_scheduled_) {
+        flush_scheduled_ = true;
+        (void)flush_signal.try_send(IoErrorCode{});
     }
 }
 
 net::awaitable<void> HysteriaIngress::FlushLoop() {
     while (!stopping) {
-        if (!pending_flush_head_) {
-            auto [error] = co_await flush_signal.async_receive(
-                net::as_tuple(net::use_awaitable));
-            if (stopping || error) co_return;
-        }
+        auto [error] = co_await flush_signal.async_receive(
+            net::as_tuple(net::use_awaitable));
+        if (stopping || error) co_return;
         DrainPendingFlushes();
     }
 }
@@ -2292,10 +2328,13 @@ net::awaitable<void> HysteriaIngress::SendLoop(std::shared_ptr<HysteriaSocketSta
             if (!socket->blocked.empty() && socket->output.size() <= kResumeQueuedSocketPackets)
                 ResumeBlockedConnections(*socket);
         }
-        if (blocked && !stopping && socket->socket && socket->socket->is_open()) {
+        if (stopping || !socket->socket || !socket->socket->is_open()) co_return;
+        if (blocked) {
             auto [wait_ec] = co_await socket->socket->async_wait(
                 udp::socket::wait_write, net::as_tuple(net::use_awaitable));
             if (wait_ec == net::error::operation_aborted) co_return;
+        } else if (!socket->output.empty()) {
+            co_await net::post(io, net::use_awaitable);
         }
     }
 }
@@ -2317,6 +2356,33 @@ HysteriaIngress::SocketPtr HysteriaIngress::AttachSocket(
     if (error) return {};
     state->socket->non_blocking(true, error);
     if (error) return {};
+    // RFC 9000 §14.3 requires PMTUD probe datagrams to forbid IP fragmentation.
+    const int fd = static_cast<int>(state->socket->native_handle());
+    if (state->local.address().is_v6()) {
+#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_PROBE)
+        int val = IPV6_PMTUDISC_PROBE;
+        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &val, sizeof(val)) != 0) {
+#ifdef IPV6_PMTUDISC_DO
+            val = IPV6_PMTUDISC_DO;
+            (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &val, sizeof(val));
+#endif
+        }
+#endif
+#ifdef IPV6_DONTFRAG
+        int dontfrag = 1;
+        (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &dontfrag, sizeof(dontfrag));
+#endif
+    } else {
+#if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_PROBE)
+        int val = IP_PMTUDISC_PROBE;
+        if (::setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &val, sizeof(val)) != 0) {
+#ifdef IP_PMTUDISC_DO
+            val = IP_PMTUDISC_DO;
+            (void)::setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &val, sizeof(val));
+#endif
+        }
+#endif
+    }
     auto [it, inserted] = sockets.try_emplace(
         std::string(socket_key), state);
     return inserted ? it->second->socket : SocketPtr{};
@@ -2411,14 +2477,29 @@ const common::MultiBuffer& QuicStreamState::PendingInput() noexcept {
     if (input_chunks_.empty()) return kEmpty;
     if (input_chunks_.size() > 1 && input_chunks_.front().byte_size() < 8192) {
         common::MultiBuffer merged = std::move(input_chunks_.front());
-        input_chunks_.pop_front();
-        while (!input_chunks_.empty() && merged.byte_size() < 8192) {
-            const size_t want = std::min(
-                size_t{8192} - merged.byte_size(), input_chunks_.front().byte_size());
-            if (!input_chunks_.front().MovePrefixTo(merged, want)) break;
-            if (input_chunks_.front().empty()) input_chunks_.pop_front();
+        while (input_chunks_.size() > 1 && merged.byte_size() < 8192) {
+            input_chunks_.pop_front();
+            auto& next = input_chunks_.front();
+            const size_t want = std::min(size_t{8192} - merged.byte_size(), next.byte_size());
+            if (!next.MovePrefixTo(merged, want)) break;
+            if (next.empty()) {
+                if (input_chunks_.size() == 1) {
+                    next = std::move(merged);
+                    return next;
+                }
+                continue;
+            }
+            // Partially consumed |next|; keep |merged| ahead of it in an
+            // already-allocated head slot.
+            input_chunks_.push_front(std::move(merged));
+            return input_chunks_.front();
         }
-        input_chunks_.push_front(std::move(merged));
+        // Exhausted the 8192 budget or hit OOM while an empty front slot may remain.
+        if (input_chunks_.front().empty()) {
+            input_chunks_.front() = std::move(merged);
+        } else {
+            input_chunks_.push_front(std::move(merged));
+        }
     }
     return input_chunks_.front();
 }
@@ -2783,6 +2864,7 @@ bool UdpSessionStream::TryWriteMultiBuffer(common::MultiBuffer& packet) noexcept
     try {
         if (owner->SendUdpMessage(session_id_, *datagram.target,
                                   datagram.single_buffer->Bytes()) != HysteriaUdpSend::Full) {
+            if (closed_ || cancelled_) return false;
             packet.clear();
             return true;
         }

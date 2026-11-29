@@ -328,6 +328,7 @@ private:
         ConnectionId, std::shared_ptr<HysteriaConnection>, ConnectionIdHash> connections;
     HysteriaConnection* pending_flush_head_ = nullptr;
     HysteriaConnection* pending_flush_tail_ = nullptr;
+    size_t pending_flush_count_ = 0;
     common::SignalChannel flush_signal;
     bool flush_scheduled_ = false;
     // AsyncJoin 的唤醒信号：每个已启动任务结束时取消一次等待。

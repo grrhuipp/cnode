@@ -237,6 +237,16 @@ net::awaitable<void> RunUdpReceiveLoop(
         batch_buffer.Release();
         single_buffer.Release();
     };
+    struct BatchEndGuard final {
+        OnBatchEnd& callback;
+        bool& pending;
+        ~BatchEndGuard() noexcept {
+            if (pending) {
+                pending = false;
+                callback();
+            }
+        }
+    };
     while (true) {
         release_buffers();
         if (!is_owned(socket)) {
@@ -258,6 +268,7 @@ net::awaitable<void> RunUdpReceiveLoop(
         if (use_batch) {
             bool burst_mode = false;
             bool pending_batch_end = false;
+            BatchEndGuard batch_end_guard{on_batch_end, pending_batch_end};
             for (std::size_t round = 0; round < 3; ++round) {
                 if (!is_owned(socket)) {
                     release_buffers();
@@ -271,7 +282,6 @@ net::awaitable<void> RunUdpReceiveLoop(
                         } else if (discard_error) {
                             throw IoSystemError(discard_error);
                         }
-                        goto wait_next_read;
                     }
                     break;
                 }
@@ -335,32 +345,53 @@ net::awaitable<void> RunUdpReceiveLoop(
                     }
                 }
             }
-            if (pending_batch_end && is_owned(socket)) {
-                on_batch_end();
-            }
-            wait_next_read:
             continue;
         }
 
-        const auto storage = single_buffer.Prepare(max_wire_bytes);
-        if (storage.size() == 0) {
-            IoErrorCode discard_error;
-            if (DiscardHeadDatagram(*socket, discard_error)) {
-                on_resource_drop();
-            } else if (discard_error) {
-                throw IoSystemError(discard_error);
-            }
-            continue;
-        }
         bool processed_any = false;
+        BatchEndGuard batch_end_guard{on_batch_end, processed_any};
         for (std::size_t drained = 0; drained < kMaxBatch; ++drained) {
             if (!is_owned(socket)) {
                 release_buffers();
                 co_return;
             }
+            IoErrorCode receive_error;
+            const std::size_t available_bytes = PeekDatagramSize(*socket, receive_error);
+            if (!is_owned(socket)) {
+                release_buffers();
+                co_return;
+            }
+            if (receive_error) {
+                if (receive_error == io_error::would_block ||
+                    receive_error == io_error::try_again) {
+                    break;
+                }
+                if (IsTransientUdpReceiveError(receive_error)) {
+                    continue;
+                }
+                throw IoSystemError(receive_error);
+            }
+            if (available_bytes > max_wire_bytes) {
+                IoErrorCode discard_error;
+                if (DiscardHeadDatagram(*socket, discard_error)) {
+                    on_resource_drop();
+                } else if (discard_error) {
+                    throw IoSystemError(discard_error);
+                }
+                continue;
+            }
+            const auto storage = single_buffer.Prepare(available_bytes);
+            if (storage.size() == 0) {
+                IoErrorCode discard_error;
+                if (DiscardHeadDatagram(*socket, discard_error)) {
+                    on_resource_drop();
+                } else if (discard_error) {
+                    throw IoSystemError(discard_error);
+                }
+                continue;
+            }
             udp::endpoint peer;
             std::size_t received_bytes = 0;
-            IoErrorCode receive_error;
             const int fd = static_cast<int>(socket->native_handle());
             const bool got = ReceiveSingleDatagram(
                 fd, storage, peer, received_bytes, receive_error);
@@ -392,9 +423,6 @@ net::awaitable<void> RunUdpReceiveLoop(
             } catch (const std::bad_alloc&) {
                 on_resource_drop();
             }
-        }
-        if (processed_any && is_owned(socket)) {
-            on_batch_end();
         }
     }
 }

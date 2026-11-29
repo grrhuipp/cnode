@@ -555,3 +555,85 @@ TEST(DatagramSocket, PeekDatagramSizeReportsHeadWithoutConsuming) {
     (void)::transport::PeekDatagramSize(receiver, error);
     EXPECT_TRUE(error == ::io_error::would_block || error == ::io_error::try_again);
 }
+
+TEST(DatagramSocket, RunUdpReceiveLoopNativeUdpUsesSmallBufferAndHandlesJumbo) {
+    ::net::io_context io;
+    auto receiver = std::make_shared<::udp::socket>(
+        io, ::udp::endpoint{::net::ip::address_v4::loopback(), 0});
+    receiver->non_blocking(true);
+    ::udp::socket sender(io, ::udp::v4());
+
+    const std::vector<uint8_t> small_payload(64, 0x2a);
+    std::vector<uint8_t> jumbo_payload(19999);
+    for (std::size_t i = 0; i < jumbo_payload.size(); ++i) {
+        jumbo_payload[i] = static_cast<uint8_t>(i % 251);
+    }
+    sender.send_to(::net::buffer(small_payload), receiver->local_endpoint());
+    sender.send_to(::net::buffer(jumbo_payload), receiver->local_endpoint());
+
+    bool owned = true;
+    std::vector<std::vector<uint8_t>> received;
+    std::size_t drops = 0;
+    std::size_t batch_ends = 0;
+    auto done = ::net::co_spawn(
+        io,
+        ::transport::RunUdpReceiveLoop(
+            receiver,
+            [&owned](const std::shared_ptr<::udp::socket>&) noexcept { return owned; },
+            [&](const ::udp::endpoint&, std::span<const uint8_t> payload) {
+                received.emplace_back(payload.begin(), payload.end());
+                if (received.size() == 2) {
+                    owned = false;
+                }
+            },
+            [&drops]() noexcept { ++drops; },
+            ::transport::UdpReceiveBuffer::kMaxWireBytes,
+            [&batch_ends]() noexcept { ++batch_ends; }),
+        ::net::use_future);
+    io.run();
+    done.get();
+
+    EXPECT_EQ(drops, 0u);
+    EXPECT_EQ(batch_ends, 1u);
+    ASSERT_EQ(received.size(), 2u);
+    EXPECT_EQ(received[0], small_payload);
+    EXPECT_EQ(received[1], jumbo_payload);
+}
+
+TEST(DatagramSocket, RunUdpReceiveLoopInvokesBatchEndOnEarlyOwnershipExit) {
+    ::net::io_context io;
+    auto receiver = std::make_shared<::udp::socket>(
+        io, ::udp::endpoint{::net::ip::address_v4::loopback(), 0});
+    receiver->non_blocking(true);
+    ::udp::socket sender(io, ::udp::v4());
+
+    const std::vector<uint8_t> packet(64, 0x7e);
+    for (int i = 0; i < 4; ++i) {
+        sender.send_to(::net::buffer(packet), receiver->local_endpoint());
+    }
+
+    bool owned = true;
+    std::size_t delivered = 0;
+    std::size_t drops = 0;
+    std::size_t batch_ends = 0;
+    auto done = ::net::co_spawn(
+        io,
+        ::transport::RunUdpReceiveLoop(
+            receiver,
+            [&owned](const std::shared_ptr<::udp::socket>&) noexcept { return owned; },
+            [&](const ::udp::endpoint&, std::span<const uint8_t>) {
+                if (++delivered == 3) {
+                    owned = false;
+                }
+            },
+            [&drops]() noexcept { ++drops; },
+            2048,
+            [&batch_ends]() noexcept { ++batch_ends; }),
+        ::net::use_future);
+    io.run();
+    done.get();
+
+    EXPECT_EQ(drops, 0u);
+    EXPECT_EQ(delivered, 3u);
+    EXPECT_EQ(batch_ends, 1u);
+}

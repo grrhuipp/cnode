@@ -65,6 +65,7 @@ enum Flag : uint8_t {
     kReadShutdown           = 1u << 1,
     kWriteShutdown          = 1u << 2,
     kDeferWriteCancellation = 1u << 4,
+    kWriteBlockedHint       = 1u << 5,
 };
 
 struct TcpStream::Impl {
@@ -320,6 +321,7 @@ bool TcpStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
 }
 
 bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
+    impl_->SetFlag(kWriteBlockedHint, false);
     if (!CanWrite() || Cancellation().Stopped() ||
         impl_->timeouts.Stopped() || impl_->timeouts.IsPending(false)) {
         return false;
@@ -334,7 +336,13 @@ bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
         sent = ::send(impl_->socket.native_handle(), bytes.data(),
                       bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
     } while (sent < 0 && errno == EINTR);
-    if (sent <= 0) {
+    if (sent < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            impl_->SetFlag(kWriteBlockedHint, true);
+        }
+        return false;
+    }
+    if (sent == 0) {
         return false;
     }
     TouchActivity();
@@ -344,15 +352,19 @@ bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
         return true;
     }
     (void)mb.DropPrefixBytes(written);
+    impl_->SetFlag(kWriteBlockedHint, true);
     return false;
 }
 
 net::awaitable<void> TcpStream::WriteMultiBuffer(common::MultiBuffer mb) {
-    return WriteBuffersFrom({}, 0, false, std::move(mb), true);
+    const bool blocked = impl_->HasFlag(kWriteBlockedHint);
+    impl_->SetFlag(kWriteBlockedHint, false);
+    return WriteBuffersFrom({}, 0, blocked, std::move(mb), true);
 }
 
 net::awaitable<void> TcpStream::WriteBuffers(
     std::span<const net::const_buffer> buffers) {
+    impl_->SetFlag(kWriteBlockedHint, false);
     return WriteBuffersFrom(buffers, 0, false);
 }
 
@@ -427,6 +439,7 @@ void TcpStream::ShutdownRead() {
 }
 
 void TcpStream::ShutdownWrite() {
+    impl_->SetFlag(kWriteBlockedHint, false);
     if (!impl_->socket.is_open() || impl_->HasFlag(kWriteShutdown)) {
         return;
     }
@@ -453,11 +466,13 @@ void TcpStream::Close() {
         impl_->socket.shutdown(tcp::socket::shutdown_both, ec);
         impl_->socket.close(ec);
     }
+    impl_->SetFlag(kWriteBlockedHint, false);
     impl_->SetFlag(kReadShutdown);
     impl_->SetFlag(kWriteShutdown);
 }
 
 void TcpStream::Cancel() noexcept {
+    impl_->SetFlag(kWriteBlockedHint, false);
     impl_->MarkCancelled();
     NotifyCancellation();
     if (impl_->socket.is_open()) {

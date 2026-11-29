@@ -556,6 +556,42 @@ TEST(QuicStreamWriteWait, CoroutineCancellationDoesNotBecomeAnAck) {
     });
 }
 
+TEST(QuicStreamInput, PendingInputMergesLastChunkWithoutAllocating) {
+    RunInDomain([](net::io_context& io) -> net::awaitable<void> {
+        const auto baseline = common::test_buffers_live;
+        {
+            QuicStreamState state(io, 20, {});
+            std::vector<uint8_t> first_chunk(common::Buffer::kSize);
+            for (size_t i = 0; i < first_chunk.size(); ++i) {
+                first_chunk[i] = static_cast<uint8_t>(i & 0xffu);
+            }
+            const std::array<uint8_t, 4> second_chunk{0xaa, 0xbb, 0xcc, 0xdd};
+            EXPECT_TRUE(state.PushInput(first_chunk, false));
+            EXPECT_TRUE(state.PushInput(second_chunk, true));
+            state.DiscardInput(common::Buffer::kSize - 2);
+
+            const auto rejected_before = common::rejected_process_allocations;
+            common::reject_next_process_allocation = true;
+            const auto& merged = state.PendingInput();
+            common::reject_next_process_allocation = false;
+            EXPECT_EQ(common::rejected_process_allocations, rejected_before);
+
+            const std::array<uint8_t, 6> expected{
+                first_chunk[common::Buffer::kSize - 2],
+                first_chunk[common::Buffer::kSize - 1],
+                0xaa, 0xbb, 0xcc, 0xdd};
+            const auto bytes = merged.FrontSpan();
+            EXPECT_EQ(bytes.size(), expected.size());
+            if (bytes.size() == expected.size()) {
+                EXPECT_TRUE(std::equal(bytes.begin(), bytes.end(), expected.begin()));
+            }
+            state.Cancel();
+        }
+        EXPECT_EQ(common::test_buffers_live, baseline);
+        co_return;
+    });
+}
+
 INSTANTIATE_TEST_SUITE_P(HostLifetime, QuicUdpCancellation, testing::Bool(),
     [](const testing::TestParamInfo<bool>& info) {
         return info.param ? "DestroyInCallback" : "KeepHost";
