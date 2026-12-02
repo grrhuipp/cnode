@@ -98,6 +98,12 @@ enum class DatagramTransport : uint8_t {
     Quic,
 };
 
+enum class TcpListenerMode : uint8_t {
+    Required,
+    None,
+    AcceptClose,
+};
+
 struct DatagramHandlerBuildResult {
     DatagramHandlerBuildStatus status =
         DatagramHandlerBuildStatus::Unsupported;
@@ -138,6 +144,7 @@ struct ProxyRegistration {
     // registration names to one concrete UserStore partition.
     std::optional<UserProtocol> user_protocol;
     DatagramTransport datagram_transport = DatagramTransport::None;
+    TcpListenerMode tcp_listener = TcpListenerMode::Required;
 
     InboundProtocolTraits traits{};
 
@@ -179,6 +186,9 @@ void RegisterProxy(std::string_view protocol, ProxyRegistration registration);
     std::string_view protocol);
 
 [[nodiscard]] DatagramTransport RegisteredDatagramTransport(
+    std::string_view protocol);
+
+[[nodiscard]] TcpListenerMode RegisteredTcpListenerMode(
     std::string_view protocol);
 
 [[nodiscard]] InboundProtocolTraits RegisteredProtocolTraits(std::string_view protocol);

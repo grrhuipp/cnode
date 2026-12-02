@@ -66,6 +66,7 @@ PreparedInbound PrepareInbound(const infra::InboundSpec& spec) {
             .protocol = spec.protocol,
             .tag = spec.tag,
             .listen = spec.listen,
+            .tcp_listener = RegisteredTcpListenerMode(spec.protocol),
         },
         .receiver = MakeReceiverSettings(
             spec.tag,
@@ -196,14 +197,15 @@ net::awaitable<InboundInstallFailure> InstallInbound(
     if (!worker.RegisterInbound(inbound.build_request, inbound.receiver)) {
         co_return InboundInstallFailure::Register;
     }
-    const bool quic_only =
-        RegisteredDatagramTransport(inbound.build_request.protocol) ==
-        DatagramTransport::Quic;
-    if (!quic_only && !worker.AddListener(inbound.binding)) {
+    if (inbound.binding.tcp_listener == TcpListenerMode::Required &&
+        !worker.AddListener(inbound.binding)) {
         co_return InboundInstallFailure::TcpListen;
     }
     if (!co_await worker.AddUdpListenerTask(inbound.binding, inbound.build_request)) {
         co_return InboundInstallFailure::UdpListen;
+    }
+    if (inbound.binding.tcp_listener == TcpListenerMode::AcceptClose) {
+        (void)worker.AddListener(inbound.binding);
     }
     co_return InboundInstallFailure::None;
 }

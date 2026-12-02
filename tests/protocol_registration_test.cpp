@@ -121,7 +121,8 @@ CreateEmptyOutboundConfig(
 
 enum class InvalidInbound { EmptyName, MissingQuicFactory, MissingHandler,
                             MissingUserProtocol, OrphanUserProtocol,
-                            OrphanQuicFactory, MissingPacketFactory, OrphanPacketFactory };
+                            OrphanQuicFactory, MissingPacketFactory, OrphanPacketFactory,
+                            QuicRequiredTcp, NonQuicNonRequiredTcp };
 class InvalidInboundRegistration : public ::testing::TestWithParam<InvalidInbound> {};
 
 TEST_P(InvalidInboundRegistration, RejectsIncompleteRegistration) {
@@ -131,6 +132,7 @@ TEST_P(InvalidInboundRegistration, RejectsIncompleteRegistration) {
         case InvalidInbound::EmptyName: protocol.clear(); break;
         case InvalidInbound::MissingQuicFactory:
             registration.datagram_transport = ::app::DatagramTransport::Quic;
+            registration.tcp_listener = ::app::TcpListenerMode::None;
             break;
         case InvalidInbound::OrphanQuicFactory:
             registration.create_quic_listener = [](uint32_t, uint32_t, ::net::io_context&,
@@ -149,6 +151,17 @@ TEST_P(InvalidInboundRegistration, RejectsIncompleteRegistration) {
         case InvalidInbound::OrphanUserProtocol:
             registration.user_protocol = ::app::UserProtocol::Vmess;
             break;
+        case InvalidInbound::QuicRequiredTcp:
+            registration.datagram_transport = ::app::DatagramTransport::Quic;
+            registration.tcp_listener = ::app::TcpListenerMode::Required;
+            registration.create_quic_listener = [](uint32_t, uint32_t, ::net::io_context&,
+                ::app::DatagramSessionEnvironment) -> std::unique_ptr<::transport::QuicListener> {
+                return {};
+            };
+            break;
+        case InvalidInbound::NonQuicNonRequiredTcp:
+            registration.tcp_listener = ::app::TcpListenerMode::AcceptClose;
+            break;
     }
     EXPECT_THROW(::app::RegisterProxy(protocol, registration), std::invalid_argument);
 }
@@ -156,7 +169,7 @@ TEST_P(InvalidInboundRegistration, RejectsIncompleteRegistration) {
 INSTANTIATE_TEST_SUITE_P(RequiredCapabilities, InvalidInboundRegistration, ::testing::Values(InvalidInbound::EmptyName, InvalidInbound::MissingQuicFactory,
     InvalidInbound::OrphanQuicFactory, InvalidInbound::MissingPacketFactory,
     InvalidInbound::OrphanPacketFactory, InvalidInbound::MissingHandler, InvalidInbound::MissingUserProtocol,
-    InvalidInbound::OrphanUserProtocol), ([](const ::testing::TestParamInfo<InvalidInbound>& info) { switch (info.param) {
+    InvalidInbound::OrphanUserProtocol, InvalidInbound::QuicRequiredTcp, InvalidInbound::NonQuicNonRequiredTcp), ([](const ::testing::TestParamInfo<InvalidInbound>& info) { switch (info.param) {
     case InvalidInbound::EmptyName: return "EmptyName";
     case InvalidInbound::MissingQuicFactory: return "MissingQuicFactory";
     case InvalidInbound::OrphanQuicFactory: return "OrphanQuicFactory";
@@ -165,6 +178,8 @@ INSTANTIATE_TEST_SUITE_P(RequiredCapabilities, InvalidInboundRegistration, ::tes
     case InvalidInbound::MissingHandler: return "MissingHandler";
     case InvalidInbound::MissingUserProtocol: return "MissingUserProtocol";
     case InvalidInbound::OrphanUserProtocol: return "OrphanUserProtocol";
+    case InvalidInbound::QuicRequiredTcp: return "QuicRequiredTcp";
+    case InvalidInbound::NonQuicNonRequiredTcp: return "NonQuicNonRequiredTcp";
 }
 return "Unknown"; }));
 
@@ -188,6 +203,7 @@ TEST(ProtocolRegistration, PreservesRegisteredTraitsAndQuicFactoryCapability) {
     using namespace ::app;
     auto registration = InboundRegistration();
     registration.datagram_transport = DatagramTransport::Quic;
+    registration.tcp_listener = TcpListenerMode::None;
     registration.traits = {.mailbox_email_defaults_to_tag = true, .requires_tls = true};
     registration.create_quic_listener = [](uint32_t, uint32_t, ::net::io_context&,
         ::app::DatagramSessionEnvironment) -> std::unique_ptr<::transport::QuicListener> {
@@ -195,10 +211,15 @@ TEST(ProtocolRegistration, PreservesRegisteredTraitsAndQuicFactoryCapability) {
     };
     EXPECT_NO_THROW(RegisterProxy("lifecycle-quic-traits", registration));
     EXPECT_EQ(RegisteredDatagramTransport("lifecycle-quic-traits"), DatagramTransport::Quic);
+    EXPECT_EQ(RegisteredTcpListenerMode("lifecycle-quic-traits"), TcpListenerMode::None);
+    registration.tcp_listener = TcpListenerMode::AcceptClose;
+    EXPECT_NO_THROW(RegisterProxy("lifecycle-quic-probe-traits", registration));
+    EXPECT_EQ(RegisteredTcpListenerMode("lifecycle-quic-probe-traits"), TcpListenerMode::AcceptClose);
     const auto traits = RegisteredProtocolTraits("lifecycle-quic-traits");
     EXPECT_TRUE(traits.mailbox_email_defaults_to_tag);
     EXPECT_TRUE(traits.requires_tls);
     RegisterProxy("lifecycle-default-traits", InboundRegistration());
+    EXPECT_EQ(RegisteredTcpListenerMode("lifecycle-default-traits"), TcpListenerMode::Required);
     const auto defaults = RegisteredProtocolTraits("lifecycle-default-traits");
     EXPECT_FALSE(defaults.mailbox_email_defaults_to_tag);
     EXPECT_FALSE(defaults.requires_tls);

@@ -205,6 +205,7 @@ app::ProxyRegistration Registration() {
 
 const bool kHysteriaRegistered = [] {
     auto v1 = Registration();
+    v1.tcp_listener = app::TcpListenerMode::None;
     v1.prepare_settings = [](std::string_view, const infra::InboundProtocolSettings& config,
                              transport::StreamSettings& stream_settings) {
         return PrepareSettings(transport::HysteriaVersion::V1, config, stream_settings);
@@ -212,6 +213,7 @@ const bool kHysteriaRegistered = [] {
     app::RegisterProxy(common::kHysteria, std::move(v1));
 
     auto v2 = Registration();
+    v2.tcp_listener = app::TcpListenerMode::AcceptClose;
     v2.prepare_settings = [](std::string_view, const infra::InboundProtocolSettings& config,
                              transport::StreamSettings& stream_settings) {
         return PrepareSettings(transport::HysteriaVersion::V2, config, stream_settings);

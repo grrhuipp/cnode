@@ -32,6 +32,7 @@ struct PortBinding {
     std::string protocol;           // "vmess" / "trojan"
     std::string tag;                // inbound tag
     transport::InboundListen listen;
+    TcpListenerMode tcp_listener = TcpListenerMode::Required;
 };
 
 // Cold-path result shared by static and panel sources. Every field is
@@ -73,9 +74,10 @@ enum class InboundInstallFailure : uint8_t {
 
 [[nodiscard]] std::string_view InboundInstallFailureName(InboundInstallFailure failure) noexcept;
 
-// Runs on `worker`'s executor: register the handler, open the TCP listener
-// unless the protocol is QUIC-only, then the UDP/QUIC listener. Stops at the
-// first failed stage; the caller owns removal of the partially installed tag.
+// Runs on `worker`'s executor: register the handler, open any required TCP
+// listener, start the UDP/QUIC listener, then attach any best-effort TCP
+// probe listener. Stops at the first failed required stage; the caller owns
+// removal of the partially installed tag.
 [[nodiscard]] net::awaitable<InboundInstallFailure> InstallInbound(
     Worker& worker, const PreparedInbound& inbound);
 

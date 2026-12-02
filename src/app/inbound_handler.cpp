@@ -485,8 +485,12 @@ void RegisterProxy(
         (registration.datagram_transport == DatagramTransport::Packet) ==
             has_packet_datagrams;
     const bool has_quic = registration.create_quic_listener != nullptr;
+    const bool tcp_mode_consistent =
+        registration.datagram_transport == DatagramTransport::Quic
+            ? registration.tcp_listener != TcpListenerMode::Required
+            : registration.tcp_listener == TcpListenerMode::Required;
     if (protocol.empty() || !has_tcp ||
-        !transport_consistent ||
+        !transport_consistent || !tcp_mode_consistent ||
         (registration.datagram_transport == DatagramTransport::Quic) != has_quic ||
         has_user_builders != registration.user_protocol.has_value()) {
         throw std::invalid_argument(
@@ -515,6 +519,12 @@ DatagramTransport RegisteredDatagramTransport(
     std::string_view protocol) {
     const auto* registration = FindRegistration(protocol);
     return registration ? registration->datagram_transport : DatagramTransport::None;
+}
+
+TcpListenerMode RegisteredTcpListenerMode(
+    std::string_view protocol) {
+    const auto* registration = FindRegistration(protocol);
+    return registration ? registration->tcp_listener : TcpListenerMode::Required;
 }
 
 InboundProtocolTraits RegisteredProtocolTraits(std::string_view protocol) {

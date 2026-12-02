@@ -106,10 +106,14 @@ struct app::Worker::ListenerSlot {
     struct SocketBinding {
         uint16_t port;
         transport::InboundListen listen;
+        app::TcpListenerMode tcp_listener = app::TcpListenerMode::Required;
         // Protocol/credentials are handler state and do not change the bound
         // socket; the slot key already fixes the tag.
         [[nodiscard]] bool UsesSameSocket(const app::PortBinding& candidate) const noexcept {
             return port == candidate.port && listen == candidate.listen;
+        }
+        [[nodiscard]] bool UsesSameTcpSocket(const app::PortBinding& candidate) const noexcept {
+            return UsesSameSocket(candidate) && tcp_listener == candidate.tcp_listener;
         }
     };
     // Registry owns active slots; listener frames lease retired slots until
@@ -229,7 +233,8 @@ struct app::Worker::ListenerState {
         app::Worker& worker,
         std::string tag,
         std::shared_ptr<tcp::acceptor> acceptor,
-        SlotPtr slot);
+        SlotPtr slot,
+        bool accept_close);
 
     static net::awaitable<void> ProcessReceivedConnection(
         app::Worker& worker,
@@ -248,7 +253,8 @@ private:
     [[nodiscard]] bool HasBindingConflict(
         const app::Worker& worker,
         const app::PortBinding& binding,
-        bool tcp) const;
+        bool tcp,
+        bool warn_only = false) const;
     [[nodiscard]] static bool OpenAndBindUdpSocket(
         const app::Worker& worker,
         std::string_view listener_kind,
@@ -596,14 +602,20 @@ void Worker::RuntimeState::Start(Worker& worker) {
 bool Worker::ListenerState::HasBindingConflict(
     const Worker& worker,
     const PortBinding& binding,
-    bool tcp) const {
+    bool tcp,
+    bool warn_only) const {
     for (const auto& [tag, slot] : listener_slots) {
         const auto& existing = tcp ? slot->tcp_binding : slot->udp_binding;
         if (tag != std::string_view(binding.tag) && existing &&
             existing->port == binding.port &&
             existing->listen.Overlaps(binding.listen)) {
-            LOG_ERROR("{} listener conflict worker={} tag={} owner={} port={}",
-                      tcp ? "TCP" : "UDP", worker.id_, binding.tag, tag, binding.port);
+            if (warn_only) {
+                LOG_WARN("{} listener conflict worker={} tag={} owner={} port={}",
+                         tcp ? "TCP" : "UDP", worker.id_, binding.tag, tag, binding.port);
+            } else {
+                LOG_ERROR("{} listener conflict worker={} tag={} owner={} port={}",
+                          tcp ? "TCP" : "UDP", worker.id_, binding.tag, tag, binding.port);
+            }
             return true;
         }
     }
@@ -677,14 +689,26 @@ bool Worker::ListenerState::OpenAndBindUdpSocket(
 }
 
 bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& binding) {
+    if (binding.tcp_listener == TcpListenerMode::None) {
+        StopListening(binding.tag);
+        return true;
+    }
+    const bool accept_close = binding.tcp_listener == TcpListenerMode::AcceptClose;
+
     auto inbound_handler = worker.runtime_->inbound_handlers->GetHandler(binding.tag);
     if (!inbound_handler) {
-        LOG_ERROR("TCP listener unavailable worker={} tag={} > no inbound handler",
-                  worker.id_, binding.tag);
+        if (accept_close) {
+            LOG_WARN("TCP probe listener unavailable worker={} tag={} > no inbound handler",
+                     worker.id_, binding.tag);
+        } else {
+            LOG_ERROR("TCP listener unavailable worker={} tag={} > no inbound handler",
+                      worker.id_, binding.tag);
+        }
         return false;
     }
 
-    if (HasBindingConflict(worker, binding, true)) {
+    if (HasBindingConflict(worker, binding, true, accept_close)) {
+        if (accept_close) StopListening(binding.tag);
         return false;
     }
 
@@ -693,11 +717,12 @@ bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& bi
         !existing_slot->second->tcp_acceptors.empty() &&
         existing_slot->second->tcp_binding.has_value();
     if (replacing &&
-        existing_slot->second->tcp_binding->UsesSameSocket(binding)) {
+        existing_slot->second->tcp_binding->UsesSameTcpSocket(binding)) {
         return true;
     }
 
-    ListenerSlot::SocketBinding committed_binding{binding.port, binding.listen};
+    ListenerSlot::SocketBinding committed_binding{
+        binding.port, binding.listen, binding.tcp_listener};
     struct PreparedListener {
         std::string key;
         std::shared_ptr<tcp::acceptor> acceptor;
@@ -727,6 +752,13 @@ bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& bi
                          common::FormatEndpointForLog(listen_addr, binding.port),
                          msg);
                 return true;
+            }
+            if (accept_close) {
+                LOG_WARN("TCP probe listener operation failed worker={} operation={} endpoint={} > {}",
+                         worker.id_, op,
+                         common::FormatEndpointForLog(listen_addr, binding.port),
+                         msg);
+                return false;
             }
             LOG_ERROR("TCP listener operation failed worker={} operation={} endpoint={} > {}",
                       worker.id_, op,
@@ -781,8 +813,14 @@ bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& bi
     }
 
     if (bound_count == 0) {
-        LOG_ERROR("no TCP listener bound worker={} tag={} protocol={}",
-                  worker.id_, binding.tag, binding.protocol);
+        if (accept_close) {
+            StopListening(binding.tag);
+            LOG_WARN("TCP probe listener skipped worker={} tag={} protocol={} port={} > continuing without TCP listener",
+                     worker.id_, binding.tag, binding.protocol, binding.port);
+        } else {
+            LOG_ERROR("no TCP listener bound worker={} tag={} protocol={}",
+                      worker.id_, binding.tag, binding.protocol);
+        }
         return false;
     }
 
@@ -804,11 +842,13 @@ bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& bi
         auto registration = std::make_unique<TaskCancellation>(*this);
         Spawn(worker, AcceptLoop(worker,
                                  std::string(binding.tag),
-                                 std::move(prepared.acceptor), slot_it->second),
+                                 std::move(prepared.acceptor), slot_it->second,
+                                 accept_close),
               true, std::move(registration));
 
-        LOG_DEBUG("TCP listener ready worker={} key={} tag={} protocol={} accept=SO_REUSEPORT",
-                  worker.id_, listener_key, binding.tag, binding.protocol);
+        LOG_DEBUG("TCP listener ready worker={} key={} tag={} protocol={} mode={} accept=SO_REUSEPORT",
+                  worker.id_, listener_key, binding.tag, binding.protocol,
+                  accept_close ? "accept-close" : "inbound");
     }
     return true;
 }
@@ -846,7 +886,8 @@ net::awaitable<void> Worker::ListenerState::AcceptLoop(
     Worker& worker,
     std::string tag,
     std::shared_ptr<tcp::acceptor> acceptor,
-    SlotPtr slot) {
+    SlotPtr slot,
+    bool accept_close) {
     const auto owns_acceptor = [&]() noexcept {
         return !stopping && acceptor && acceptor->is_open() && slot &&
             std::find(slot->tcp_acceptors.begin(), slot->tcp_acceptors.end(), acceptor) !=
@@ -866,6 +907,12 @@ net::awaitable<void> Worker::ListenerState::AcceptLoop(
                 ? kAcceptResourceBackoff
                 : kAcceptErrorBackoff;
             co_await SleepAcceptBackoff(worker.runtime_->io_context, backoff);
+            continue;
+        }
+
+        if (accept_close) {
+            IoErrorCode close_ec;
+            socket.close(close_ec);
             continue;
         }
 

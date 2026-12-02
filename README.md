@@ -106,7 +106,7 @@ Inbound Handler::Process
   -> Relay（TCP / UDP / Mux）
 ```
 
-每个数据 Worker 独立绑定同一组 `SO_REUSEPORT` 端口；连接与有状态会话一生固定在创建它的 Worker 上。Hysteria2 QUIC 连接通过内核态 CID 分流固定到原 Worker，客户端路径迁移后仍由原 Worker 服务；Hysteria2 只提供配置的服务端 UDP 端口，不实现端口跳跃。XHTTP 会话归下行（GET）所在的 Worker，下行数据不跨 Worker；同一会话的上传无论落在哪个 Worker 的哪条连接上，都在该 Worker 完成解析，再经 Worker 间无锁 SPSC 队列交给会话，连接本身不迁移。SS2022 UDP 会话与 XUDP 流（Global ID 非零的 Mux UDP 子会话）归创建它的 Worker：客户端 NAT 重绑定后，或换一条连接续用同一 Global ID 时，数据报无论落到哪个 Worker 都在当地解密，再经 SPSC 队列交给原 Worker，出站 socket 与回包来源端口保持不变。主线程运行唯一主控事件循环，承载面板同步、监控、DNS 与全局准入。
+每个数据 Worker 独立绑定同一组 `SO_REUSEPORT` 端口；连接与有状态会话一生固定在创建它的 Worker 上。Hysteria2 QUIC 连接通过内核态 CID 分流固定到原 Worker，客户端路径迁移后仍由原 Worker 服务；Hysteria2 只提供配置的服务端 UDP 端口，不实现端口跳跃，并默认在同端口尽力监听 TCP（`accept` 后不发送任何字节并立即关闭）以兼容客户端 TCPing，若该 TCP 端口已被占用则记录警告并跳过，不影响 UDP 主服务。XHTTP 会话归下行（GET）所在的 Worker，下行数据不跨 Worker；同一会话的上传无论落在哪个 Worker 的哪条连接上，都在该 Worker 完成解析，再经 Worker 间无锁 SPSC 队列交给会话，连接本身不迁移。SS2022 UDP 会话与 XUDP 流（Global ID 非零的 Mux UDP 子会话）归创建它的 Worker：客户端 NAT 重绑定后，或换一条连接续用同一 Global ID 时，数据报无论落到哪个 Worker 都在当地解密，再经 SPSC 队列交给原 Worker，出站 socket 与回包来源端口保持不变。主线程运行唯一主控事件循环，承载面板同步、监控、DNS 与全局准入。
 
 一个已认证 UDP association 只保留协议认证、重放保护和回包路径；Dispatcher 按原始目标拆分独立路由子流。普通 UDP 以完整目标为键，QUIC 以目标、版本和 Initial DCID 为键并跟踪后续 CID；每个子流独立嗅探、选路、出站、统计和访问日志。回包始终恢复该子流的原始目标，因此不同 FakeIP 即使解析到同一真实 IP，也不会共用路由或回包地址。UDP 载体按寻址方式区分：Trojan、Shadowsocks、原生 UDP、Hysteria 与 UoT 非 connect 模式逐包寻址，某个目标的路由、解析或拨号失败只结束该目标的子流，后续数据报重新建流（同 Xray udp.Dispatcher）；VLESS/VMess UDP、Mux 与 XUDP 子会话及 UoT connect 模式为单链路，最后一个子流失败即结束该请求。
 

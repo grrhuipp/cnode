@@ -250,5 +250,118 @@ INSTANTIATE_TEST_SUITE_P(HttpAndController, PanelRuntime, testing::Values(
     PanelHttpFixture::Mode::Replay, PanelHttpFixture::Mode::Fallback, PanelHttpFixture::Mode::Timeout,
     PanelHttpFixture::Mode::Heartbeat, PanelHttpFixture::Mode::Lifecycle, PanelHttpFixture::Mode::Collision,
     PanelHttpFixture::Mode::CollisionRace, PanelHttpFixture::Mode::StaticCollision));
+
+void ExpectSilentTcpProbeClose(uint16_t port, std::string_view address) {
+    auto probe = Socket::Connect(port, address, 2s);
+    pollfd descriptor{probe.Fd(), POLLIN, 0};
+    ASSERT_GT(::poll(&descriptor, 1, 2000), 0);
+    char byte = 0;
+    const auto received = ::recv(probe.Fd(), &byte, 1, 0);
+    EXPECT_EQ(received, 0);
+}
+
+TEST(Hysteria2TcpProbe, PanelNodeAcceptsAndClosesTcpWithoutSendingBytes) {
+    TempDir directory;
+    auto reservation = ReserveRuntimePort();
+    const auto port = reservation.tcp.Port();
+    const auto address = reservation.address;
+    LoopServer panel([port](Socket socket) {
+        const auto request = ReadHttp(socket);
+        if (request.path.starts_with("/api/v1/server/UniProxy/config?")) {
+            Reply(socket, 200, Json{{"version", 2}, {"server_port", port},
+                {"server_name", "localhost"}, {"up_mbps", 100}, {"down_mbps", 100}}.dump());
+        } else if (request.path.starts_with("/api/v1/server/UniProxy/user?")) {
+            Reply(socket, 200, Json{{"users", Json::array({
+                {{"id", 1}, {"uuid", UserId}, {"speed_limit", 0}, {"device_limit", 0}}})}}.dump());
+        } else {
+            Reply(socket, 200, "{}");
+        }
+    });
+    WriteJson(directory.Path(), "config.json", {
+        {"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}},
+        {"panels", Json::array({{{"name", "hy2-probe"}, {"type", "V2Board"},
+            {"apiHost", "http://127.0.0.1:" + std::to_string(panel.Port())}, {"key", "probe-key"},
+            {"nodeIDs", {1}}, {"nodeType", "hysteria2"}, {"listenIP", address}, {"tlsEnable", true}}})}});
+    reservation.tcp.Close();
+    reservation.udp.Close();
+    auto child = Start(directory.Path());
+    child->WaitForLog("Panel configuration ready: tag=panel/hy2-probe/1/hysteria2/");
+    for (int i = 0; i < 4; ++i) ExpectSilentTcpProbeClose(port, address);
+    EXPECT_THROW(Socket::BindUdp(port, address), std::exception);
+    EXPECT_EQ(child->Stop(), 0);
+    panel.Join();
+    ExpectPortsReleased(port, address);
+}
+
+TEST(Hysteria2TcpProbe, PanelNodeSkipsBusyTcpPortAndKeepsUdpReady) {
+    TempDir directory;
+    auto reservation = ReserveRuntimePort();
+    const auto port = reservation.tcp.Port();
+    const auto address = reservation.address;
+    LoopServer panel([port](Socket socket) {
+        const auto request = ReadHttp(socket);
+        if (request.path.starts_with("/api/v1/server/UniProxy/config?")) {
+            Reply(socket, 200, Json{{"version", 2}, {"server_port", port},
+                {"server_name", "localhost"}, {"up_mbps", 100}, {"down_mbps", 100}}.dump());
+        } else if (request.path.starts_with("/api/v1/server/UniProxy/user?")) {
+            Reply(socket, 200, Json{{"users", Json::array({
+                {{"id", 1}, {"uuid", UserId}, {"speed_limit", 0}, {"device_limit", 0}}})}}.dump());
+        } else {
+            Reply(socket, 200, "{}");
+        }
+    });
+    WriteJson(directory.Path(), "config.json", {
+        {"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}},
+        {"panels", Json::array({{{"name", "hy2-busy-tcp"}, {"type", "V2Board"},
+            {"apiHost", "http://127.0.0.1:" + std::to_string(panel.Port())}, {"key", "probe-key"},
+            {"nodeIDs", {1}}, {"nodeType", "hysteria2"}, {"listenIP", address}, {"tlsEnable", true}}})}});
+    // Keep reservation.tcp open without SO_REUSEPORT to simulate an external TCP server.
+    reservation.udp.Close();
+    auto child = Start(directory.Path());
+    child->WaitForLog("Panel configuration ready: tag=panel/hy2-busy-tcp/1/hysteria2/");
+    EXPECT_THROW(Socket::BindUdp(port, address), std::exception);
+    Until([&] {
+        return Logs(directory.Path() / "logs").find("TCP probe listener skipped") != std::string::npos;
+    }, 3s);
+    // The external TCP listener still owns TCP connections on this port.
+    auto client = Socket::Connect(port, address, 2s);
+    auto accepted = reservation.tcp.Accept(2s);
+    client.Write("ok");
+    EXPECT_EQ(accepted.ReadExact(2), "ok");
+    EXPECT_EQ(child->Stop(), 0);
+    panel.Join();
+    EXPECT_NO_THROW({ auto udp = Socket::BindUdp(port, address); });
+}
+
+TEST(Hysteria2TcpProbe, StaticHysteria2ProbesTcpWhileHysteriaV1StaysUdpOnly) {
+    TempDir directory;
+    auto v2 = ReserveRuntimePort();
+    auto v1 = ReserveRuntimePort();
+    const auto v2_port = v2.tcp.Port();
+    const auto v1_port = v1.tcp.Port();
+    WriteJson(directory.Path(), "config.json", {
+        {"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}}});
+    WriteJson(directory.Path(), "inbounds.json", Json::array({
+        {{"tag", "hy2-static"}, {"protocol", "hysteria2"}, {"listen", v2.address}, {"port", v2_port},
+         {"settings", {{"clients", Json::array({{{"password", "secret-v2"}}})}}},
+         {"streamSettings", {{"security", "tls"}}}},
+        {{"tag", "hy1-static"}, {"protocol", "hysteria"}, {"listen", v1.address}, {"port", v1_port},
+         {"settings", {{"clients", Json::array({{{"password", "secret-v1"}}})}}},
+         {"streamSettings", {{"security", "tls"}}}},
+    }));
+    v2.tcp.Close();
+    v2.udp.Close();
+    v1.tcp.Close();
+    v1.udp.Close();
+    auto child = Start(directory.Path());
+    child->WaitForServerStart();
+    for (int i = 0; i < 4; ++i) ExpectSilentTcpProbeClose(v2_port, v2.address);
+    EXPECT_FALSE(Listening(v1_port, v1.address));
+    EXPECT_THROW(Socket::BindUdp(v2_port, v2.address), std::exception);
+    EXPECT_THROW(Socket::BindUdp(v1_port, v1.address), std::exception);
+    EXPECT_EQ(child->Stop(), 0);
+    ExpectPortsReleased(v2_port, v2.address);
+    ExpectPortsReleased(v1_port, v1.address);
+}
 } // namespace
 } // namespace cnode::e2e::config_panel
