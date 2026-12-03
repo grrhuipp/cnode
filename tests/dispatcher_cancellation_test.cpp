@@ -118,7 +118,7 @@ public:
         Session(proxy::OutboundPrepareContext& context, OutboundProbe& probe)
             : probe(probe), endpoint(probe.target_state, context.dialer.IoContext()) {}
 
-        net::awaitable<proxy::OutboundPrepareResult<Stream>> Prepare() {
+        net::awaitable<proxy::OutboundPrepareResult> Prepare() {
             auto& state = probe.state;
             ++state.entered;
             if (state.block) co_await Wait(state);
@@ -126,7 +126,7 @@ public:
             if (state.return_cancelled) {
                 co_return tl::unexpected(common::ErrorCode::CANCELLED);
             }
-            co_return std::ref(endpoint);
+            co_return transport::Link{&endpoint, &endpoint, &endpoint};
         }
     };
     auto SessionArguments() noexcept { return std::tuple{std::ref(probe_)}; }
@@ -288,7 +288,7 @@ void ExerciseDispatch(Case which, bool controlled, common::ErrorCode reason = co
             else reader->Cancellation().Stop(reason);
         });
     }
-    auto request = proxy::DispatchAuthenticatedInbound(dispatcher, io, policy,
+    auto request = app::DispatchAuthenticatedInbound(dispatcher, io, policy,
         controlled ? routing::DispatchRequest(std::move(stream))
                    : routing::DispatchRequest(transport::Link{reader, reader, nullptr}),
         ctx, stats, timeouts);
@@ -416,7 +416,7 @@ void ExerciseSiblingIsolation(bool controlled) {
     app::RelayResult result_a, result_b;
     const auto link_a = transport::Link{first.get(), first.get(), nullptr};
     const auto link_b = transport::Link{second.get(), second.get(), nullptr};
-    net::co_spawn(io, proxy::DispatchAuthenticatedInbound(dispatcher, io, policy_a,
+    net::co_spawn(io, app::DispatchAuthenticatedInbound(dispatcher, io, policy_a,
         controlled ? routing::DispatchRequest(std::move(first)) : routing::DispatchRequest(link_a),
         ctx_a, stats, timeouts),
         net::bind_cancellation_slot(cancel_first.slot(), [&](std::exception_ptr error, app::RelayResult result) {
@@ -426,7 +426,7 @@ void ExerciseSiblingIsolation(bool controlled) {
             first_active_on_completion = outbounds.direct.state.active;
             load_on_first_completion = load.ActiveConnections();
         }));
-    net::co_spawn(io, proxy::DispatchAuthenticatedInbound(dispatcher, io, policy_b,
+    net::co_spawn(io, app::DispatchAuthenticatedInbound(dispatcher, io, policy_b,
         controlled ? routing::DispatchRequest(std::move(second)) : routing::DispatchRequest(link_b),
         ctx_b, stats, timeouts),
         net::bind_cancellation_slot(cancel_second.slot(), [&](std::exception_ptr error, app::RelayResult result) {

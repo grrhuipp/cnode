@@ -143,7 +143,7 @@ void ParentWaitsForCleanup(std::string_view network, bool protocol_error) {
     std::exception_ptr failure;
     auto build = [&]() -> net::awaitable<void> {
         const auto result = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr, 0, sink);
-        EXPECT_TRUE(result.has_value() && !*result);
+        EXPECT_TRUE(result.has_value() && std::holds_alternative<::transport::InboundTransportMultiplexed>(*result));
         EXPECT_EQ(sink->cleanup_finished, 1);
     };
     net::co_spawn(io, build(), [&](std::exception_ptr error) {
@@ -219,7 +219,7 @@ void ResetsMalformedRequest(std::string_view network, std::string_view extra_fie
     std::exception_ptr failure;
     auto build = [&]() -> net::awaitable<void> {
         const auto result = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr, 0, sink);
-        EXPECT_TRUE(result.has_value() && !*result);
+        EXPECT_TRUE(result.has_value() && std::holds_alternative<::transport::InboundTransportMultiplexed>(*result));
     };
     net::co_spawn(io, build(), [&](std::exception_ptr error) {
         failure = error;
@@ -287,7 +287,7 @@ TEST(Http2ServerXHttpUploads, ResetReturnsUploadSlotBeforeNextRequest) {
     std::exception_ptr failure;
     auto build = [&]() -> net::awaitable<void> {
         const auto result = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr, 0, sink);
-        EXPECT_TRUE(result.has_value() && !*result);
+        EXPECT_TRUE(result.has_value() && std::holds_alternative<::transport::InboundTransportMultiplexed>(*result));
     };
     net::co_spawn(io, build(), [&](std::exception_ptr error) {
         failure = error;

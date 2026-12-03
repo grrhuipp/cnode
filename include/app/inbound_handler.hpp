@@ -2,6 +2,7 @@
 
 #include "common/hash.hpp"
 #include "app/rate_limiter.hpp"
+#include "app/user_online_tracker.hpp"
 #include "app/user_store.hpp"
 #include "routing/dispatcher.hpp"
 #include "infra/config_types.hpp"
@@ -28,6 +29,8 @@ struct InboundUserSpec;
 }  // namespace infra
 namespace transport {
 
+struct InboundTransportMetadata;
+class InboundMessageChannel;
 class InboundTransportStreamHandler;
 class AsyncStream;
 class QuicListener;
@@ -116,6 +119,19 @@ struct AdmissionEnvironment final {
     app::ConnectionLimiter& limiter;
     UserOnlineTracker& online_users;
     app::StatsShard& stats;
+};
+
+enum class PreAuthenticatedCarrierStatus : uint8_t {
+    Admitted,
+    AuthFailed,
+    DeviceLimited,
+    Limited,
+};
+
+struct PreAuthenticatedCarrierResult final {
+    PreAuthenticatedCarrierStatus status = PreAuthenticatedCarrierStatus::Limited;
+    std::optional<UserOnlineSessionGuard> online_session;
+    std::shared_ptr<transport::InboundTransportStreamHandler> stream_sink;
 };
 
 class InboundHandler;
@@ -264,22 +280,57 @@ public:
         const infra::TimeoutsConfig& timeouts,
         std::shared_ptr<const common::Context> session_ctx);
 
+    // Physical-carrier admission delegated by transport-level QUIC listeners
+    // (Hysteria). Keeps limiter/user-store/online-device/stats ownership in app.
+    [[nodiscard]] net::awaitable<std::optional<ConnectionLimiter::Reservation>>
+    ReservePhysicalCarrier(common::Context& ctx);
+
+    [[nodiscard]] net::awaitable<PreAuthenticatedCarrierResult>
+    AdmitHysteriaCarrier(
+        net::io_context& io_context,
+        routing::Dispatcher& dispatcher,
+        app::RequestLoadState& request_load,
+        const infra::TimeoutsConfig& timeouts,
+        std::shared_ptr<common::Context> session_ctx,
+        const std::array<uint8_t, 32>& credential_hash,
+        const ConnectionLimiter::Reservation& physical_reservation);
+
+    // Unified admission + dispatch boundary for native UDP associations
+    // (Shadowsocks UDP). Keeps carrier admission and exception accounting in
+    // proxyman instead of duplicating it in UdpIngress.
+    static net::awaitable<void> DispatchNativeAssociation(
+        net::io_context& io_context,
+        routing::Dispatcher& dispatcher,
+        const routing::DispatchPolicy& policy,
+        const AdmissionEnvironment& admission,
+        app::RequestLoadState& request_load,
+        const infra::TimeoutsConfig& timeouts,
+        common::UserProfile profile,
+        transport::Link association_link,
+        common::Context& ctx);
 
 private:
     class LogicalTransportStreamSink;
     struct AcceptedTcpTransport;
-    struct AcceptedStreamRequest;
-    struct LogicalStreamRequest;
 
-    template <typename Request>
-    net::awaitable<void> ProcessStream(
+    net::awaitable<void> ProcessLogicalStream(
         net::io_context& io_context,
         routing::Dispatcher& dispatcher,
         app::StatsShard& stats,
         app::RequestLoadState& request_load,
         const infra::TimeoutsConfig& timeouts,
-        Request request,
-        app::DNSWorker* dns_service);
+        std::unique_ptr<transport::AsyncStream> stream,
+        const common::Context& parent_ctx,
+        transport::InboundTransportMetadata metadata);
+
+    net::awaitable<void> ProcessLogicalMessageChannel(
+        net::io_context& io_context,
+        routing::Dispatcher& dispatcher,
+        app::StatsShard& stats,
+        const infra::TimeoutsConfig& timeouts,
+        std::unique_ptr<transport::InboundMessageChannel> channel,
+        const common::Context& parent_ctx,
+        transport::InboundTransportMetadata metadata);
 
     net::awaitable<std::optional<AcceptedTcpTransport>> PrepareAcceptedTCP(
         net::io_context& io_context,

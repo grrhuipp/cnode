@@ -154,6 +154,8 @@ private:
     void OpenV1UdpSession(int64_t stream_id, StreamRecord& stream, size_t header_bytes);
     net::awaitable<void> DeliverStream(std::unique_ptr<AsyncStream> stream,
                                       InboundTransportMetadata metadata);
+    net::awaitable<void> DeliverMessageChannel(std::unique_ptr<InboundMessageChannel> channel,
+                                              InboundTransportMetadata metadata);
     net::awaitable<AdmitResult> AdmitConnection(std::string_view credential);
     net::awaitable<void> RunV1Control(int64_t stream_id);
     net::awaitable<void> AuthenticateV2(int64_t stream_id);

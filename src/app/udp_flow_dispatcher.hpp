@@ -25,9 +25,9 @@ namespace app {
 class DefaultDispatcher;
 struct StatsShard;
 
-// Splits one authenticated UDP protocol association into independently routed
-// logical flows. Protocol authentication/replay state stays with the caller;
-// each child owns its sniff, route, outbound and access-log lifecycle.
+// Demultiplexes one authenticated PerPacket UDP association (Xray's
+// common/udp.Dispatcher model) into independently routed SingleLink flows,
+// feeding each flow unidirectionally into DefaultDispatcher::DispatchFlow.
 net::awaitable<void> DispatchUdpFlows(
     DefaultDispatcher& dispatcher,
     net::io_context& io_context,

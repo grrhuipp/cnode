@@ -225,7 +225,10 @@ void Case(bool outbound, bool tls, bool upgrade, bool fragmented, bool abortive)
         if (outbound) {
             built = co_await ::transport::BuildOutboundTransport(std::move(raw), settings, security.Context());
         } else {
-            built = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, security.Context());
+            auto inbound = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, security.Context());
+            if (!inbound) built = tl::unexpected(inbound.error());
+            else if (auto* s = std::get_if<std::unique_ptr<::transport::AsyncStream>>(&*inbound)) built = std::move(*s);
+            else built = std::unique_ptr<::transport::AsyncStream>{};
         }
         EXPECT_TRUE(built.has_value()) << "HTTP transport handshake failed";
         if (!built || !*built) throw std::runtime_error("cannot read from failed HTTP handshake");
@@ -919,7 +922,10 @@ void UpgradeHeaderTokens(bool outbound, bool websocket,
         if (outbound) {
             built = co_await ::transport::BuildOutboundTransport(std::move(raw), settings, nullptr);
         } else {
-            built = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr);
+            auto inbound = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr);
+            if (!inbound) built = tl::unexpected(inbound.error());
+            else if (auto* s = std::get_if<std::unique_ptr<::transport::AsyncStream>>(&*inbound)) built = std::move(*s);
+            else built = std::unique_ptr<::transport::AsyncStream>{};
         }
         EXPECT_EQ(built.has_value(), accepted) << "Connection header token handshake mismatch";
         if (built && *built) (*built)->Close();
@@ -1100,7 +1106,10 @@ void HttpLogHandshake(std::string_view network, bool outbound,
         } else {
             const std::shared_ptr<::transport::InboundTransportStreamHandler> sink =
                 network == "xhttp" ? std::make_shared<CloseHttpLogStream>() : nullptr;
-            built = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr, 0, sink);
+            auto inbound = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr, 0, sink);
+            if (!inbound) built = tl::unexpected(inbound.error());
+            else if (auto* s = std::get_if<std::unique_ptr<::transport::AsyncStream>>(&*inbound)) built = std::move(*s);
+            else built = std::unique_ptr<::transport::AsyncStream>{};
         }
         EXPECT_EQ(built.has_value(), accepted) << "HTTP log redaction changed request acceptance";
         if (built && *built) (*built)->Close();

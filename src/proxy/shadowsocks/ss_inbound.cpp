@@ -669,7 +669,7 @@ const bool kSsInboundRegistered = [] {
                     return std::nullopt;
                 }
                 ::app::PreparedShadowsocksUser info;
-                info.profile = ::proxy::MakeUserProfile(spec);
+                info.profile = ::app::MakeUserProfile(spec);
                 info.derived_key = uuid_derived
                     ? ::proxy::Build2022UserKeyFromUuid(spec.credential, cipher_info)
                     : ::proxy::BuildMasterKey(spec.credential, cipher_info);

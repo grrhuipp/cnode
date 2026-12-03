@@ -1,6 +1,7 @@
 #include "proxy/handshake_errors.hpp"
 #include "proxy/mux/mux_server.hpp"
 #include "proxy/inbound_admission.hpp"
+#include "proxy/mux/mux_server.hpp"
 #include "proxy/inbound.hpp"
 #include "transport/async_stream.hpp"
 #include "routing/dispatcher.hpp"
@@ -69,12 +70,13 @@ struct PreparedVmessInboundSession {
 
 }  // namespace
 namespace proxy {
-struct VmessSession : MultiplexedInboundSession {
+struct VmessSession {
     VmessSession() = default;
     VmessSession(const VmessSession&) = delete;
     VmessSession(VmessSession&&) = delete;
 
     std::variant<std::monostate, ::proxy::ServerSession, PreparedVmessInboundSession> state;
+    std::optional<MuxSessionDriver> mux_driver;
 
     net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
     Authenticate(transport::AsyncStream& stream,
@@ -126,8 +128,8 @@ struct VmessSession : MultiplexedInboundSession {
         co_return std::move(bound);
     }
 
-    MultiplexedInboundPrepared Prepare(std::unique_ptr<transport::AsyncStream>& stream,
-                                       InboundContext& context) {
+    InboundPrepared Prepare(std::unique_ptr<transport::AsyncStream>& stream,
+                            InboundContext& context) {
         auto& vmess_session = std::get<::proxy::ServerSession>(state);
         auto reader = vmess_session.DecodeRequestBody(*stream);
         if (!reader) return tl::unexpected(reader.error());
@@ -137,9 +139,10 @@ struct VmessSession : MultiplexedInboundSession {
             PreparedVmessInboundSession{std::move(*reader), std::move(*writer)});
 
         if (context.session.content.network == common::Network::MUX) {
-            return MuxPlan(
+            auto& driver = mux_driver.emplace(
                 transport::Link{&prepared.request_reader, &prepared.response_writer},
                 *stream, MuxAllowedNetwork::Any);
+            return std::ref(static_cast<InboundSessionDriver&>(driver));
         }
         routing::DispatchRequest request{
             std::move(stream),
@@ -193,7 +196,7 @@ BuildPreparedVmessUser(const ::infra::InboundUserSpec& spec) {
         .uuid_bytes = user->uuid_bytes,
         .cmd_key = user->cmd_key,
         .auth_key = user->auth_key,
-        .profile = ::proxy::MakeUserProfile(spec),
+        .profile = ::app::MakeUserProfile(spec),
     };
 }
 

@@ -104,7 +104,7 @@ struct Connection {
         auto build = [state = state, &io, &coordinator, raw = std::move(raw), settings,
                       sink = std::move(sink)]() mutable -> net::awaitable<void> {
             auto result = co_await ::transport::BuildInboundTransport(coordinator, io, std::move(raw), settings, nullptr, 0, std::move(sink));
-            state->build_ok = result.has_value() && !*result;
+            state->build_ok = result.has_value() && std::holds_alternative<::transport::InboundTransportMultiplexed>(*result);
         };
         net::co_spawn(io, std::move(build),
             net::bind_cancellation_slot(cancellation.slot(),

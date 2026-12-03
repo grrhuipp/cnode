@@ -81,7 +81,7 @@ struct TrojanSession {
         auto& request = *parsed_request;
         common::ScopedCleanse cleanse_hash{request.password_hash};
         const auto credential = co_await authentication.VerifyCredential({
-            KeyedInboundProtocol::Trojan,
+            app::UserProtocol::Trojan,
             {reinterpret_cast<const uint8_t*>(request.password_hash.data()), request.password_hash.size()}});
         if (credential != common::ErrorCode::OK) co_return tl::unexpected(credential);
         auto user_info = app::UserStore::FindTrojanUser(

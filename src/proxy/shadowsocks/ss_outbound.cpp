@@ -580,9 +580,9 @@ struct proxy::SsOutboundHandler::Session final : OutboundSession {
     Session(OutboundPrepareContext& context, const SsPreparedSettings& prepared) noexcept
         : context(context), prepared(prepared) {}
 
-    using Prepared = OutboundPrepareResult<SsUdpRequest, ShadowsocksOutboundEndpoint, UotEndpoint>;
+    using Prepared = OutboundPrepareResult;
 
-    OutboundPreparationPlan<SsUdpRequest, ShadowsocksOutboundEndpoint, UotEndpoint> Prepare() {
+    OutboundPreparationPlan Prepare() {
         const bool use_uot = context.ctx.content.network == common::Network::UDP &&
             prepared.config.uot_version.has_value();
         if (context.ctx.content.network == common::Network::UDP && !use_uot) {
@@ -616,7 +616,7 @@ private:
             !opened) {
             return tl::unexpected(opened.error());
         }
-        return std::ref(*datagram);
+        return datagram->AsLink();
     }
 
     net::awaitable<Prepared> PrepareStream(bool use_uot) {
@@ -628,9 +628,9 @@ private:
         stream = std::move(*dialed);
         if (use_uot) {
             uot = std::make_unique<UotEndpoint>(*endpoint, false, ctx.outbound.target);
-            co_return std::ref(*uot);
+            co_return uot->AsLink();
         }
-        co_return std::ref(*endpoint);
+        co_return endpoint->AsLink();
     }
 };
 

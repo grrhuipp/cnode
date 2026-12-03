@@ -210,12 +210,14 @@ enum class HysteriaUdpSend : uint8_t {
     Dropped,
 };
 
-// One Hysteria UDP session handed to the inbound handler. Every read yields
-// one reassembled datagram tagged with its target; every write sends one
-// datagram to the target it carries. Byte-stream I/O is not supported.
+// One Hysteria UDP session handed to the inbound handler directly as a
+// symmetric transport::Link (InboundMessageChannel), never pretending to be
+// a byte-oriented AsyncStream. Every read yields one reassembled datagram
+// tagged with its target; every write sends one datagram to the target it
+// carries.
 // The owning connection keeps a raw pointer while the session is registered;
 // destruction unregisters it, and connection close detaches it first.
-class UdpSessionStream final : public AsyncStream {
+class UdpSessionStream final : public InboundMessageChannel {
 public:
     // Bounds queued Buffer data capacity, not only the datagrams' payload sizes.
     static constexpr size_t kMaxQueuedBytes = 64 * common::Buffer::kSize;
@@ -234,20 +236,14 @@ public:
     transport::EofAction ReadEofAction() const noexcept override {
         return transport::EofAction::WaitForPeer;
     }
-    net::awaitable<size_t> AsyncRead(net::mutable_buffer buffer) override;
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override;
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override;
     [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override;
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer packet) override;
     [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& packet) noexcept override;
-    void ShutdownWrite() override {}
+    common::CancellationSource& Cancellation() noexcept override { return cancellation_; }
     void Cancel() noexcept override;
-    void Close() override;
-    [[nodiscard]] int NativeHandle() const override { return -1; }
-    [[nodiscard]] bool IsOpen() const override { return !closed_; }
-
-protected:
-    StreamPhaseDeadline* LogicalPhaseDeadline() noexcept override { return &deadline_; }
+    void Close() noexcept override;
 
 private:
     void WakeReader() noexcept;
@@ -257,10 +253,10 @@ private:
     common::SignalChannel signal_;
     common::SignalChannel room_signal_;
     common::RingDeque<common::MultiBuffer> input_;
+    common::CancellationSource cancellation_;
     size_t queued_buffer_count_ = 0;
     bool cancelled_ = false;
     bool closed_ = false;
-    StreamPhaseDeadline deadline_;
 };
 // Worker-local sockets, receive staging and native send ownership; connection
 // expiry rides the Worker's TimeoutScheduler. Each accepted QUIC connection

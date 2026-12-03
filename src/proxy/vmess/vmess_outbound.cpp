@@ -149,14 +149,14 @@ struct VmessOutboundHandler::Session final : OutboundSession {
         , command(is_udp ? proxy::VmessCommand::UDP : proxy::VmessCommand::TCP)
         , vmess_session(prepared.config.security, command) {}
 
-    net::awaitable<OutboundPrepareResult<VMessOutboundEndpoint>> Prepare() {
+    net::awaitable<OutboundPrepareResult> Prepare() {
         auto& [ctx, dialer, timeouts] = context;
         auto dialed = co_await DialAndSendVMessHandshake(
             ctx, dialer, prepared, vmess_session, command, timeouts.HandshakeTimeout());
         if (!dialed) co_return tl::unexpected(dialed.error());
         stream = std::move(*dialed);
         endpoint.emplace(vmess_session, *stream, is_udp, ctx.outbound.target);
-        co_return std::ref(*endpoint);
+        co_return endpoint->AsLink();
     }
 };
 

@@ -115,6 +115,8 @@ CompleteHysteriaTcpHandshake(
 // bound its identity; each logical stream is either a UDP session or a TCP
 // request whose target this handler reads before dispatch.
 struct HysteriaInboundSession {
+    static constexpr InboundAuthMode kAuthMode = InboundAuthMode::PreAuthenticatedByCarrier;
+
     explicit HysteriaInboundSession(transport::HysteriaVersion value) noexcept
         : version(value) {}
     HysteriaInboundSession(const HysteriaInboundSession&) = delete;
@@ -122,8 +124,6 @@ struct HysteriaInboundSession {
 
     net::awaitable<InboundPrepared> Prepare(
         std::unique_ptr<transport::AsyncStream>& stream, InboundContext& context) {
-        if (context.session.content.network == common::Network::UDP)
-            co_return routing::DispatchRequest{std::move(stream)};
         auto handshake = co_await CompleteHysteriaTcpHandshake(
             *stream, version, context.session);
         if (!handshake) co_return tl::unexpected(handshake.error());

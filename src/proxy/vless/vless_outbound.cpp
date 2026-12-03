@@ -601,9 +601,7 @@ struct VlessOutboundHandler::Session final : OutboundSession {
             proxy::VlessEncryptionClientTicketCache* cache) noexcept
         : context(context), config(config), tickets(cache) {}
 
-    net::awaitable<OutboundPrepareResult<VlessTcpOutboundEndpoint, VlessUdpOutboundEndpoint,
-                                        VlessVisionOutboundEndpoint, VlessMuxUdpEndpoint>>
-    Prepare() {
+    net::awaitable<OutboundPrepareResult> Prepare() {
         auto& [ctx, dialer, timeouts] = context;
         if (!config.flow.empty()) {
             const auto network = ctx.content.network;
@@ -640,22 +638,22 @@ struct VlessOutboundHandler::Session final : OutboundSession {
                 // Vision UDP is XUDP Mux.Cool framed inside Vision.
                 vision_reader.emplace(reader, config.uuid_bytes, traffic);
                 vision_writer.emplace(writer, config.uuid_bytes, traffic);
-                co_return std::ref(endpoint.emplace<VlessMuxUdpEndpoint>(
+                co_return endpoint.emplace<VlessMuxUdpEndpoint>(
                     *stream, reader, *vision_reader, *vision_writer, target,
-                    dialer.ForwardedMetadata(ctx)));
+                    dialer.ForwardedMetadata(ctx)).AsLink();
             }
-            co_return std::ref(endpoint.emplace<VlessMuxUdpEndpoint>(
-                *stream, reader, reader, writer, target, dialer.ForwardedMetadata(ctx)));
+            co_return endpoint.emplace<VlessMuxUdpEndpoint>(
+                *stream, reader, reader, writer, target, dialer.ForwardedMetadata(ctx)).AsLink();
         }
         if (is_udp) {
-            co_return std::ref(endpoint.emplace<VlessUdpOutboundEndpoint>(
-                *stream, reader, writer, target, use_packet_addr));
+            co_return endpoint.emplace<VlessUdpOutboundEndpoint>(
+                *stream, reader, writer, target, use_packet_addr).AsLink();
         }
         if (use_vision) {
-            co_return std::ref(endpoint.emplace<VlessVisionOutboundEndpoint>(
-                *stream, reader, writer, config.uuid_bytes));
+            co_return endpoint.emplace<VlessVisionOutboundEndpoint>(
+                *stream, reader, writer, config.uuid_bytes).AsLink();
         }
-        co_return std::ref(endpoint.emplace<VlessTcpOutboundEndpoint>(*stream, reader, writer));
+        co_return endpoint.emplace<VlessTcpOutboundEndpoint>(*stream, reader, writer).AsLink();
     }
 
     void Finalize(const OutboundProcessResult& result, const std::exception_ptr& failure) noexcept {

@@ -485,8 +485,8 @@ TEST_F(UdpRequestTest, RelayRateLimitAndHalfCloseBudgetPreserveSuccessfulWriteAc
         context.content.network = common::Network::UDP;
         app::StatsShard stats;
         const auto started = std::chrono::steady_clock::now();
-        const auto result = co_await app::DoRelayLink(io, input, output, nullptr,
-            target, context, stats, app::RelayConfig{.downlink_only = 1s, .speed_limit = 1000});
+        const auto result = co_await app::DoRelayLink(io, {&input, &output}, target.AsLink(),
+            context, stats, app::RelayConfig{.downlink_only = 1s, .speed_limit = 1000});
         const auto elapsed = std::chrono::steady_clock::now() - started;
         EXPECT_EQ(result.error, common::ErrorCode::RELAY_TIMEOUT);
         EXPECT_EQ(result.bytes_up, 2000u);
@@ -506,8 +506,8 @@ TEST_F(UdpRequestTest, InvalidDatagramRetainsErrorWithoutCountingFailedSend) {
         common::Context context;
         context.content.network = common::Network::UDP;
         app::StatsShard stats;
-        const auto result = co_await app::DoRelayLink(io, input, output, nullptr,
-                                               target, context, stats);
+        const auto result = co_await app::DoRelayLink(io, {&input, &output}, target.AsLink(),
+            context, stats);
         EXPECT_EQ(result.error, common::ErrorCode::INVALID_ARGUMENT);
         EXPECT_EQ(result.bytes_up, 0u);
         EXPECT_EQ(context.traffic.bytes_up, 0u);
@@ -537,8 +537,8 @@ TEST_P(UdpRelayAbortTest, CancellationJoinsRateLimitedRelayWithoutCountingUnsent
             });
         }
         const auto start = std::chrono::steady_clock::now();
-        const auto result = co_await app::DoRelayLink(io, input, output, nullptr,
-            target, context, stats, app::RelayConfig{.speed_limit = 100});
+        const auto result = co_await app::DoRelayLink(io, {&input, &output}, target.AsLink(),
+            context, stats, app::RelayConfig{.speed_limit = 100});
         cancellation.cancel();
         const auto elapsed = std::chrono::steady_clock::now() - start;
         EXPECT_EQ(result.error, deadline ? common::ErrorCode::RELAY_TIMEOUT : common::ErrorCode::CANCELLED);

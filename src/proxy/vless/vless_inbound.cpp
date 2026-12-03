@@ -3,6 +3,7 @@
 #include "proxy/mux/mux_server.hpp"
 #include "common/scoped_cleanse.hpp"
 #include "proxy/inbound_admission.hpp"
+#include "proxy/mux/mux_server.hpp"
 #include "proxy/inbound.hpp"
 #include "proxy/vless/vless_codec.hpp"
 #include "proxy/vless/vless_encryption.hpp"
@@ -191,7 +192,7 @@ namespace proxy {
 // Plain sessions never reserve space for the encrypted record layer. Both
 // variants install their borrowing wrappers only in the stable common frame.
 template <bool Encrypted>
-struct VlessInboundSession : MultiplexedInboundSession {
+struct VlessInboundSession {
     explicit VlessInboundSession(
         const std::shared_ptr<const ::proxy::VlessEncryptionConfig>& config) noexcept
         : decryption(config) {}
@@ -268,7 +269,7 @@ struct VlessInboundSession : MultiplexedInboundSession {
         auto& request = *parsed_request;
         common::ScopedCleanse cleanse_request_uuid{request.uuid};
         const auto credential = co_await authentication.VerifyCredential(
-            {proxy::KeyedInboundProtocol::Vless, request.uuid});
+            {app::UserProtocol::Vless, request.uuid});
         if (credential != common::ErrorCode::OK) co_return tl::unexpected(credential);
         auto user_info = app::UserStore::FindVlessUser(tag, request.uuid);
         if (!user_info) {
@@ -331,7 +332,7 @@ struct VlessInboundSession : MultiplexedInboundSession {
         co_return std::move(bound);
     }
 
-    net::awaitable<MultiplexedInboundPrepared> Prepare(
+    net::awaitable<InboundPrepared> Prepare(
         std::unique_ptr<transport::AsyncStream>& stream,
         proxy::InboundContext& context) {
         auto* active_reader = &*protocol_reader;
@@ -365,8 +366,10 @@ struct VlessInboundSession : MultiplexedInboundSession {
             link = transport::Link{&*vision_reader, &*vision_writer};
         }
         if (context.session.content.network == common::Network::MUX) {
-            co_return MuxPlan(link, *stream,
+            auto& driver = mux_driver.emplace(
+                link, *stream,
                 meta.use_vision ? MuxAllowedNetwork::Udp : MuxAllowedNetwork::Any);
+            co_return std::ref(static_cast<InboundSessionDriver&>(driver));
         }
         common::InitialPayload first_datagram;
         if (context.session.content.network == common::Network::UDP) {
@@ -398,6 +401,7 @@ struct VlessInboundSession : MultiplexedInboundSession {
     std::optional<::proxy::VisionReader> vision_reader;
     std::optional<::proxy::VisionWriter> vision_writer;
     std::optional<::proxy::VlessUdpStreamEndpoint> udp_endpoint;
+    std::optional<MuxSessionDriver> mux_driver;
     VlessSessionMeta meta;
     std::array<uint8_t, 16> request_uuid{};
 };
@@ -448,7 +452,7 @@ BuildPreparedVlessUser(const ::infra::InboundUserSpec& spec) {
     ::app::PreparedVlessUser info;
     info.uuid_bytes = *uuid_bytes;
     info.flow = common::LowerAscii(spec.flow);
-    info.profile = ::proxy::MakeUserProfile(spec);
+    info.profile = ::app::MakeUserProfile(spec);
     return info;
 }
 

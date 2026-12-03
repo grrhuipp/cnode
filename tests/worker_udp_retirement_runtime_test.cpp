@@ -173,7 +173,8 @@ void RegisterProtocol() {
 class DelayedOutbound final : public ::proxy::Outbound {
 public:
     class Endpoint final : public transport::MultiBufferReader,
-                           public transport::MultiBufferWriter {
+                           public transport::MultiBufferWriter,
+                           public transport::LogicalLinkControl {
     public:
         Endpoint(common::Context& ctx, const std::string& tag, FixtureState& state)
             : ctx_(ctx), tag_(tag), state_(state) {}
@@ -239,14 +240,17 @@ public:
         }
         net::awaitable<void> AsyncShutdownWrite() override { Close(); co_return; }
         bool WriteShutdownClosesLink() const noexcept override { return true; }
-        void Cancel() noexcept {
+        void Cancel() noexcept override {
             if (stopped_) return;
             stopped_ = true;
             state_.stop_observed = std::chrono::steady_clock::now();
             cancellation_.Stop(common::ErrorCode::CANCELLED);
             if (read_gate_) read_gate_->cancel();
         }
-        void Close() noexcept { Cancel(); }
+        void Close() noexcept override { Cancel(); }
+        [[nodiscard]] transport::Link AsLink() noexcept {
+            return {this, this, static_cast<transport::LogicalLinkControl*>(this)};
+        }
     private:
         common::Context& ctx_;
         const std::string& tag_;
@@ -259,7 +263,7 @@ public:
     struct Session : proxy::OutboundSession {
         Session(proxy::OutboundPrepareContext& context, const std::string& tag, FixtureState& state)
             : endpoint(context.ctx, tag, state) {}
-        proxy::OutboundPrepareResult<Endpoint> Prepare() { return std::ref(endpoint); }
+        proxy::OutboundPrepareResult Prepare() { return endpoint.AsLink(); }
         Endpoint endpoint;
     };
 

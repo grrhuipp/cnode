@@ -1,4 +1,5 @@
 #include "app/inbound_handler.hpp"
+#include "app/inbound_admission.hpp"
 #include "app/rate_limiter.hpp"
 #include "app/request_load.hpp"
 #include "transport/quic_listener.hpp"
@@ -9,7 +10,6 @@
 #include "infra/config_types.hpp"
 #include "infra/log.hpp"
 #include "proxy/inbound.hpp"
-#include "proxy/inbound_admission.hpp"
 #include "transport/proxy_protocol.hpp"
 #include "transport/transport_stack.hpp"
 #include <exception>
@@ -93,17 +93,6 @@ void CountEscapedInboundFailure(const common::Context& ctx, app::StatsShard& sta
 
 }  // namespace
 
-struct InboundHandler::AcceptedStreamRequest {
-    std::unique_ptr<transport::AsyncStream> stream;
-    common::Context& context;
-};
-
-struct InboundHandler::LogicalStreamRequest {
-    std::unique_ptr<transport::AsyncStream> stream;
-    const common::Context& context;
-    transport::InboundTransportMetadata metadata;
-};
-
 class InboundHandler::LogicalTransportStreamSink final
     : public transport::InboundTransportStreamHandler {
 public:
@@ -137,10 +126,17 @@ public:
     net::awaitable<void> OnInboundTransportStream(
         std::unique_ptr<transport::AsyncStream> stream,
         transport::InboundTransportMetadata metadata) override {
-        return handler_->ProcessStream(
+        return handler_->ProcessLogicalStream(
             io_context_, dispatcher_, stats_, request_load_, timeouts_,
-            LogicalStreamRequest{std::move(stream), *base_ctx_, std::move(metadata)},
-            nullptr);
+            std::move(stream), *base_ctx_, std::move(metadata));
+    }
+
+    net::awaitable<void> OnInboundMessageChannel(
+        std::unique_ptr<transport::InboundMessageChannel> channel,
+        transport::InboundTransportMetadata metadata) override {
+        return handler_->ProcessLogicalMessageChannel(
+            io_context_, dispatcher_, stats_, timeouts_,
+            std::move(channel), *base_ctx_, std::move(metadata));
     }
 
 private:
@@ -212,12 +208,12 @@ InboundHandler::PrepareAcceptedTCP(
         ? app::ConnectionLimiter::ReservationScope::Physical
         : app::ConnectionLimiter::ReservationScope::PhysicalClientIp;
     app::ConnectionLimiter::Admission physical_admission;
-    if (auto pending = proxy::ReserveInboundConnection(environment_, physical_scope, ctx)) {
+    if (auto pending = ReserveInboundConnection(environment_, physical_scope, ctx)) {
         physical_admission = co_await std::move(*pending);
     }
     auto reject = physical_admission.reason;
     if (reject != app::ConnectionLimiter::RejectReason::NONE) {
-        proxy::RejectInboundAdmission(ctx, stats, reject);
+        RejectInboundAdmission(ctx, stats, reject);
         co_return std::nullopt;
     }
     auto connection_limit = std::move(physical_admission.reservation);
@@ -279,7 +275,7 @@ InboundHandler::PrepareAcceptedTCP(
         // 按 IP 额度并检查封禁；转发型传输只检查封禁，额度留到握手后。
         if (!transport_forwards_client_ip_) {
             app::ConnectionLimiter::Admission ip_admission;
-            if (auto pending = proxy::ReserveInboundConnection(
+            if (auto pending = ReserveInboundConnection(
                     environment_, app::ConnectionLimiter::ReservationScope::ClientIp, ctx)) {
                 ip_admission = co_await std::move(*pending);
             }
@@ -290,7 +286,7 @@ InboundHandler::PrepareAcceptedTCP(
             reject = app::ConnectionLimiter::RejectReason::IP_BANNED;
         }
         if (reject != app::ConnectionLimiter::RejectReason::NONE) {
-            proxy::RejectInboundAdmission(ctx, stats, reject);
+            RejectInboundAdmission(ctx, stats, reject);
             co_return std::nullopt;
         }
     }
@@ -325,7 +321,26 @@ InboundHandler::PrepareAcceptedTCP(
     // The physical reservation above stays held while a REALITY fallback runs
     // inside the transport build.
     const transport::InboundFallbackContext fallback{
-        .ctx = ctx, .stats = stats, .timeouts = timeouts, .dns_service = dns_service};
+        .ctx = ctx,
+        .stats = stats,
+        .timeouts = timeouts,
+        .dns_service = dns_service,
+        .relay = +[](net::io_context& relay_io,
+                     transport::Link inbound_link,
+                     transport::Link outbound_link,
+                     common::Context& relay_ctx,
+                     app::StatsShard& relay_stats,
+                     const infra::TimeoutsConfig& relay_timeouts,
+                     common::MultiBuffer first_payload) -> net::awaitable<void> {
+            (void)co_await app::DoRelayLink(
+                relay_io, inbound_link, outbound_link, relay_ctx, relay_stats,
+                app::RelayConfig{
+                    .uplink_only = relay_timeouts.UplinkOnlyTimeout(),
+                    .downlink_only = relay_timeouts.DownlinkOnlyTimeout(),
+                },
+                common::MultiBufferBatch(std::move(first_payload)));
+        },
+    };
     auto build_result = co_await transport::BuildInboundTransport(
         environment_.coordinator,
         io_context,
@@ -343,23 +358,24 @@ InboundHandler::PrepareAcceptedTCP(
         stats.OnError();
         co_return std::nullopt;
     }
-    auto stream = std::move(*build_result);
-    if (!stream) {
+    auto* ready_stream = std::get_if<std::unique_ptr<transport::AsyncStream>>(&*build_result);
+    if (!ready_stream || !*ready_stream) {
         LOG_CONN_DEBUG(ctx, "transport consumed connection security={} network={}",
                        transport::SecurityModeName(listener.stream_settings.security_mode),
                        listener.stream_settings.NetworkName());
         co_return std::nullopt;
     }
+    auto stream = std::move(*ready_stream);
 
     if (transport_forwards_client_ip_) {
         ApplyHttpRealIp(ctx, local_metadata.real_ip);
         app::ConnectionLimiter::Admission ip_admission;
-        if (auto pending = proxy::ReserveInboundConnection(environment_, app::ConnectionLimiter::ReservationScope::ClientIp, ctx)) {
+        if (auto pending = ReserveInboundConnection(environment_, app::ConnectionLimiter::ReservationScope::ClientIp, ctx)) {
             ip_admission = co_await std::move(*pending);
         }
         reject = ip_admission.reason;
         if (reject != app::ConnectionLimiter::RejectReason::NONE) {
-            proxy::RejectInboundAdmission(ctx, stats, reject);
+            RejectInboundAdmission(ctx, stats, reject);
             co_return std::nullopt;
         }
         ip_limit = std::move(ip_admission.reservation);
@@ -376,6 +392,134 @@ InboundHandler::PrepareAcceptedTCP(
     };
 }
 
+net::awaitable<std::optional<ConnectionLimiter::Reservation>>
+InboundHandler::ReservePhysicalCarrier(common::Context& ctx) {
+    ConnectionLimiter::Admission admission;
+    if (auto pending = ReserveInboundConnection(
+            environment_, ConnectionLimiter::ReservationScope::Physical, ctx)) {
+        admission = co_await std::move(*pending);
+    }
+    if (admission.reason != ConnectionLimiter::RejectReason::NONE) {
+        RejectInboundAdmission(ctx, environment_.stats, admission.reason);
+        co_return std::nullopt;
+    }
+    co_return std::move(admission.reservation);
+}
+
+net::awaitable<PreAuthenticatedCarrierResult>
+InboundHandler::AdmitHysteriaCarrier(
+    net::io_context& io_context,
+    routing::Dispatcher& dispatcher,
+    app::RequestLoadState& request_load,
+    const infra::TimeoutsConfig& timeouts,
+    std::shared_ptr<common::Context> session_ctx,
+    const std::array<uint8_t, 32>& credential_hash,
+    const ConnectionLimiter::Reservation& physical_reservation) {
+    auto make_rejected = [](PreAuthenticatedCarrierStatus status) noexcept {
+        PreAuthenticatedCarrierResult result;
+        result.status = status;
+        return result;
+    };
+    auto count_error = [&](common::ErrorCode error) noexcept {
+        if (error != common::ErrorCode::CANCELLED && error != common::ErrorCode::SOCKET_EOF) {
+            environment_.stats.OnError();
+        }
+    };
+    auto authentication = co_await BeginInboundAuthentication(environment_, *session_ctx);
+    if (!authentication) {
+        count_error(authentication.error());
+        co_return make_rejected(PreAuthenticatedCarrierStatus::Limited);
+    }
+    const auto credential_check = co_await authentication->VerifyCredential(
+        {UserProtocol::Hysteria, credential_hash});
+    if (credential_check != common::ErrorCode::OK) {
+        count_error(credential_check);
+        co_return make_rejected(PreAuthenticatedCarrierStatus::Limited);
+    }
+    auto user = UserStore::FindHysteriaUser(receiver_.inbound_tag, credential_hash);
+    const auto profile = user ? std::optional<common::UserProfile>(user->profile) : std::nullopt;
+    user.reset();
+    if (!profile) {
+        const auto error = co_await authentication->RejectCredential("no matching credential");
+        count_error(error);
+        co_return make_rejected(
+            error == common::ErrorCode::PROTOCOL_AUTH_FAILED
+                ? PreAuthenticatedCarrierStatus::AuthFailed
+                : PreAuthenticatedCarrierStatus::Limited);
+    }
+    auto session = co_await std::move(*authentication).Bind(*profile, std::nullopt).Admit();
+    if (!session) {
+        count_error(session.error());
+        auto status = PreAuthenticatedCarrierStatus::Limited;
+        if (session.error() == common::ErrorCode::PROTOCOL_AUTH_FAILED) {
+            status = PreAuthenticatedCarrierStatus::AuthFailed;
+        } else if (session.error() == common::ErrorCode::PERMISSION_DENIED) {
+            status = PreAuthenticatedCarrierStatus::DeviceLimited;
+        }
+        co_return make_rejected(status);
+    }
+    session_ctx->inbound.connection_family = physical_reservation.FamilyLease();
+    auto sink = NewAuthenticatedStreamSink(
+        io_context, dispatcher, environment_.stats, request_load, timeouts, session_ctx);
+    co_return PreAuthenticatedCarrierResult{
+        .status = PreAuthenticatedCarrierStatus::Admitted,
+        .online_session = std::move(*session),
+        .stream_sink = std::move(sink),
+    };
+}
+
+net::awaitable<void> InboundHandler::DispatchNativeAssociation(
+    net::io_context& io_context,
+    routing::Dispatcher& dispatcher,
+    const routing::DispatchPolicy& policy,
+    const AdmissionEnvironment& admission,
+    app::RequestLoadState& request_load,
+    const infra::TimeoutsConfig& timeouts,
+    common::UserProfile profile,
+    transport::Link association_link,
+    common::Context& ctx) {
+    app::RequestLoadState::PhysicalConnectionScope physical(request_load);
+    ConnectionStatsScope connection_stats(admission.stats);
+    std::optional<NativeAssociationAdmission> admitted;
+    try {
+        auto authentication = co_await BeginInboundAuthentication(admission, ctx);
+        if (!authentication) {
+            admission.stats.OnError();
+            co_return;
+        }
+        auto bound = std::move(*authentication).Bind(profile, std::nullopt);
+        profile = {};
+        admitted = co_await NativeAssociationAdmission::Admit(admission, ctx, std::move(bound));
+        if (!admitted || !association_link.Valid() ||
+            association_link.reader->Cancellation().Stopped()) {
+            co_return;
+        }
+        // Every native datagram names its destination.
+        routing::DispatchRequest dispatch{association_link};
+        dispatch.udp_addressing = routing::UdpAddressing::PerPacket;
+        const RelayResult result = co_await DispatchAuthenticatedInbound(
+            dispatcher, io_context, policy, std::move(dispatch),
+            ctx, admission.stats, timeouts);
+        if (result.error != common::ErrorCode::OK) {
+            LOG_CONN_DEBUG(ctx,
+                "UDP dispatcher ended > {} up={}B down={}B",
+                common::ErrorCodeToString(result.error), result.bytes_up,
+                result.bytes_down);
+        }
+    } catch (const IoSystemError& error) {
+        if (error.code() != net::error::operation_aborted && error.code() != net::error::eof) {
+            LOG_CONN_ERROR(ctx, "UDP dispatcher failed worker={} > {}",
+                           ctx.worker_id, error.what());
+        }
+    } catch (const std::exception& e) {
+        LOG_CONN_ERROR(ctx, "UDP dispatcher coroutine failed worker={} > {}",
+                       ctx.worker_id, e.what());
+    } catch (...) {
+        LOG_CONN_ERROR(ctx, "UDP dispatcher coroutine failed worker={} > unknown error",
+                       ctx.worker_id);
+    }
+}
+
 net::awaitable<void> InboundHandler::ProcessAcceptedTCP(
     net::io_context& io_context,
     routing::Dispatcher& dispatcher,
@@ -385,71 +529,92 @@ net::awaitable<void> InboundHandler::ProcessAcceptedTCP(
     std::unique_ptr<transport::AsyncStream> raw_conn,
     common::Context& ctx,
     app::DNSWorker* dns_service) {
-    return ProcessStream(
-        io_context, dispatcher, stats, request_load, timeouts,
-        AcceptedStreamRequest{std::move(raw_conn), ctx}, dns_service);
+    app::ConnectionStatsScope accounting(stats);
+    std::optional<AcceptedTcpTransport> prepared;
+    try {
+        prepared = co_await PrepareAcceptedTCP(
+            io_context, dispatcher, stats, request_load, timeouts,
+            std::move(raw_conn), ctx, dns_service);
+        if (!prepared) co_return;
+        (void)co_await proxy_->Process(
+            std::move(prepared->stream), dispatcher, protocol_settings_, io_context, ctx, timeouts,
+            request_load.PressureIdleTimeout());
+    } catch (...) {
+        CountEscapedInboundFailure(ctx, stats);
+    }
 }
 
-template <typename Request>
-net::awaitable<void> InboundHandler::ProcessStream(
+net::awaitable<void> InboundHandler::ProcessLogicalStream(
     net::io_context& io_context,
     routing::Dispatcher& dispatcher,
     app::StatsShard& stats,
     app::RequestLoadState& request_load,
     const infra::TimeoutsConfig& timeouts,
-    Request request,
-    app::DNSWorker* dns_service) {
-    static constexpr bool logical = std::is_same_v<Request, LogicalStreamRequest>;
-    if constexpr (logical) {
-        if (!request.stream) co_return;
+    std::unique_ptr<transport::AsyncStream> stream,
+    const common::Context& parent_ctx,
+    transport::InboundTransportMetadata metadata) {
+    if (!stream) co_return;
+    common::Context ctx;
+    ctx.InitSubstreamFrom(parent_ctx);
+    ApplyHttpRealIp(ctx, metadata.real_ip);
+    if (metadata.udp_session_target) {
+        ctx.content.network = common::Network::UDP;
+        ctx.outbound.target = std::move(*metadata.udp_session_target);
     }
+    metadata = {};
 
-    // Physical requests borrow their caller's context; only logical requests
-    // construct a child in this frame, with no move after it becomes visible.
-    std::conditional_t<logical, common::Context, std::monostate> child_context;
-    const common::Context* context = nullptr;
-    if constexpr (logical) {
-        child_context.InitSubstreamFrom(request.context);
-        ApplyHttpRealIp(child_context, request.metadata.real_ip);
-        if (request.metadata.udp_session_target) {
-            child_context.content.network = common::Network::UDP;
-            child_context.outbound.target = std::move(*request.metadata.udp_session_target);
-        }
-        request.metadata = {};
-        context = &child_context;
-    } else {
-        context = &request.context;
-    }
-    auto& ctx = const_cast<common::Context&>(*context);
-
-    std::conditional_t<logical, proxy::InboundSubstreamAdmission,
-                       app::ConnectionStatsScope> accounting(stats);
-    std::conditional_t<logical, std::monostate,
-                       std::optional<AcceptedTcpTransport>> prepared;
-    // 准入、传输构建与协议处理共用一个异常边界：逃逸的异常只计一次错误。
+    InboundSubstreamAdmission accounting(stats);
     try {
-        if constexpr (logical) {
-            if (auto pending = proxy::InboundSubstreamAdmission::Reserve(environment_, ctx);
-                pending && !accounting.Hold(co_await std::move(*pending), ctx, stats)) {
-                co_return;
-            }
-            (void)request.stream->StartPhaseDeadline(timeouts.HandshakeTimeout());
-            LOG_CONN_DEBUG(ctx, "logical transport stream ready security={} network={}",
-                           transport::SecurityModeName(receiver_.stream_settings.security_mode),
-                           receiver_.stream_settings.NetworkName());
-        } else {
-            prepared = co_await PrepareAcceptedTCP(
-                io_context, dispatcher, stats, request_load, timeouts,
-                std::move(request.stream), ctx, dns_service);
-            if (!prepared) co_return;
-            request.stream = std::move(prepared->stream);
+        if (auto pending = InboundSubstreamAdmission::Reserve(environment_, ctx);
+            pending && !accounting.Hold(co_await std::move(*pending), ctx, stats)) {
+            co_return;
         }
+        (void)stream->StartPhaseDeadline(timeouts.HandshakeTimeout());
+        LOG_CONN_DEBUG(ctx, "logical transport stream ready security={} network={}",
+                       transport::SecurityModeName(receiver_.stream_settings.security_mode),
+                       receiver_.stream_settings.NetworkName());
         (void)co_await proxy_->Process(
-            std::move(request.stream), dispatcher, protocol_settings_, io_context, ctx, timeouts,
+            std::move(stream), dispatcher, protocol_settings_, io_context, ctx, timeouts,
             request_load.PressureIdleTimeout());
     } catch (...) {
         CountEscapedInboundFailure(ctx, stats);
     }
+}
+
+net::awaitable<void> InboundHandler::ProcessLogicalMessageChannel(
+    net::io_context& io_context,
+    routing::Dispatcher& dispatcher,
+    app::StatsShard& stats,
+    const infra::TimeoutsConfig& timeouts,
+    std::unique_ptr<transport::InboundMessageChannel> channel,
+    const common::Context& parent_ctx,
+    transport::InboundTransportMetadata metadata) {
+    if (!channel) co_return;
+    common::Context ctx;
+    ctx.InitSubstreamFrom(parent_ctx);
+    ApplyHttpRealIp(ctx, metadata.real_ip);
+    if (metadata.udp_session_target) {
+        ctx.content.network = common::Network::UDP;
+        ctx.outbound.target = std::move(*metadata.udp_session_target);
+    }
+    metadata = {};
+
+    InboundSubstreamAdmission accounting(stats);
+    try {
+        if (auto pending = InboundSubstreamAdmission::Reserve(environment_, ctx);
+            pending && !accounting.Hold(co_await std::move(*pending), ctx, stats)) {
+            channel->Close();
+            co_return;
+        }
+        routing::DispatchRequest request{channel->AsLink()};
+        request.udp_addressing = routing::UdpAddressing::PerPacket;
+        (void)co_await DispatchAuthenticatedInbound(
+            dispatcher, io_context, receiver_.dispatch_policy,
+            std::move(request), ctx, stats, timeouts);
+    } catch (...) {
+        CountEscapedInboundFailure(ctx, stats);
+    }
+    channel->Close();
 }
 
 // ============================================================================

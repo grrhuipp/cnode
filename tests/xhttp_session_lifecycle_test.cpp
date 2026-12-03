@@ -380,7 +380,7 @@ TEST(XhttpSessionLifecycle, CrossWorkerUploadReachesDownlinkSession) {
                     std::make_unique<::transport::TcpStream>(std::move(socket)),
                     settings, nullptr, 0, std::move(sink));
                 if (!built) co_return static_cast<int>(built.error());
-                co_return *built ? -1 : 0;
+                co_return std::holds_alternative<::transport::InboundTransportMultiplexed>(*built) ? 0 : -1;
             }, net::use_future);
     };
 

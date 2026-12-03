@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 
 namespace app {
 
@@ -32,9 +33,18 @@ struct Context;
 
 namespace transport {
 
-// 传输层构建结果：成功时为最终传输流；入站把请求交给 InboundTransportStreamHandler
-// 后返回空流。
+// Outbound / single-stream transport build result: always a non-null stream on success.
 using TransportBuildResult = tl::expected<std::unique_ptr<AsyncStream>, common::ErrorCode>;
+
+// Explicit inbound transport build outcomes: never uses a null stream pointer
+// to signal that a multiplexer or fallback consumed the connection.
+struct InboundTransportMultiplexed {};
+struct InboundTransportFallbackCompleted {};
+using InboundTransportOutcome = std::variant<
+    std::unique_ptr<AsyncStream>,
+    InboundTransportMultiplexed,
+    InboundTransportFallbackCompleted>;
+using InboundTransportBuildResult = tl::expected<InboundTransportOutcome, common::ErrorCode>;
 
 // 入站传输握手期间从请求中提取、随逻辑流交给入站处理的元数据。
 struct InboundTransportMetadata {
@@ -49,11 +59,31 @@ public:
     virtual ~InboundTransportStreamHandler() noexcept = default;
     virtual net::awaitable<void> OnInboundTransportStream(
         std::unique_ptr<AsyncStream> stream, InboundTransportMetadata metadata) = 0;
+    // Message/datagram sessions (e.g. Hysteria UDP) enter directly as a
+    // symmetric transport::Link instead of pretending to be AsyncStream.
+    virtual net::awaitable<void> OnInboundMessageChannel(
+        std::unique_ptr<InboundMessageChannel> channel, InboundTransportMetadata metadata) {
+        (void)channel;
+        (void)metadata;
+        co_return;
+    }
     virtual void OnInboundTransportReady(AsyncStream&) {}
     // A persistent HTTP/1 connection began its next request, which gets a
     // fresh transport handshake budget; OnInboundTransportReady ends it.
     virtual void OnInboundTransportRequest(AsyncStream&) {}
 };
+
+// Narrow relay callback injected by proxyman so transport stays free of
+// app/relay.hpp while REALITY dest fallback still reuses the shared relay,
+// stats and timeout accounting.
+using FallbackRelayFn = net::awaitable<void> (*)(
+    net::io_context& io_context,
+    Link inbound,
+    Link outbound,
+    common::Context& ctx,
+    app::StatsShard& stats,
+    const infra::TimeoutsConfig& timeouts,
+    common::MultiBuffer first_payload);
 
 // REALITY dest fallback stays in the transport layer (as in Xray) but reuses
 // the shared dial path, relay, stats and timeouts. Every member is borrowed
@@ -67,6 +97,7 @@ struct InboundFallbackContext {
     app::StatsShard& stats;
     const infra::TimeoutsConfig& timeouts;
     app::DNSWorker* dns_service = nullptr;
+    FallbackRelayFn relay = nullptr;
 };
 
 
@@ -81,10 +112,9 @@ net::awaitable<ProxyProtocolReadResult> ReadInboundProxyProtocol(
 // the owning handler's TransportSecurity::Context(): borrowed for the call,
 // required exactly when the settings use TLS or REALITY. |fallback| is
 // required for REALITY with dest; an unauthenticated ClientHello is then
-// relayed to dest and the call yields a null stream. Its timeouts also bound
-// each HTTP/2 XHTTP upload by the handshake timeout; without |fallback| those
-// uploads wait unbounded.
-net::awaitable<TransportBuildResult> BuildInboundTransport(
+// relayed to dest and the call yields InboundTransportFallbackCompleted.
+// Multiplexed transports (H2/gRPC/XHTTP) yield InboundTransportMultiplexed.
+net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
     app::GroupCoordinator& coordinator,
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> raw,

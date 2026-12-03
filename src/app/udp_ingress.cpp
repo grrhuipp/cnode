@@ -4,7 +4,7 @@
 #include "app/inbound_handler.hpp"
 #include "app/request_load.hpp"
 #include "common/awaitable_task_group.hpp"
-#include "proxy/inbound_admission.hpp"
+#include "app/inbound_admission.hpp"
 
 #include "common/multi_buffer.hpp"
 #include "common/ip_address.hpp"
@@ -201,7 +201,7 @@ UdpIngress::PendingUdpReply::SendBuffers() const noexcept {
 
 namespace {
 
-using proxy::NativeAssociationAdmission;
+using app::NativeAssociationAdmission;
 
 constexpr size_t kMaxQueuedUdpDatagrams = 256;
 constexpr size_t kMaxQueuedUdpBytes = 512 * 1024;
@@ -741,50 +741,17 @@ void UdpIngress::RegisterNativeJob(const ClientSessionPtr& session) {
 // connection reservations and the online-device guard until it ends.
 net::awaitable<void> UdpIngress::RunNativeDispatch(ClientSessionPtr client_session) {
     auto& request = *client_session->request_;
-    app::RequestLoadState::PhysicalConnectionScope physical(*request.request_load);
-    ConnectionStatsScope connection_stats(request.admission->stats);
-    std::optional<NativeAssociationAdmission> admission;
-    try {
-        auto authentication = co_await proxy::BeginInboundAuthentication(*request.admission, request.context);
-        if (!authentication) {
-            request.admission->stats.OnError();
-            client_session->Close();
-            co_return;
-        }
-        auto bound = std::move(*authentication).Bind(request.profile, std::nullopt);
-        request.profile = {};
-        admission = co_await NativeAssociationAdmission::Admit(
-            *request.admission, request.context, std::move(bound));
-        if (!admission || client_session->Closed()) {
-            client_session->Close();
-            co_return;
-        }
-        // Every native datagram names its destination.
-        routing::DispatchRequest dispatch{transport::Link{client_session.get(), client_session.get()}};
-        dispatch.udp_addressing = routing::UdpAddressing::PerPacket;
-        RelayResult result = co_await proxy::DispatchAuthenticatedInbound(*request.dispatcher,
-            *request.io_context, request.policy, std::move(dispatch),
-            request.context, request.admission->stats, request.timeouts);
-        if (result.error != common::ErrorCode::OK) {
-            LOG_CONN_DEBUG(request.context,
-                "UDP dispatcher ended > {} up={}B down={}B",
-                common::ErrorCodeToString(result.error), result.bytes_up,
-                result.bytes_down);
-        }
-    } catch (const IoSystemError& error) {
-        if (error.code() != net::error::operation_aborted && error.code() != net::error::eof) {
-            LOG_CONN_ERROR(request.context, "UDP dispatcher failed worker={} > {}",
-                           request.context.worker_id, error.what());
-        }
-    } catch (const std::exception& e) {
-        LOG_CONN_ERROR(request.context, "UDP dispatcher coroutine failed worker={} > {}",
-                  request.context.worker_id, e.what());
-    } catch (...) {
-        LOG_CONN_ERROR(request.context, "UDP dispatcher coroutine failed worker={} > unknown error",
-                  request.context.worker_id);
-    }
+    co_await InboundHandler::DispatchNativeAssociation(
+        *request.io_context,
+        *request.dispatcher,
+        request.policy,
+        *request.admission,
+        *request.request_load,
+        request.timeouts,
+        std::move(request.profile),
+        transport::Link{client_session.get(), client_session.get()},
+        request.context);
     client_session->Close();
-    co_return;
 }
 
 void UdpIngress::ProcessDatagram(const UdpDatagramContext& datagram) {
@@ -853,10 +820,10 @@ bool UdpIngress::ProcessDatagramWith(const UdpDatagramContext& datagram, proxy::
             rejected.inbound.source_addr = normalized_client_addr;
             rejected.inbound.source_ip = common::AddressText(normalized_client_addr).View();
             rejected.inbound.source_port = datagram.client_endpoint.port();
-            ::proxy::LogInboundAuthFailure(
+            app::LogInboundAuthFailure(
                 rejected, "datagram authentication or validation failed");
         }
-        (void)proxy::RejectInbound(datagram.environment.admission->stats, nullptr, decoded.error());
+        (void)app::RejectInbound(datagram.environment.admission->stats, nullptr, decoded.error());
         // A rejected authenticated association cannot be retried as a new one.
         return rejected_association;
     }
@@ -1327,9 +1294,9 @@ void UdpIngress::ProcessDecoded(const UdpDatagramContext& datagram,
         request.dispatcher = env.dispatcher;
         request.admission = env.admission;
         request.request_load = env.request_load;
-        ::proxy::BindInboundRequestTarget(
+        BindInboundRequestTarget(
             ctx,
-            ::proxy::InboundRequestTarget{
+            InboundRequestTarget{
                 common::Network::UDP,
                 decoded->target,
                 std::move(decoded->forwarded)});

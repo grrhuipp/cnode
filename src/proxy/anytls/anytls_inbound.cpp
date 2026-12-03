@@ -589,7 +589,7 @@ net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessUdpSubstream(
     UotPacketWriter writer(sub, is_connect, sub.ctx.outbound.target);
     routing::DispatchRequest request{transport::Link{&reader, &writer}, std::move(initial_payload)};
     request.udp_addressing = is_connect ? routing::UdpAddressing::SingleLink : routing::UdpAddressing::PerPacket;
-    (void)co_await DispatchAuthenticatedInbound(
+    (void)co_await app::DispatchAuthenticatedInbound(
         dispatcher_, io_context_, policy_, std::move(request), sub.ctx, environment_.stats, timeouts_);
     co_return common::ErrorCode::OK;
 }
@@ -646,8 +646,8 @@ net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessStream(
     AnyTLSSubStream& sub, std::chrono::steady_clock::time_point opened_at) {
     common::Context& ctx = sub.ctx;
     // Held for the stream's lifetime; a refusal ends only this stream.
-    proxy::InboundSubstreamAdmission admission(environment_.stats);
-    if (auto pending = proxy::InboundSubstreamAdmission::Reserve(environment_, ctx);
+    app::InboundSubstreamAdmission admission(environment_.stats);
+    if (auto pending = app::InboundSubstreamAdmission::Reserve(environment_, ctx);
         pending && !admission.Hold(co_await std::move(*pending), ctx, environment_.stats)) {
         if (session_version_ == SessionVersion::V2) {
             constexpr std::string_view message = "connection rejected";
@@ -673,7 +673,7 @@ net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessStream(
         }
         initial_payload = common::InitialPayload{std::move(prepared.pending)};
     }
-    (void)co_await DispatchAuthenticatedInbound(dispatcher_, io_context_, policy_,
+    (void)co_await app::DispatchAuthenticatedInbound(dispatcher_, io_context_, policy_,
         routing::DispatchRequest{transport::Link{&sub, &sub}, std::move(initial_payload)},
         ctx, environment_.stats, timeouts_);
     co_return common::ErrorCode::OK;
@@ -929,7 +929,7 @@ net::awaitable<tl::expected<void, common::ErrorCode>> ReadAuth(
 }
 
 }  // namespace
-struct AnyTlsInboundSession {
+struct AnyTlsInboundSession final : InboundSessionDriver {
     explicit AnyTlsInboundSession(const AnyTlsPaddingScheme* scheme) noexcept
         : padding_scheme(scheme) {}
 
@@ -953,7 +953,7 @@ struct AnyTlsInboundSession {
             co_return tl::unexpected(ok.error());
         }
         const auto credential = co_await authentication.VerifyCredential(
-            {proxy::KeyedInboundProtocol::AnyTls, auth_hash});
+            {app::UserProtocol::AnyTls, auth_hash});
         if (credential != common::ErrorCode::OK) co_return tl::unexpected(credential);
         auto user = app::UserStore::FindAnyTlsUser(ctx.inbound.tag, auth_hash);
         OPENSSL_cleanse(auth_hash.data(), auth_hash.size());
@@ -969,26 +969,25 @@ struct AnyTlsInboundSession {
         co_return std::move(authentication).Bind(user->profile, std::nullopt);
     }
 
-    AnyTlsInboundPrepared Prepare(
+    InboundPrepared Prepare(
         std::unique_ptr<transport::AsyncStream>& stream,
         proxy::InboundContext& context) {
         demux.emplace(
             std::move(stream), context.dispatcher, context.settings.dispatch_policy,
             context.admission, context.io_context, context.session,
             context.timeouts, control_idle_timeout, padding_scheme);
-        return AnyTlsSessionLoop{*this};
+        return std::ref(static_cast<InboundSessionDriver&>(*this));
     }
 
+    net::awaitable<app::RelayResult> Run(InboundContext&) override {
+        return demux->Run();
+    }
 
     const AnyTlsPaddingScheme* padding_scheme;
     std::chrono::seconds control_idle_timeout{};
     // Constructed only after authentication and device admission succeed.
     std::optional<AnyTLSDemuxSession> demux;
 };
-
-net::awaitable<app::RelayResult> AnyTlsSessionLoop::Run() {
-    return session_.demux->Run();
-}
 AnyTlsInboundHandler::AnyTlsInboundHandler(const app::AdmissionEnvironment& environment,
                  std::shared_ptr<const AnyTlsPaddingScheme> padding_scheme)
     : Inbound(std::in_place_type<AnyTlsInboundHandler>), environment_(environment)

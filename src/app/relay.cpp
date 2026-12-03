@@ -4,6 +4,8 @@
 
 #include "infra/log.hpp"
 #include "transport/async_delay.hpp"
+#include "transport/async_stream.hpp"
+#include "transport/datagram_socket.hpp"
 #include "transport/link.hpp"
 
 #include <asio/as_tuple.hpp>
@@ -12,6 +14,7 @@
 #include <memory>
 #include <algorithm>
 #include <limits>
+#include <variant>
 
 namespace app {
 
@@ -168,6 +171,136 @@ struct RelayState {
     common::SignalChannel wake;
 };
 
+template <class... Ts>
+struct Overloaded : Ts... { using Ts::operator()...; };
+template <class... Ts>
+Overloaded(Ts...) -> Overloaded<Ts...>;
+
+void SetLinkWriteTimeout(const transport::LinkControl& control, std::chrono::seconds timeout) noexcept {
+    std::visit(Overloaded{
+        [](std::monostate) noexcept {},
+        [timeout](transport::AsyncStream* stream) noexcept { stream->SetWriteTimeout(timeout); },
+        [timeout](transport::DatagramSocket* socket) noexcept { socket->SetWriteTimeout(timeout); },
+        [timeout](transport::LogicalLinkControl* logical) noexcept { logical->SetWriteTimeout(timeout); },
+    }, control);
+}
+
+[[nodiscard]] bool StartLinkPhaseDeadline(
+    const transport::LinkControl& control, std::chrono::seconds timeout) {
+    return std::visit(Overloaded{
+        [](std::monostate) noexcept { return true; },
+        [timeout](transport::AsyncStream* stream) {
+            return static_cast<bool>(stream->StartPhaseDeadline(timeout));
+        },
+        [timeout](transport::DatagramSocket* socket) {
+            return static_cast<bool>(socket->StartPhaseDeadline(timeout));
+        },
+        [timeout](transport::LogicalLinkControl* logical) {
+            return logical->StartPhaseDeadline(timeout);
+        },
+    }, control);
+}
+
+void ClearLinkPhaseDeadline(const transport::LinkControl& control) noexcept {
+    std::visit(Overloaded{
+        [](std::monostate) noexcept {},
+        [](transport::AsyncStream* stream) noexcept {
+            try { stream->ClearPhaseDeadline(); } catch (...) {}
+        },
+        [](transport::DatagramSocket* socket) noexcept {
+            socket->ClearPhaseDeadline();
+        },
+        [](transport::LogicalLinkControl* logical) noexcept {
+            logical->ClearPhaseDeadline();
+        },
+    }, control);
+}
+
+[[nodiscard]] bool ConsumeLinkTimeout(const transport::LinkControl& control) {
+    return std::visit(Overloaded{
+        [](std::monostate) noexcept { return false; },
+        [](transport::AsyncStream* stream) {
+            bool expired = stream->ConsumeWriteTimeout();
+            expired = stream->ConsumeIdleTimeout() || expired;
+            expired = stream->ConsumePhaseDeadline() || expired;
+            return expired;
+        },
+        [](transport::DatagramSocket* socket) noexcept {
+            bool expired = socket->ConsumeWriteTimeout();
+            expired = socket->ConsumeIdleTimeout() || expired;
+            expired = socket->ConsumePhaseDeadline() || expired;
+            return expired;
+        },
+        [](transport::LogicalLinkControl* logical) noexcept {
+            return logical->ConsumeTimeout();
+        },
+    }, control);
+}
+
+void CancelLink(const transport::LinkControl& control) noexcept {
+    std::visit(Overloaded{
+        [](std::monostate) noexcept {},
+        [](transport::AsyncStream* stream) noexcept {
+            try { stream->Cancel(); } catch (...) {}
+        },
+        [](transport::DatagramSocket* socket) noexcept {
+            try { socket->Cancel(); } catch (...) {}
+        },
+        [](transport::LogicalLinkControl* logical) noexcept {
+            logical->Cancel();
+        },
+    }, control);
+}
+
+void CloseLink(const transport::LinkControl& control) noexcept {
+    std::visit(Overloaded{
+        [](std::monostate) noexcept {},
+        [](transport::AsyncStream* stream) noexcept {
+            try { stream->Close(); } catch (...) {}
+        },
+        [](transport::DatagramSocket* socket) noexcept {
+            try { socket->Close(); } catch (...) {}
+        },
+        [](transport::LogicalLinkControl* logical) noexcept {
+            logical->Close();
+        },
+    }, control);
+}
+
+void CloseLinkAbortive(const transport::LinkControl& control) noexcept {
+    std::visit(Overloaded{
+        [](std::monostate) noexcept {},
+        [](transport::AsyncStream* stream) noexcept {
+            try { stream->CloseAbortive(); } catch (...) {}
+        },
+        [](transport::DatagramSocket* socket) noexcept {
+            try { socket->Close(); } catch (...) {}
+        },
+        [](transport::LogicalLinkControl* logical) noexcept {
+            logical->CloseAbortive();
+        },
+    }, control);
+}
+
+net::awaitable<void> ShutdownLinkWrite(
+    const transport::Link& link, bool preserve_phase_deadline = false) {
+    SetLinkWriteTimeout(link.control, kRelayCloseGraceTimeout);
+    if (!preserve_phase_deadline) {
+        (void)StartLinkPhaseDeadline(link.control, kRelayCloseGraceTimeout);
+    }
+    try {
+        co_await link.writer->AsyncShutdownWrite();
+    } catch (...) {
+        if (!preserve_phase_deadline) {
+            ClearLinkPhaseDeadline(link.control);
+        }
+        throw;
+    }
+    if (!preserve_phase_deadline) {
+        ClearLinkPhaseDeadline(link.control);
+    }
+}
+
 struct CancellationContext {
     struct Subscription final : common::CancellationSubscription {
         explicit Subscription(CancellationContext& owner) noexcept : owner(owner) {}
@@ -177,22 +310,23 @@ struct CancellationContext {
             owner.Stop(cancellation.reason);
         }
     };
-    transport::AsyncStream* client;
-    RelayTargetAdapter& target;
+    const transport::LinkControl& inbound;
+    const transport::LinkControl& outbound;
     RelayState& state;
     RelayRateLimits* limits;
     bool notifying = false;
     Subscription client_cancel{*this};
     Subscription target_cancel{*this};
 
-    CancellationContext(transport::AsyncStream* client, RelayTargetAdapter& target,
+    CancellationContext(const transport::LinkControl& inbound,
+                        const transport::LinkControl& outbound,
                         RelayState& state, RelayRateLimits* limits)
-        : client(client), target(target), state(state), limits(limits) {}
+        : inbound(inbound), outbound(outbound), state(state), limits(limits) {}
 
     bool ConsumeTimeout() {
-        const bool target_timeout = target.consume_timeouts(target.target);
-        const bool client_timeout = client && ConsumeTimeoutSignals(*client);
-        return target_timeout || client_timeout;
+        const bool outbound_timeout = ConsumeLinkTimeout(outbound);
+        const bool inbound_timeout = ConsumeLinkTimeout(inbound);
+        return outbound_timeout || inbound_timeout;
     }
     void Stop(common::ErrorCode reason) noexcept {
         if (notifying) return;
@@ -200,71 +334,57 @@ struct CancellationContext {
         if (ConsumeTimeout()) reason = common::ErrorCode::RELAY_TIMEOUT;
         state.Stop(reason);
         if (limits) CancelRelayRateWaits(*limits);
-        if (client) CancelIfSupported(*client);
-        target.cancel(target.target);
+        CancelLink(inbound);
+        CancelLink(outbound);
         notifying = false;
     }
 };
 
 net::awaitable<void> ShutdownRelaySides(
     net::io_context& io_context,
-    transport::MultiBufferWriter& client_writer,
-    transport::AsyncStream* client_control,
-    RelayTargetAdapter& target,
+    const transport::Link& inbound,
+    const transport::Link& outbound,
     RelayState& state,
     CancellationContext& cancellation) {
     using namespace net::experimental::awaitable_operators;
-    bool client_shutdown_timed_out = false;
-    auto shutdown_client_once = [&]() -> net::awaitable<void> {
-        if (state.down.write_shutdown) co_return;
-        try {
-            if (client_control) co_await ShutdownWriteForClose(client_writer, *client_control);
-            else co_await ShutdownWriteForClose(client_writer, client_writer);
-        } catch (const transport::WriteClosed&) {
-        } catch (...) {
-            const auto error = transport::ClassifyFailure(
-                std::current_exception(), common::ErrorCode::RELAY_WRITE_FAILED);
-            state.Stop((client_shutdown_timed_out || cancellation.ConsumeTimeout())
-                           ? common::ErrorCode::RELAY_TIMEOUT
-                           : error);
-        }
-    };
-    auto shutdown_target_once = [&]() -> net::awaitable<void> {
-        if (state.up.write_shutdown) co_return;
-        try {
-            co_await target.shutdown_write(target.target, false);
-        } catch (const transport::WriteClosed&) {
-        } catch (...) {
-            const auto error = transport::ClassifyFailure(
-                std::current_exception(), common::ErrorCode::RELAY_WRITE_FAILED);
-            state.Stop((client_shutdown_timed_out || cancellation.ConsumeTimeout())
-                           ? common::ErrorCode::RELAY_TIMEOUT
-                           : error);
-        }
-    };
-    auto shutdown_client = [&]() -> net::awaitable<void> {
-        if (!client_control && !state.down.write_shutdown) {
+    auto shutdown_side = [&](const transport::Link& side, bool already_shutdown) -> net::awaitable<void> {
+        if (already_shutdown) co_return;
+        bool timed_out = false;
+        auto shutdown_once = [&]() -> net::awaitable<void> {
+            try {
+                co_await ShutdownLinkWrite(side, false);
+            } catch (const transport::WriteClosed&) {
+            } catch (...) {
+                const auto error = transport::ClassifyFailure(
+                    std::current_exception(), common::ErrorCode::RELAY_WRITE_FAILED);
+                state.Stop((timed_out || cancellation.ConsumeTimeout())
+                               ? common::ErrorCode::RELAY_TIMEOUT
+                               : error);
+            }
+        };
+        if (!side.HasControl()) {
             transport::AsyncDelay delay(io_context);
             auto wait_grace = [&]() -> net::awaitable<void> {
                 co_await delay.WaitFor(kRelayCloseGraceTimeout);
                 const auto cancellation_state = co_await net::this_coro::cancellation_state;
                 if (cancellation_state.cancelled() == net::cancellation_type::none) {
-                    client_shutdown_timed_out = true;
+                    timed_out = true;
                 }
             };
-            (void)co_await (shutdown_client_once() || wait_grace());
-            if (client_shutdown_timed_out) {
+            (void)co_await (shutdown_once() || wait_grace());
+            if (timed_out) {
                 state.Stop(common::ErrorCode::RELAY_TIMEOUT);
             }
             co_return;
         }
-        co_await shutdown_client_once();
+        co_await shutdown_once();
     };
     try {
-        co_await (shutdown_client() && shutdown_target_once());
+        co_await (shutdown_side(inbound, state.down.write_shutdown) &&
+                  shutdown_side(outbound, state.up.write_shutdown));
     } catch (...) {
         const auto error = transport::ClassifyFailure(std::current_exception(), common::ErrorCode::INTERNAL);
-        state.Stop((client_shutdown_timed_out || cancellation.ConsumeTimeout())
+        state.Stop(cancellation.ConsumeTimeout()
                        ? common::ErrorCode::RELAY_TIMEOUT
                        : error);
     }
@@ -272,12 +392,33 @@ net::awaitable<void> ShutdownRelaySides(
 
 }  // namespace
 
-net::awaitable<RelayResult> DoRelayLinkImpl(
+void PrepareOutboundLinkControl(
+    const transport::LinkControl& control,
+    const RelayConfig& config) noexcept {
+    std::visit(Overloaded{
+        [](std::monostate) noexcept {},
+        [&config](transport::AsyncStream* stream) noexcept {
+            stream->SetIdleTimeout(config.idle_timeout);
+            stream->SetWriteTimeout(config.write_timeout);
+            try { stream->ClearPhaseDeadline(); } catch (...) {}
+        },
+        [&config](transport::DatagramSocket* socket) noexcept {
+            socket->SetIdleTimeout(config.idle_timeout);
+            socket->SetWriteTimeout(config.write_timeout);
+            socket->ClearPhaseDeadline();
+        },
+        [&config](transport::LogicalLinkControl* logical) noexcept {
+            logical->SetIdleTimeout(config.idle_timeout);
+            logical->SetWriteTimeout(config.write_timeout);
+            logical->ClearPhaseDeadline();
+        },
+    }, control);
+}
+
+net::awaitable<RelayResult> DoRelayLink(
     net::io_context& io_context,
-    transport::MultiBufferReader& client_reader,
-    transport::MultiBufferWriter& client_writer,
-    transport::AsyncStream* client_control,
-    RelayTargetAdapter target,
+    transport::Link inbound,
+    transport::Link outbound,
     common::Context& ctx,
     StatsShard& stats,
     const RelayConfig& config,
@@ -289,21 +430,23 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
     ctx.traffic.bytes_up = ctx.traffic.bytes_down = 0;
     const auto parent_cancellation = co_await net::this_coro::cancellation_state;
 
-    CancellationContext cancellation(client_control, target, state, limits.get());
-    cancellation.client_cancel.Resubscribe(client_reader.Cancellation());
-    cancellation.target_cancel.Resubscribe(*target.cancellation);
+    CancellationContext cancellation(inbound.control, outbound.control, state, limits.get());
+    cancellation.client_cancel.Resubscribe(inbound.reader->Cancellation());
+    cancellation.target_cancel.Resubscribe(outbound.reader->Cancellation());
 
     auto arm_half_close = [&](std::chrono::seconds timeout) {
         if (state.phase != RelayPhase::Transferring) return;
         state.phase = RelayPhase::HalfClosed;
         if (timeout <= std::chrono::seconds::zero()) cancellation.Stop(common::ErrorCode::RELAY_TIMEOUT);
-        else if (!target.start_phase_deadline(target.target, timeout)) cancellation.Stop(common::ErrorCode::INTERNAL);
+        else if (!StartLinkPhaseDeadline(outbound.control, timeout)) cancellation.Stop(common::ErrorCode::INTERNAL);
     };
 
     auto direction = [&](bool upload) -> net::awaitable<void> {
         auto& current = upload ? state.up : state.down;
         const auto& peer = upload ? state.down : state.up;
         auto& bytes = upload ? ctx.traffic.bytes_up : ctx.traffic.bytes_down;
+        auto& source = upload ? inbound : outbound;
+        auto& sink = upload ? outbound : inbound;
         uint64_t unreported = 0;
         const auto flush_stats = [&]() noexcept {
             (upload ? stats.bytes_out : stats.bytes_in) += unreported;
@@ -320,8 +463,7 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
             // direction takes the awaited path, which fails before consuming.
             const auto try_read = [&](common::MultiBuffer& out) noexcept {
                 if (direction_cancellation.cancelled() != net::cancellation_type::none) return false;
-                return upload ? client_reader.TryReadMultiBuffer(out)
-                              : target.try_read(target.target, out);
+                return source.reader->TryReadMultiBuffer(out);
             };
             while (!state.Ending()) {
                 operation_side_is_client = upload;
@@ -329,8 +471,7 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
                 common::MultiBuffer payload;
                 if (upload && !initial_payload.empty()) payload = initial_payload.PopFront();
                 else if (!try_read(payload)) {
-                    if (upload) payload = co_await client_reader.ReadMultiBuffer();
-                    else payload = co_await target.read(target.target);
+                    payload = co_await source.reader->ReadMultiBuffer();
                 }
                 if (state.Ending()) break;
                 if (direction_cancellation.cancelled() != net::cancellation_type::none)
@@ -342,12 +483,8 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
                     }
                     current.eof = true;
                     state.Mark(upload);
-                    const auto action = upload
-                        ? ReadEofAction(client_reader)
-                        : target.read_eof_action(target.target);
-                    const bool write_closes = upload
-                        ? target.write_shutdown_closes_link(target.target)
-                        : WriteShutdownClosesLink(client_writer);
+                    const auto action = source.reader->ReadEofAction();
+                    const bool write_closes = sink.writer->WriteShutdownClosesLink();
                     if (action == transport::EofAction::CloseLink || write_closes) {
                         state.Complete();
                         break;
@@ -361,13 +498,7 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
                         writing = true;
                         const bool preserve_phase_deadline =
                             upload && !peer.eof && state.phase == RelayPhase::HalfClosed;
-                        if (upload) {
-                            co_await target.shutdown_write(target.target, preserve_phase_deadline);
-                        } else if (client_control) {
-                            co_await ShutdownWriteForClose(client_writer, *client_control, preserve_phase_deadline);
-                        } else {
-                            co_await ShutdownWriteForClose(client_writer, client_writer, preserve_phase_deadline);
-                        }
+                        co_await ShutdownLinkWrite(sink, preserve_phase_deadline);
                         current.write_shutdown = true;
                     }
                     break;
@@ -386,11 +517,9 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
                 writing = true;
                 const bool written_sync =
                     direction_cancellation.cancelled() == net::cancellation_type::none &&
-                    (upload ? target.try_write(target.target, payload)
-                            : client_writer.TryWriteMultiBuffer(payload));
+                    sink.writer->TryWriteMultiBuffer(payload);
                 if (!written_sync) {
-                    if (upload) co_await target.write(target.target, std::move(payload));
-                    else co_await client_writer.WriteMultiBuffer(std::move(payload));
+                    co_await sink.writer->WriteMultiBuffer(std::move(payload));
                 }
                 bytes += count;
                 unreported += count;
@@ -428,23 +557,22 @@ net::awaitable<RelayResult> DoRelayLinkImpl(
     }
     if (parent_cancellation.cancelled() != net::cancellation_type::none && state.reason == common::ErrorCode::OK)
         state.Stop(common::ErrorCode::CANCELLED);
-    if (client_control) client_control->ClearPhaseDeadline();
-    target.clear_phase_deadline(target.target);
+    ClearLinkPhaseDeadline(inbound.control);
+    ClearLinkPhaseDeadline(outbound.control);
 
     if (state.reason == common::ErrorCode::OK) {
-        co_await ShutdownRelaySides(
-            io_context, client_writer, client_control, target, state, cancellation);
+        co_await ShutdownRelaySides(io_context, inbound, outbound, state, cancellation);
     }
     cancellation.client_cancel.Unsubscribe();
     cancellation.target_cancel.Unsubscribe();
     if (state.reason == common::ErrorCode::OK) {
-        if (client_control) CloseIfSupported(*client_control);
-        target.close(target.target);
+        CloseLink(inbound.control);
+        CloseLink(outbound.control);
     } else {
-        if (client_control) CancelIfSupported(*client_control);
-        target.cancel(target.target);
-        if (client_control) CloseAbortiveIfSupported(*client_control);
-        target.close_abortive(target.target);
+        CancelLink(inbound.control);
+        CancelLink(outbound.control);
+        CloseLinkAbortive(inbound.control);
+        CloseLinkAbortive(outbound.control);
     }
 
     RelayResult result;

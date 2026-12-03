@@ -80,6 +80,20 @@ public:
 
     void SetPublication(const Publication* publication) noexcept { publication_ = publication; }
 
+    // Single-flow pipeline (sniff -> policy -> route -> outbound -> relay).
+    // Invoked directly by Dispatch for TCP and SingleLink UDP, and
+    // unidirectionally by the PerPacket UDP flow demuxer for each split flow.
+    net::awaitable<void> DispatchFlow(
+        net::io_context& io_context,
+        const routing::DispatchPolicy& policy,
+        routing::DispatchRequest request,
+        common::Context& ctx,
+        StatsShard& stats,
+        const infra::TimeoutsConfig& timeouts,
+        uint32_t pressure_idle_timeout,
+        RelayResult& result,
+        common::ErrorCode& cancellation_reason);
+
 private:
     net::awaitable<RelayResult> Dispatch(
         net::io_context& io_context,
@@ -88,24 +102,6 @@ private:
         common::Context& ctx,
         StatsShard& stats,
         const infra::TimeoutsConfig& timeouts) override;
-
-    friend net::awaitable<void> DispatchUdpFlows(
-        DefaultDispatcher&, net::io_context&, const routing::DispatchPolicy&,
-        routing::DispatchRequest, common::Context&, StatsShard&,
-        const infra::TimeoutsConfig&, uint32_t, RelayResult&, common::ErrorCode&);
-
-    // Internal dispatcher continuation; only the UDP-flow runtime may re-enter.
-    net::awaitable<void> DispatchPreparedLink(
-        net::io_context& io_context,
-        const routing::DispatchPolicy& policy,
-        routing::DispatchRequest request,
-        common::Context& ctx,
-        StatsShard& stats,
-        const infra::TimeoutsConfig& timeouts,
-        uint32_t pressure_idle_timeout,
-        bool split_udp_association,
-        RelayResult& result,
-        common::ErrorCode& cancellation_reason);
 
     struct RouteResult {
         std::shared_ptr<OutboundHandler> handler;

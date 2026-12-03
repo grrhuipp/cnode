@@ -103,7 +103,7 @@ struct TrojanOutboundHandler::Session final : OutboundSession {
     Session(OutboundPrepareContext& context, const TrojanOutboundConfig& config) noexcept
         : context(context), config(config) {}
 
-    net::awaitable<OutboundPrepareResult<transport::AsyncStream, TrojanUdpStreamEndpoint>> Prepare() {
+    net::awaitable<OutboundPrepareResult> Prepare() {
         auto& [ctx, dialer, timeouts] = context;
         const bool is_udp = ctx.content.network == common::Network::UDP;
         auto dialed = co_await DialAndSendTrojanHandshake(
@@ -112,9 +112,9 @@ struct TrojanOutboundHandler::Session final : OutboundSession {
         stream = std::move(*dialed);
         if (is_udp) {
             datagram.emplace(*stream, ctx.outbound.target, transport::EofAction::WaitForPeer);
-            co_return std::ref(*datagram);
+            co_return datagram->AsLink();
         }
-        co_return std::ref(*stream);
+        co_return transport::Link{stream.get(), stream.get(), stream.get()};
     }
 };
 

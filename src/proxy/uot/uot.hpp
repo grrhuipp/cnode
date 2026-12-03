@@ -151,8 +151,9 @@ public:
     transport::EofAction ReadEofAction() const noexcept override { return reader_.ReadEofAction(); }
     bool WriteShutdownClosesLink() const noexcept override { return writer_.WriteShutdownClosesLink(); }
 
-    Underlying& RelayControl() noexcept { return underlying_; }
-    const Underlying& RelayControl() const noexcept { return underlying_; }
+    [[nodiscard]] transport::Link AsLink() noexcept {
+        return {this, this, underlying_.AsLink().control};
+    }
 
     void Cancel() noexcept {
         if constexpr (requires(Underlying& endpoint) { endpoint.Cancel(); }) {

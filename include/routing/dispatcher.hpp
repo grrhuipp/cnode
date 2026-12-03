@@ -91,7 +91,7 @@ class Dispatcher;
 struct DispatchPolicy;
 class DispatchRequest;
 }
-namespace proxy {
+namespace app {
 net::awaitable<app::RelayResult> DispatchAuthenticatedInbound(
     routing::Dispatcher&, net::io_context&, const routing::DispatchPolicy&,
     routing::DispatchRequest, common::Context&, app::StatsShard&,
@@ -161,7 +161,7 @@ public:
         : stream_(std::move(stream))
         , link_(link)
         , first_payload(std::move(payload)) {
-        if (!link_.control) link_.control = stream_.get();
+        if (!link_.HasControl() && stream_) link_.control = stream_.get();
     }
 
     explicit DispatchRequest(
@@ -197,7 +197,7 @@ public:
     virtual ~Dispatcher() noexcept = default;
 
 private:
-    friend net::awaitable<app::RelayResult> proxy::DispatchAuthenticatedInbound(
+    friend net::awaitable<app::RelayResult> app::DispatchAuthenticatedInbound(
         Dispatcher&, net::io_context&, const DispatchPolicy&, DispatchRequest,
         common::Context&, app::StatsShard&, const infra::TimeoutsConfig&);
 
@@ -212,7 +212,7 @@ private:
 
 }  // namespace routing
 
-namespace proxy {
+namespace app {
 // All authenticated stream, child-stream and native datagram requests cross
 // this boundary. It returns the actual dispatcher coroutine, without a frame.
 inline net::awaitable<app::RelayResult> DispatchAuthenticatedInbound(
@@ -222,4 +222,4 @@ inline net::awaitable<app::RelayResult> DispatchAuthenticatedInbound(
     const infra::TimeoutsConfig& timeouts) {
     return dispatcher.Dispatch(io, policy, std::move(request), ctx, stats, timeouts);
 }
-}  // namespace proxy
+}  // namespace app

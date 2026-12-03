@@ -137,7 +137,7 @@ public:
 
     net::awaitable<void> Serve() {
         const auto result = co_await ::transport::BuildInboundTransport(transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr, 0, sink);
-        EXPECT_TRUE(result.has_value() && !*result) << "HTTP/2 server build failed";
+        EXPECT_TRUE(result.has_value() && std::holds_alternative<::transport::InboundTransportMultiplexed>(*result)) << "HTTP/2 server build failed";
     }
 
     void Poll() {

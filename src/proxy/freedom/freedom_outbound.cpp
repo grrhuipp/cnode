@@ -67,9 +67,9 @@ struct FreedomOutbound::Session final : OutboundSession {
             const std::optional<common::TargetAddress>& redirect) noexcept
         : context(context), domain_strategy(strategy), redirect_target(redirect) {}
 
-    using Prepared = OutboundPrepareResult<transport::AsyncStream, FreedomUdpRequest>;
+    using Prepared = OutboundPrepareResult;
 
-    OutboundPreparationPlan<transport::AsyncStream, FreedomUdpRequest> Prepare() {
+    OutboundPreparationPlan Prepare() {
         auto& ctx = context.ctx;
         if (ctx.content.network != common::Network::UDP) return PrepareTcp();
         // Preserve the target on each datagram; redirect applies only to TCP.
@@ -81,7 +81,7 @@ struct FreedomOutbound::Session final : OutboundSession {
             }, datagram); !opened) {
             return Prepared(tl::unexpected(opened.error()));
         }
-        return Prepared(std::ref(*datagram));
+        return Prepared(datagram->AsLink());
     }
 
 private:
@@ -94,7 +94,7 @@ private:
         auto dialed = co_await dialer.Dial(ctx, ctx.outbound.target, FamilyPolicy(domain_strategy));
         if (!dialed) co_return tl::unexpected(dialed.error());
         stream = std::move(*dialed);
-        co_return std::ref(*stream);
+        co_return transport::Link{stream.get(), stream.get(), stream.get()};
     }
 };
 

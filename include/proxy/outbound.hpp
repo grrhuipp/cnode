@@ -5,14 +5,12 @@
 #include "common/error.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/session.hpp"
-#include "infra/log.hpp"
 #include "transport/link.hpp"
 #include "transport/outbound_target_builder.hpp"
 
 #include <asio/cancellation_state.hpp>
 #include <asio/this_coro.hpp>
 #include <exception>
-#include <functional>
 #include <optional>
 #include <tuple>
 #include <type_traits>
@@ -43,15 +41,13 @@ struct OutboundRejection {
         : error(code), http_response(http) {}
 };
 
-template <typename... Endpoints>
-using OutboundPrepareResult = tl::expected<
-    std::variant<std::reference_wrapper<Endpoints>...>, OutboundRejection>;
+// Outbound preparation yields the same symmetric transport::Link as inbound
+// dispatch, or an explicit rejection.
+using OutboundPrepareResult = tl::expected<transport::Link, OutboundRejection>;
 
 // Runtime TCP/native-UDP choices keep synchronous socket preparation inline.
-// The asynchronous alternative is restricted to the same endpoint set.
-template <typename... Endpoints>
 using OutboundPreparationPlan = std::variant<
-    OutboundPrepareResult<Endpoints...>, net::awaitable<OutboundPrepareResult<Endpoints...>>>;
+    OutboundPrepareResult, net::awaitable<OutboundPrepareResult>>;
 
 // A session lives in the common coroutine frame; its endpoints may borrow it.
 struct OutboundSession {
@@ -84,11 +80,9 @@ struct OutboundPreparation<std::variant<T, net::awaitable<T, Executor>>> {
     static constexpr bool conditional = true;
 };
 
-template <typename T>
-inline constexpr bool kOutboundEndpointResult = false;
-
-template <typename... Endpoints>
-inline constexpr bool kOutboundEndpointResult<OutboundPrepareResult<Endpoints...>> = true;
+// Cold-path HTTP rejection writeback kept out of the per-protocol template frame.
+net::awaitable<void> WriteHttpRejectionResponse(
+    common::Context& ctx, transport::MultiBufferWriter& writer);
 
 template <typename Session, typename Arguments>
 net::awaitable<OutboundProcessResult> ExecuteOutbound(
@@ -112,9 +106,9 @@ net::awaitable<OutboundProcessResult> ExecuteOutbound(
                   "outbound sessions must stay in the common coroutine frame");
     using Preparation = OutboundPreparation<decltype(session.Prepare())>;
     using Prepared = typename Preparation::Result;
-    static_assert(kOutboundEndpointResult<Prepared> ||
+    static_assert(std::is_same_v<Prepared, OutboundPrepareResult> ||
                   std::is_same_v<Prepared, OutboundRejection>,
-                  "Prepare must return typed endpoint references or an explicit rejection");
+                  "Prepare must return a symmetric transport::Link or an explicit rejection");
     static_assert(!std::is_same_v<Prepared, OutboundRejection> ||
                   (!Preparation::asynchronous && !Preparation::conditional),
                   "synchronous rejection preparation must not allocate a coroutine");
@@ -142,40 +136,20 @@ net::awaitable<OutboundProcessResult> ExecuteOutbound(
         } else {
             if (!*prepared) {
                 rejection = prepared->error();
+            } else if (!prepared->value().Valid()) {
+                rejection = OutboundRejection{common::ErrorCode::INTERNAL};
             } else {
-                app::RelayTargetAdapter adapter = std::visit([&](auto endpoint) {
-                    auto& target = endpoint.get();
-                    auto& control = app::RelayControlOf(target);
-                    if constexpr (requires { control.SetIdleTimeout(relay_config.idle_timeout); }) {
-                        control.SetIdleTimeout(relay_config.idle_timeout);
-                    }
-                    if constexpr (requires { control.SetWriteTimeout(relay_config.write_timeout); }) {
-                        control.SetWriteTimeout(relay_config.write_timeout);
-                    }
-                    app::ClearPhaseDeadlineIfSupported(target);
-                    return app::MakeRelayTargetAdapter(target);
-                }, **prepared);
-                result = co_await app::DoRelayLinkImpl(
-                    dialer.IoContext(), *inbound.reader, *inbound.writer, inbound.control,
-                    adapter, ctx, stats, relay_config, std::move(first_payload));
+                const transport::Link outbound = prepared->value();
+                app::PrepareOutboundLinkControl(outbound.control, relay_config);
+                result = co_await app::DoRelayLink(
+                    dialer.IoContext(), inbound, outbound,
+                    ctx, stats, relay_config, std::move(first_payload));
             }
         }
         if (rejection) {
             first_payload.clear();
             if (rejection->http_response && ctx.content.network == common::Network::TCP) {
-                static constexpr char response[] =
-                    "HTTP/1.1 403 Forbidden\r\n"
-                    "Connection: close\r\n"
-                    "Cache-Control: max-age=3600, public\r\n"
-                    "Content-Length: 0\r\n\r\n";
-                const net::const_buffer buffer(response, sizeof(response) - 1);
-                try {
-                    co_await inbound.writer->WriteBuffers({&buffer, 1});
-                    co_await inbound.writer->AsyncShutdownWrite();
-                } catch (...) {
-                    LOG_CONN_DEBUG(ctx, "failed to write HTTP rejection response");
-                    // A rejected connection stays rejected if its response fails.
-                }
+                co_await WriteHttpRejectionResponse(ctx, *inbound.writer);
             }
             result = tl::unexpected(rejection->error);
         }

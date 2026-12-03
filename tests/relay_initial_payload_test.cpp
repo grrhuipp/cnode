@@ -43,7 +43,10 @@ common::MultiBuffer Payload(size_t size) {
     return Payload(size, 0x42);
 }
 
-struct Endpoint : transport::TimeoutEvent {
+struct Endpoint : transport::TimeoutEvent,
+                  transport::MultiBufferReader,
+                  transport::MultiBufferWriter,
+                  transport::LogicalLinkControl {
     common::MultiBuffer input;
     net::io_context* io = nullptr;
     bool phase_expired = false;
@@ -76,7 +79,7 @@ struct Endpoint : transport::TimeoutEvent {
     std::chrono::steady_clock::time_point first_write{};
     std::chrono::steady_clock::time_point last_write{};
 
-    net::awaitable<common::MultiBuffer> ReadMultiBuffer() {
+    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
         ++read_calls;
         if (unknown_read_failure) throw std::runtime_error("read failed");
         if (read_error != common::ErrorCode::OK) throw transport::LinkError(read_error);
@@ -102,7 +105,7 @@ struct Endpoint : transport::TimeoutEvent {
         last_write = std::chrono::steady_clock::now();
         written += size;
     }
-    net::awaitable<void> WriteMultiBuffer(common::MultiBuffer payload) {
+    net::awaitable<void> WriteMultiBuffer(common::MultiBuffer payload) override {
         if (pending_write) {
             struct WriteScope {
                 int& active;
@@ -121,16 +124,20 @@ struct Endpoint : transport::TimeoutEvent {
         output.insert(output.end(), bytes.begin(), bytes.end());
         co_return;
     }
-    transport::EofAction ReadEofAction() const noexcept { return eof_action; }
-    bool WriteShutdownClosesLink() const noexcept { return shutdown_closes_link; }
-    net::awaitable<void> AsyncShutdownWrite() {
+    net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
+        return WriteBuffersAsMultiBuffer(buffers);
+    }
+    transport::EofAction ReadEofAction() const noexcept override { return eof_action; }
+    bool WriteShutdownClosesLink() const noexcept override { return shutdown_closes_link; }
+    net::awaitable<void> AsyncShutdownWrite() override {
         ++shutdowns;
         if (shutdown_failure == 1) throw std::bad_alloc();
         if (shutdown_failure == 2) throw transport::LinkError(common::ErrorCode::BLOCKED);
         if (shutdown_failure == 3) throw std::runtime_error("shutdown failed");
         co_return;
     }
-    void Cancel(common::ErrorCode reason = common::ErrorCode::CANCELLED) noexcept {
+    void Cancel() noexcept override { Cancel(common::ErrorCode::CANCELLED); }
+    void Cancel(common::ErrorCode reason) noexcept {
         cancelled = true;
         cancellation.Stop(reason);
         if (pending_read) {
@@ -138,38 +145,42 @@ struct Endpoint : transport::TimeoutEvent {
         }
         if (pending_write) pending_write->cancel();
     }
-    common::CancellationSource& Cancellation() noexcept { return cancellation; }
-    void Close() noexcept {}
-    void SetAbortiveClose(bool) noexcept {}
-    void SetIdleTimeout(std::chrono::seconds) noexcept {}
-    void SetWriteTimeout(std::chrono::seconds) noexcept {}
-    transport::PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout) {
-        if (!io) return {};
+    common::CancellationSource& Cancellation() noexcept override { return cancellation; }
+    void Close() noexcept override {}
+    void CloseAbortive() noexcept override {}
+    void SetIdleTimeout(std::chrono::seconds) noexcept override {}
+    void SetWriteTimeout(std::chrono::seconds) noexcept override {}
+    bool StartPhaseDeadline(std::chrono::seconds timeout) override {
+        if (!io) return false;
         ++phase_generation;
         phase_expired = false;
         phase_flags = 0;
         const auto maximum = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds::max());
         const auto delay = timeout >= maximum ? std::chrono::milliseconds::max()
             : std::chrono::duration_cast<std::chrono::milliseconds>(timeout);
-        if (!transport::TimeoutScheduler::ForIoContext(*io).ScheduleAfter(delay, *this)) return {};
-        return {&phase_flags, 1, &phase_generation, phase_generation};
+        if (!transport::TimeoutScheduler::ForIoContext(*io).ScheduleAfter(delay, *this)) return false;
+        return true;
     }
     void OnTimeout() override {
         phase_expired = true;
         phase_flags = 1;
         Cancel();
     }
-    void ClearPhaseDeadline() noexcept {
+    void ClearPhaseDeadline() noexcept override {
         transport::TimeoutEvent::Cancel();
         ++phase_generation;
         phase_flags = 0;
         phase_expired = false;
     }
-    bool ConsumeIdleTimeout() noexcept { return false; }
     bool ConsumeWriteTimeout() noexcept { return std::exchange(write_timed_out, false); }
-    bool ConsumePhaseDeadline() noexcept {
+    bool ConsumeTimeout() noexcept override {
+        bool expired = ConsumeWriteTimeout();
         phase_flags = 0;
-        return std::exchange(phase_expired, false);
+        expired = std::exchange(phase_expired, false) || expired;
+        return expired;
+    }
+    [[nodiscard]] transport::Link AsLink() noexcept {
+        return {this, this, static_cast<transport::LogicalLinkControl*>(this)};
     }
 };
 
@@ -234,8 +245,9 @@ net::awaitable<bool> TestRateCancellation(net::io_context& io, int mode) {
                              .downlink_only = mode == 4 ? 0s : 1s, .speed_limit = 1000};
     const auto start = std::chrono::steady_clock::now();
     const bool controlled = !(mode == 1 || mode == 5 || mode == 7 || mode == 9 || mode == 11 || mode >= 12);
-    const auto result = co_await app::DoRelayLink(io, link, link, controlled ? &link : nullptr,
-        target, context, stats, config,
+    const auto result = co_await app::DoRelayLink(io,
+        transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},
+        target.AsLink(), context, stats, config,
         common::MultiBufferBatch(mode >= 14 ? Payload(4000) : common::MultiBuffer{}));
     const auto elapsed = std::chrono::steady_clock::now() - start;
     const auto expected = mode == 12 || mode == 14 ? common::ErrorCode::CANCELLED :
@@ -272,8 +284,9 @@ net::awaitable<bool> TestPendingRead(net::io_context& io, bool controlled, int m
     const auto budget = mode == 4 ? std::chrono::seconds::max() : 1s;
     const app::RelayConfig config{.uplink_only = budget, .downlink_only = budget};
     const auto start = std::chrono::steady_clock::now();
-    auto relay = app::DoRelayLink(io, link, link, controlled ? &link : nullptr,
-                            target, context, stats, config);
+    auto relay = app::DoRelayLink(io,
+        transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},
+        target.AsLink(), context, stats, config);
     const auto result = co_await net::co_spawn(io, std::move(relay),
         net::bind_cancellation_slot(parent.slot(), net::use_awaitable));
     const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -309,8 +322,9 @@ net::awaitable<bool> TestTcpCancellation(net::io_context& io, bool controlled, i
     common::Context context;
     const app::RelayConfig config{.speed_limit = 1000};
     const auto start = std::chrono::steady_clock::now();
-    const auto result = co_await app::DoRelayLink(io, link, link, controlled ? &link : nullptr,
-                                           target, context, stats, config);
+    const auto result = co_await app::DoRelayLink(io,
+        transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},
+        transport::Link{&target, &target, &target}, context, stats, config);
     const auto elapsed = std::chrono::steady_clock::now() - start;
     const auto expected = mode == 2 || mode == 3 ? common::ErrorCode::CANCELLED : common::ErrorCode::RELAY_TIMEOUT;
     const bool passed = result.error == expected && result.bytes_up == 0 && result.bytes_down == 0 &&
@@ -339,8 +353,9 @@ net::awaitable<bool> TestTcpPending(net::io_context& io, bool controlled, bool p
     app::StatsShard stats;
     const app::RelayConfig config{.uplink_only = 1s, .downlink_only = 1s,
         .speed_limit = limited ? 1000u : 0u};
-    auto relay = app::DoRelayLink(io, client, client, controlled ? &client : nullptr,
-                            target, context, stats, config);
+    auto relay = app::DoRelayLink(io,
+        transport::Link{&client, &client, controlled ? static_cast<transport::AsyncStream*>(&client) : nullptr},
+        transport::Link{&target, &target, &target}, context, stats, config);
     const auto start = std::chrono::steady_clock::now();
     const auto result = co_await net::co_spawn(io, std::move(relay),
         net::bind_cancellation_slot(parent.slot(), net::use_awaitable));
@@ -370,8 +385,9 @@ net::awaitable<bool> TestInitialPayload(net::io_context& io, bool controlled, in
                              .speed_limit = limited ? 1000u : 0u};
     app::RelayResult result;
     const auto start = std::chrono::steady_clock::now();
-    result = co_await app::DoRelayLink(io, link, link, controlled ? &link : nullptr,
-                                 target, context, stats, config, common::MultiBufferBatch(std::move(prefix)));
+    result = co_await app::DoRelayLink(io,
+        transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},
+        target.AsLink(), context, stats, config, common::MultiBufferBatch(std::move(prefix)));
     const auto stats_bytes = stats.Snapshot().bytes_out;
     const auto first_write_ms = target.written == 0 ? -1 :
         std::chrono::duration_cast<std::chrono::milliseconds>(target.first_write - start).count();
@@ -463,8 +479,9 @@ net::awaitable<bool> TestDatagramBatch(net::io_context& io, bool controlled, int
     common::Context context;
     context.content.network = common::Network::UDP;
     const app::RelayConfig config{.uplink_only = 5s, .downlink_only = 5s};
-    const auto result = co_await app::DoRelayLink(io, link, link, controlled ? &link : nullptr,
-                                           target, context, stats, config, std::move(batch));
+    const auto result = co_await app::DoRelayLink(io,
+        transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},
+        target.AsLink(), context, stats, config, std::move(batch));
     std::vector<size_t> sizes{3};
     std::vector<uint16_t> ports{1001};
     std::vector<uint8_t> bytes(3, 0x11);
@@ -527,8 +544,9 @@ net::awaitable<bool> TestFullClose(net::io_context& io, bool controlled, int mod
     common::Context context;
     const app::RelayConfig config{.uplink_only = 10s, .downlink_only = 10s, .speed_limit = 1000};
     const auto start = std::chrono::steady_clock::now();
-    const auto result = co_await app::DoRelayLink(io, link, link, controlled ? &link : nullptr,
-                                           target, context, stats, config);
+    const auto result = co_await app::DoRelayLink(io,
+        transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},
+        target.AsLink(), context, stats, config);
     const auto elapsed = std::chrono::steady_clock::now() - start;
     const auto snapshot = stats.Snapshot();
     const bool passed = result.error == expected_error && result.bytes_up == 0 &&
@@ -562,8 +580,9 @@ net::awaitable<bool> TestExceptionClassification(net::io_context& io, bool contr
         mode == 3 ? common::ErrorCode::BLOCKED : common::ErrorCode::RELAY_WRITE_FAILED;
     app::StatsShard stats;
     common::Context context;
-    const auto result = co_await app::DoRelayLink(io, link, link, controlled ? &link : nullptr,
-                                           target, context, stats);
+    const auto result = co_await app::DoRelayLink(io,
+        transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},
+        target.AsLink(), context, stats);
     const bool passed = result.error == expected &&
         client.active_reads == 0 && target.active_reads == 0 &&
         client.active_writes == 0 && target.active_writes == 0 &&
@@ -617,7 +636,9 @@ net::awaitable<bool> TestTcpHalfClose(net::io_context& io, bool controlled, bool
         co_return count == response.size() && std::equal(response.begin(), response.end(), received.begin());
     };
     auto [result, received] = co_await (
-        app::DoRelayLink(io, client, client, controlled ? &client : nullptr, target, context, stats,
+        app::DoRelayLink(io,
+            transport::Link{&client, &client, controlled ? static_cast<transport::AsyncStream*>(&client) : nullptr},
+            transport::Link{&target, &target, &target}, context, stats,
                     app::RelayConfig{.uplink_only = 2s, .downlink_only = 2s}) && peers());
     const auto snapshot = stats.Snapshot();
     const bool passed = received && result.error == common::ErrorCode::OK &&
@@ -650,7 +671,9 @@ net::awaitable<bool> TestBackpressuredWrite(net::io_context& io, bool controlled
     app::StatsShard stats;
     const auto start = std::chrono::steady_clock::now();
     const auto result = co_await net::co_spawn(io,
-        app::DoRelayLink(io, link, link, controlled ? &link : nullptr, target, context, stats),
+        app::DoRelayLink(io,
+            transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},
+            target.AsLink(), context, stats),
         net::bind_cancellation_slot(parent.slot(), net::use_awaitable));
     const auto expected = mode == 2 ? common::ErrorCode::RELAY_TIMEOUT :
         mode == 1 ? common::ErrorCode::CANCELLED : common::ErrorCode::RESOURCE_EXHAUSTED;

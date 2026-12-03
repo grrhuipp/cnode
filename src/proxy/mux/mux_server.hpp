@@ -2,6 +2,7 @@
 
 #include "app/relay.hpp"
 #include "common/asio_types.hpp"
+#include "proxy/inbound_admission.hpp"
 #include "transport/link.hpp"
 
 #include <cstdint>
@@ -62,5 +63,26 @@ net::awaitable<app::RelayResult> ServeMuxInbound(
     const infra::TimeoutsConfig& timeouts,
     uint32_t pressure_idle_timeout,
     MuxAllowedNetwork allowed_network);
+
+// Protocol-agnostic session driver for Mux.Cool parents (VMess/VLESS).
+class MuxSessionDriver final : public InboundSessionDriver {
+public:
+    MuxSessionDriver(transport::Link link, transport::AsyncStream& control,
+                     MuxAllowedNetwork allowed) noexcept
+        : link_(link), control_(control), allowed_(allowed) {}
+
+    net::awaitable<app::RelayResult> Run(InboundContext& context) override {
+        return ServeMuxInbound(
+            context.io_context, link_, control_, context.dispatcher,
+            context.settings, context.admission, context.session,
+            context.admission.stats, context.timeouts,
+            context.pressure_idle_timeout, allowed_);
+    }
+
+private:
+    transport::Link link_;
+    transport::AsyncStream& control_;
+    MuxAllowedNetwork allowed_;
+};
 
 }  // namespace proxy

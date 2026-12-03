@@ -126,7 +126,7 @@ TEST(Http2UploadBudget, DataQueuedBeforeSessionLookupIsChargedExactly) {
     auto build = [&]() -> net::awaitable<void> {
         const auto result = co_await ::transport::BuildInboundTransport(
             transport_coordinator.Coordinator(), io, std::move(raw), settings, nullptr, 0, sink);
-        EXPECT_TRUE(result.has_value() && !*result);
+        EXPECT_TRUE(result.has_value() && std::holds_alternative<::transport::InboundTransportMultiplexed>(*result));
     };
     net::co_spawn(io, build(), [&](std::exception_ptr error) {
         failure = error;

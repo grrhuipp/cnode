@@ -28,6 +28,10 @@ public:
         return stream_;
     }
 
+    [[nodiscard]] transport::Link AsLink() noexcept {
+        return {this, this, &stream_};
+    }
+
     common::CancellationSource& Cancellation() noexcept override {
         return stream_.Cancellation();
     }
@@ -66,6 +70,10 @@ public:
 
     const transport::DatagramSocket& RelayControl() const noexcept {
         return socket_;
+    }
+
+    [[nodiscard]] transport::Link AsLink() noexcept {
+        return {this, this, &socket_};
     }
 
     common::CancellationSource& Cancellation() noexcept override {

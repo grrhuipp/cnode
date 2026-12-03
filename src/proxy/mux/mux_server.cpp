@@ -822,15 +822,15 @@ net::awaitable<void> RunSubDispatch(
             co_return;
         }
         // Held for the child's lifetime; a refusal ends only this child.
-        proxy::InboundSubstreamAdmission admission(stats);
-        if (auto pending = proxy::InboundSubstreamAdmission::Reserve(environment, sub->ctx);
+        app::InboundSubstreamAdmission admission(stats);
+        if (auto pending = app::InboundSubstreamAdmission::Reserve(environment, sub->ctx);
             pending && !admission.Hold(co_await std::move(*pending), sub->ctx, environment.stats)) {
             sub->Reject();
         } else {
             // A Mux.Cool sub-session is one Xray link.
             routing::DispatchRequest request{link};
             request.udp_addressing = routing::UdpAddressing::SingleLink;
-            (void)co_await DispatchAuthenticatedInbound(dispatcher,
+            (void)co_await app::DispatchAuthenticatedInbound(dispatcher,
                 io_context,
                 settings.dispatch_policy,
                 std::move(request),

@@ -11,8 +11,6 @@
 #include "common/scoped_cleanse.hpp"
 
 #include "app/prepared_inbound.hpp"
-#include "app/user_store.hpp"
-#include "app/rate_limiter.hpp"
 #include "app/group_coordinator.hpp"
 #include "app/request_load.hpp"
 #include "app/stats.hpp"
@@ -22,13 +20,11 @@
 #include "common/allocator.hpp"
 #include "common/defaults.hpp"
 #include "common/session.hpp"
-#include "app/user_online_tracker.hpp"
 #include "common/hash.hpp"
 #include "infra/config_types.hpp"
 #include "infra/log.hpp"
 #include "transport/transport_stack.hpp"
 #include "transport/timeout_scheduler.hpp"
-#include "proxy/inbound_admission.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "transport/datagram_socket.hpp"
 #include <nghttp3/nghttp3.h>
@@ -1390,21 +1386,15 @@ void HysteriaConnection::Close() noexcept {
 }
 
 net::awaitable<void> HysteriaConnection::ReservePhysicalAdmission() {
-    app::ConnectionLimiter::Admission admission;
-    if (auto pending = proxy::ReserveInboundConnection(
-            *admission_->environment.admission, app::ConnectionLimiter::ReservationScope::Physical, *base_context_)) {
-        admission = co_await std::move(*pending);
-    }
-    const auto reject = admission.reason;
+    auto reservation = co_await admission_->environment.handler->ReservePhysicalCarrier(*base_context_);
     if (closed_) co_return;
-    if (reject != app::ConnectionLimiter::RejectReason::NONE) {
-        proxy::RejectInboundAdmission(*base_context_, admission_->environment.admission->stats, reject);
+    if (!reservation) {
         physical_ = PhysicalAdmission::Rejected;
         if (physical_ready_) common::TrySendNoexcept(*physical_ready_);
         Refuse();
         co_return;
     }
-    physical_reservation_ = std::move(admission.reservation);
+    physical_reservation_ = std::move(*reservation);
     physical_ = PhysicalAdmission::Admitted;
     if (physical_ready_) common::TrySendNoexcept(*physical_ready_);
 }
@@ -1462,48 +1452,25 @@ net::awaitable<HysteriaConnection::AdmitResult> HysteriaConnection::AdmitConnect
     physical_ready_.reset();
     if (closed_ || physical_ != PhysicalAdmission::Admitted)
         co_return AdmitResult::Limited;
-    auto authentication = co_await proxy::BeginInboundAuthentication(*admission_->environment.admission, *base_context_);
-    if (!authentication) {
-        if (authentication.error() != common::ErrorCode::CANCELLED && authentication.error() != common::ErrorCode::SOCKET_EOF)
-            admission_->environment.admission->stats.OnError();
-        co_return AdmitResult::Limited;
-    }
-    const auto credential_check = co_await authentication->VerifyCredential({proxy::KeyedInboundProtocol::Hysteria, auth_hash});
-    if (credential_check != common::ErrorCode::OK) {
-        if (credential_check != common::ErrorCode::CANCELLED && credential_check != common::ErrorCode::SOCKET_EOF)
-            admission_->environment.admission->stats.OnError();
-        co_return AdmitResult::Limited;
-    }
-    if (closed_) co_return AdmitResult::Limited;
-    const auto& receiver = admission_->environment.handler->ReceiverSettings();
-    auto user = app::UserStore::FindHysteriaUser(
-        receiver.inbound_tag, auth_hash);
-    const auto profile = user ? std::optional<common::UserProfile>(user->profile) : std::nullopt;
-    user.reset();
-    if (!profile) {
-        const auto error = co_await authentication->RejectCredential("no matching credential");
-        if (error != common::ErrorCode::CANCELLED && error != common::ErrorCode::SOCKET_EOF)
-            admission_->environment.admission->stats.OnError();
-        co_return error == common::ErrorCode::PROTOCOL_AUTH_FAILED
-            ? AdmitResult::AuthFailed : AdmitResult::Limited;
-    }
-    auto session = co_await std::move(*authentication).Bind(*profile, std::nullopt).Admit();
-    if (!session) {
-        if (session.error() != common::ErrorCode::CANCELLED && session.error() != common::ErrorCode::SOCKET_EOF)
-            admission_->environment.admission->stats.OnError();
-        if (session.error() == common::ErrorCode::PROTOCOL_AUTH_FAILED) co_return AdmitResult::AuthFailed;
-        co_return session.error() == common::ErrorCode::PERMISSION_DENIED
-            ? AdmitResult::DeviceLimited : AdmitResult::Limited;
-    }
-    if (closed_) co_return AdmitResult::Limited;
-    online_session_.emplace(std::move(*session));
-    base_context_->inbound.connection_family = physical_reservation_.FamilyLease();
     const auto& env = admission_->environment;
-    stream_sink_ = env.handler->NewAuthenticatedStreamSink(
-        Reactor(), *env.dispatcher, env.admission->stats, *env.request_load, env.timeouts,
-        base_context_);
-    authenticated_ = true;
-    co_return AdmitResult::Admitted;
+    auto admitted = co_await env.handler->AdmitHysteriaCarrier(
+        Reactor(), *env.dispatcher, *env.request_load, env.timeouts,
+        base_context_, auth_hash, physical_reservation_);
+    if (closed_) co_return AdmitResult::Limited;
+    switch (admitted.status) {
+        case app::PreAuthenticatedCarrierStatus::Admitted:
+            online_session_ = std::move(admitted.online_session);
+            stream_sink_ = std::move(admitted.stream_sink);
+            authenticated_ = true;
+            co_return AdmitResult::Admitted;
+        case app::PreAuthenticatedCarrierStatus::AuthFailed:
+            co_return AdmitResult::AuthFailed;
+        case app::PreAuthenticatedCarrierStatus::DeviceLimited:
+            co_return AdmitResult::DeviceLimited;
+        case app::PreAuthenticatedCarrierStatus::Limited:
+            co_return AdmitResult::Limited;
+    }
+    co_return AdmitResult::Limited;
 }
 
 void HysteriaConnection::OnStreamData(
@@ -1590,6 +1557,13 @@ net::awaitable<void> HysteriaConnection::DeliverStream(
     auto sink = stream_sink_;
     if (!sink) co_return;
     co_await sink->OnInboundTransportStream(std::move(stream), std::move(metadata));
+}
+
+net::awaitable<void> HysteriaConnection::DeliverMessageChannel(
+    std::unique_ptr<InboundMessageChannel> channel, InboundTransportMetadata metadata) {
+    auto sink = stream_sink_;
+    if (!sink) co_return;
+    co_await sink->OnInboundMessageChannel(std::move(channel), std::move(metadata));
 }
 
 net::awaitable<void> HysteriaConnection::RunV1Control(int64_t stream_id) {
@@ -1822,7 +1796,7 @@ void HysteriaConnection::DeliverUdpMultiBuffer(
         Reactor(), session_id, weak_from_this());
     if (!session->PushMultiBuffer(target, std::move(packet))) return;
     core_->udp_sessions.emplace(session_id, session.get());
-    SpawnOwned(DeliverStream(std::move(session),
+    SpawnOwned(DeliverMessageChannel(std::move(session),
         InboundTransportMetadata{.real_ip = {}, .udp_session_target = target}));
 }
 
@@ -2983,8 +2957,7 @@ UdpSessionStream::UdpSessionStream(
     : session_id_(session_id)
     , owner_(std::move(owner))
     , signal_(io_context.get_executor(), 1)
-    , room_signal_(io_context.get_executor(), 1)
-    , deadline_(io_context, *this) {}
+    , room_signal_(io_context.get_executor(), 1) {}
 
 UdpSessionStream::~UdpSessionStream() noexcept {
     Close();
@@ -3001,10 +2974,6 @@ bool UdpSessionStream::Push(
 void UdpSessionStream::Detach() noexcept {
     owner_.reset();
     Close();
-}
-
-net::awaitable<size_t> UdpSessionStream::AsyncRead(net::mutable_buffer) {
-    throw transport::LinkError(common::ErrorCode::NOT_SUPPORTED);
 }
 
 net::awaitable<void> UdpSessionStream::WriteBuffers(std::span<const net::const_buffer>) {
@@ -3110,11 +3079,10 @@ void UdpSessionStream::Cancel() noexcept {
     queued_buffer_count_ = 0;
     WakeReader();
     WakeWriter();
-    NotifyCancellation();
+    cancellation_.CancelPending(common::ErrorCode::CANCELLED);
 }
 
-void UdpSessionStream::Close() {
-    deadline_.Clear();
+void UdpSessionStream::Close() noexcept {
     if (closed_) return;
     closed_ = true;
     input_.clear();
@@ -3125,7 +3093,7 @@ void UdpSessionStream::Close() {
         owner->ForgetDatagramWaiter(*this);
         owner->CloseUdpSession(session_id_);
     }
-    NotifyClosed();
+    cancellation_.Stop(common::ErrorCode::CONNECTION_CLOSED);
 }
 
 void UdpSessionStream::WakeReader() noexcept {

@@ -75,9 +75,9 @@ public:
         HeldTarget endpoint;
         Session(proxy::OutboundPrepareContext& context, TargetProbe& probe)
             : probe(probe), endpoint(probe, context.dialer.IoContext()) {}
-        net::awaitable<proxy::OutboundPrepareResult<HeldTarget>> Prepare() {
+        net::awaitable<proxy::OutboundPrepareResult> Prepare() {
             ++probe.prepared;
-            co_return std::ref(endpoint);
+            co_return transport::Link{&endpoint, &endpoint, &endpoint};
         }
     };
     auto SessionArguments() noexcept { return std::tuple{std::ref(probe_)}; }
@@ -177,7 +177,7 @@ AssociationOutcome RunAssociation(const AssociationScenario& scenario) {
     routing::DispatchRequest request(transport::Link{&association, &association, nullptr});
     request.udp_addressing = scenario.addressing;
     net::co_spawn(io,
-        proxy::DispatchAuthenticatedInbound(dispatcher, io, policy, std::move(request),
+        app::DispatchAuthenticatedInbound(dispatcher, io, policy, std::move(request),
             ctx, stats, timeouts),
         net::bind_cancellation_slot(parent.slot(),
             [&](std::exception_ptr error, app::RelayResult result) {

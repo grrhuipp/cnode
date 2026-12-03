@@ -461,12 +461,12 @@ TEST(InboundAdmission, PostBindRejectionNeitherBansNorOccupiesADevice) {
         for (unsigned attempt = 0; attempt != 12; ++attempt) {
             context.inbound.user_id = 99;
             context.inbound.user_email = "inherited";
-            auto authentication = co_await proxy::BeginInboundAuthentication(environment, context);
+            auto authentication = co_await app::BeginInboundAuthentication(environment, context);
             EXPECT_TRUE(authentication);
             if (!authentication) co_return;
             EXPECT_EQ(context.inbound.user_id, 0);
             EXPECT_TRUE(context.inbound.user_email.empty());
-            EXPECT_EQ(co_await authentication->VerifyCredential({proxy::KeyedInboundProtocol::Vless, raw}), common::ErrorCode::OK);
+            EXPECT_EQ(co_await authentication->VerifyCredential({app::UserProtocol::Vless, raw}), common::ErrorCode::OK);
             auto bound = std::move(*authentication).Bind(profile,
                 proxy::InboundRequestTarget{common::Network::TCP, common::TargetAddress(net::ip::address_v4::loopback(), 443)});
             EXPECT_EQ(context.inbound.user_id, profile.user_id);
@@ -494,7 +494,7 @@ TEST(InboundAdmission, PostBindRejectionNeitherBansNorOccupiesADevice) {
 // Replace the external transport builder and reporting sink; execute the
 // production accepted-TCP and logical-transport ownership/error boundaries.
 
-net::awaitable<transport::TransportBuildResult> transport::BuildInboundTransport(app::GroupCoordinator&, net::io_context&,
+net::awaitable<transport::InboundTransportBuildResult> transport::BuildInboundTransport(app::GroupCoordinator&, net::io_context&,
     std::unique_ptr<transport::AsyncStream> raw, const transport::StreamSettings&, transport::SslContext*, uint64_t,
     std::shared_ptr<transport::InboundTransportStreamHandler> streams, transport::InboundTransportMetadata*,
     const transport::InboundFallbackContext*) {
@@ -507,9 +507,9 @@ net::awaitable<transport::TransportBuildResult> transport::BuildInboundTransport
         } else {
             co_await streams->OnInboundTransportStream(std::move(raw), {});
         }
-        co_return std::unique_ptr<transport::AsyncStream>{};
+        co_return transport::InboundTransportMultiplexed{};
     }
-    co_return raw;
+    co_return std::move(raw);
 }
 net::awaitable<transport::ProxyProtocolReadResult> transport::ReadInboundProxyProtocol(transport::AsyncStream&, std::chrono::seconds) {
     throw std::logic_error("unexpected proxy protocol"); co_return transport::ProxyProtocolReadResult{};
@@ -582,10 +582,10 @@ TEST(InboundAdmission, ClosedCoordinatorCancelsEveryAuthenticationPhaseWithoutAD
         common::Context context;
         context.inbound.tag = "closed";
         context.inbound.source_ip = "192.0.2.1";
-        auto authentication = co_await proxy::BeginInboundAuthentication(environment, context);
+        auto authentication = co_await app::BeginInboundAuthentication(environment, context);
         EXPECT_TRUE(authentication);
         if (!authentication) co_return;
-        auto credential_phase = co_await proxy::BeginInboundAuthentication(environment, context);
+        auto credential_phase = co_await app::BeginInboundAuthentication(environment, context);
         EXPECT_TRUE(credential_phase);
         if (!credential_phase) co_return;
         const common::UserProfile profile{.user_id = 9, .email = "closed", .device_limit = 1};
@@ -602,9 +602,9 @@ TEST(InboundAdmission, ClosedCoordinatorCancelsEveryAuthenticationPhaseWithoutAD
         EXPECT_EQ(admitted.error, common::ErrorCode::CANCELLED);
         EXPECT_FALSE(prepared);
         constexpr std::array<uint8_t, 1> credential{0x42};
-        EXPECT_EQ(co_await credential_phase->VerifyCredential({proxy::KeyedInboundProtocol::Vless, credential}), common::ErrorCode::CANCELLED);
+        EXPECT_EQ(co_await credential_phase->VerifyCredential({app::UserProtocol::Vless, credential}), common::ErrorCode::CANCELLED);
         context.inbound.client_ip_from_proxy_protocol = true;
-        auto beginning = co_await proxy::BeginInboundAuthentication(environment, context);
+        auto beginning = co_await app::BeginInboundAuthentication(environment, context);
         EXPECT_FALSE(beginning);
         if (!beginning) EXPECT_EQ(beginning.error(), common::ErrorCode::CANCELLED);
         EXPECT_EQ(environment.online_users.OnlineDeviceCount(context.inbound.tag, 9), 0);

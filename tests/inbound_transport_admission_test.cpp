@@ -355,7 +355,7 @@ TEST(InboundTransportAdmission, PhysicalSourceIpFloorIsSharedAndTransferredToChi
 }  // namespace
 
 // Replace the external transport builder; the PROXY protocol reader is unused.
-net::awaitable<transport::TransportBuildResult> transport::BuildInboundTransport(app::GroupCoordinator&, net::io_context&,
+net::awaitable<transport::InboundTransportBuildResult> transport::BuildInboundTransport(app::GroupCoordinator&, net::io_context&,
     std::unique_ptr<transport::AsyncStream> raw, const transport::StreamSettings&, transport::SslContext*, uint64_t,
     std::shared_ptr<transport::InboundTransportStreamHandler> streams, transport::InboundTransportMetadata* metadata,
     const transport::InboundFallbackContext*) {
@@ -366,10 +366,10 @@ net::awaitable<transport::TransportBuildResult> transport::BuildInboundTransport
         streams->OnInboundTransportReady(*raw);
         for (int child = 0; child < current.children; ++child)
             co_await streams->OnInboundTransportStream(std::make_unique<Stream>(), {});
-        co_return std::unique_ptr<transport::AsyncStream>{};
+        co_return transport::InboundTransportMultiplexed{};
     }
     if (metadata) metadata->real_ip = current.real_ip;
-    co_return raw;
+    co_return std::move(raw);
 }
 net::awaitable<transport::ProxyProtocolReadResult> transport::ReadInboundProxyProtocol(transport::AsyncStream&, std::chrono::seconds) {
     throw std::logic_error("unexpected proxy protocol"); co_return transport::ProxyProtocolReadResult{};

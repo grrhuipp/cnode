@@ -373,7 +373,24 @@ net::awaitable<RelayResult> DefaultDispatcher::Dispatch(
         if (parent_cancellation.cancelled() != net::cancellation_type::none) {
             throw IoSystemError(net::error::operation_aborted);
         }
-        auto* cancellation_reader = request.Endpoints().reader;
+        const transport::Link inbound_link = request.Endpoints();
+        if (!inbound_link.Valid()) {
+            stats.OnError();
+            co_return MakeRelayError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+        }
+        if (auto* inbound_control = inbound_link.StreamControl()) {
+            (void)inbound_control->ConsumePhaseDeadline();
+            inbound_control->ClearPhaseDeadline();
+        }
+        if (!ctx.outbound.target.IsValid()) {
+            stats.OnError();
+            LOG_CONN_DEBUG(ctx, "rejected outbound request > invalid target");
+            co_return MakeRelayError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+        }
+        LOG_CONN_DEBUG(ctx, "protocol authenticated target={} email={}",
+                       ctx.outbound.target, ctx.inbound.user_email);
+
+        auto* cancellation_reader = inbound_link.reader;
         if (cancellation_reader) {
             cancellation.Resubscribe(cancellation_reader->Cancellation());
         }
@@ -381,13 +398,28 @@ net::awaitable<RelayResult> DefaultDispatcher::Dispatch(
             stats.OnError();
             co_return MakeRelayError(cancellation_reason);
         }
+        // PerPacket UDP carriers always demux per destination/QUIC-CID.
+        // SingleLink UDP carriers bypass the demuxer directly into DispatchFlow
+        // unless QUIC sniffing + routing can split distinct QUIC CIDs on one link.
+        const bool quic_routed_udp =
+            policy.sniffing.enabled && !policy.sniffing.metadata_only &&
+            policy.sniffing.MatchesDestOverride(common::kQuic) &&
+            RequiresRouting(policy.outbound);
+        const bool demux_udp =
+            ctx.content.network == common::Network::UDP &&
+            (request.udp_addressing == routing::UdpAddressing::PerPacket || quic_routed_udp);
+        auto task = demux_udp
+            ? DispatchUdpFlows(
+                *this, io_context, policy, std::move(request),
+                ctx, stats, timeouts, pressure_idle_timeout,
+                result, cancellation_reason)
+            : DispatchFlow(
+                io_context, policy, std::move(request),
+                ctx, stats, timeouts, pressure_idle_timeout,
+                result, cancellation_reason);
         auto exec = co_await net::this_coro::executor;
         co_await net::async_initiate<const net::use_awaitable_t<>&, void(std::exception_ptr)>(
-            [&, exec = std::move(exec),
-             task = DispatchPreparedLink(
-                 io_context, policy, std::move(request),
-                 ctx, stats, timeouts, pressure_idle_timeout, true,
-                 result, cancellation_reason)](auto handler) mutable {
+            [&, exec = std::move(exec), task = std::move(task)](auto handler) mutable {
                 cancellation.BindParent(net::get_associated_cancellation_slot(handler));
                 net::co_spawn(
                     exec,
@@ -417,7 +449,7 @@ net::awaitable<RelayResult> DefaultDispatcher::Dispatch(
     co_return result;
 }
 
-net::awaitable<void> DefaultDispatcher::DispatchPreparedLink(
+net::awaitable<void> DefaultDispatcher::DispatchFlow(
     net::io_context& io_context,
     const routing::DispatchPolicy& policy,
     routing::DispatchRequest request,
@@ -425,7 +457,6 @@ net::awaitable<void> DefaultDispatcher::DispatchPreparedLink(
     StatsShard& stats,
     const infra::TimeoutsConfig& timeouts,
     uint32_t pressure_idle_timeout,
-    bool split_udp_association,
     RelayResult& result,
     common::ErrorCode& cancellation_reason) {
     const transport::Link inbound_link = request.Endpoints();
@@ -436,7 +467,7 @@ net::awaitable<void> DefaultDispatcher::DispatchPreparedLink(
     }
     auto* inbound_reader = inbound_link.reader;
     auto* inbound_writer = inbound_link.writer;
-    auto* inbound_control = inbound_link.control;
+    auto* inbound_control = inbound_link.StreamControl();
     auto& first_packet = request.first_payload;
     if (inbound_control) {
         (void)inbound_control->ConsumePhaseDeadline();
@@ -447,17 +478,6 @@ net::awaitable<void> DefaultDispatcher::DispatchPreparedLink(
         stats.OnError();
         LOG_CONN_DEBUG(ctx, "rejected outbound request > invalid target");
         result = MakeRelayError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-        co_return;
-    }
-
-    LOG_CONN_DEBUG(ctx, "protocol authenticated target={} email={}",
-                   ctx.outbound.target, ctx.inbound.user_email);
-
-    if (split_udp_association &&
-        ctx.content.network == common::Network::UDP) {
-        co_await DispatchUdpFlows(
-            *this, io_context, policy, std::move(request), ctx, stats, timeouts,
-            pressure_idle_timeout, result, cancellation_reason);
         co_return;
     }
 

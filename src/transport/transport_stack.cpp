@@ -4,7 +4,6 @@
 #include "transport/http2_session.hpp"
 #include "transport/reality_tls.hpp"
 #include "transport/xhttp_session.hpp"
-#include "app/relay.hpp"
 #include "common/session.hpp"
 #include "infra/log.hpp"
 #include "infra/config_types.hpp"
@@ -157,25 +156,27 @@ net::awaitable<void> RunRealityFallbackProxy(
         stream->SetWriteTimeout(write_timeout);
     }
 
+    if (!fallback.relay) {
+        dest_stream->CloseAbortive();
+        client_tcp->CloseAbortive();
+        co_return;
+    }
+
     AsyncStream& client = *client_tcp;
-    (void)co_await app::DoRelayLink(
+    co_await fallback.relay(
         io_context,
-        static_cast<transport::MultiBufferReader&>(client),
-        static_cast<transport::MultiBufferWriter&>(client),
-        &client,
-        *dest_stream,
+        transport::Link{&client, &client, &client},
+        transport::Link{dest_stream.get(), dest_stream.get(), dest_stream.get()},
         ctx,
         fallback.stats,
-        app::RelayConfig{
-            .uplink_only = timeouts.UplinkOnlyTimeout(),
-            .downlink_only = timeouts.DownlinkOnlyTimeout(),
-        },
-        common::MultiBufferBatch(std::move(first)));
+        timeouts,
+        std::move(first));
 }
 
 // Server TLS or REALITY layer. A REALITY ClientHello that fails
-// authentication is relayed to the configured dest and yields a null stream.
-net::awaitable<TransportBuildResult> AcceptInboundSecurity(
+// authentication is relayed to the configured dest and yields
+// InboundTransportFallbackCompleted.
+net::awaitable<InboundTransportBuildResult> AcceptInboundSecurity(
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> stream,
     const StreamSettings& s,
@@ -242,7 +243,7 @@ net::awaitable<TransportBuildResult> AcceptInboundSecurity(
                 std::move(tcp),
                 s.reality,
                 std::move(fallback_wire));
-            co_return std::unique_ptr<AsyncStream>{};
+            co_return InboundTransportFallbackCompleted{};
         }
     }
     std::unique_ptr<TlsStream> tls;
@@ -418,7 +419,7 @@ net::awaitable<TransportBuildResult> BuildOutboundXHttpStreamOne(
 }
 }  // namespace
 
-net::awaitable<TransportBuildResult> BuildInboundTransport(
+net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
     app::GroupCoordinator& coordinator,
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> raw,
@@ -443,10 +444,14 @@ net::awaitable<TransportBuildResult> BuildInboundTransport(
     if (s.IsTlsLike()) {
         auto secured = co_await AcceptInboundSecurity(
             io_context, std::move(stream), s, security_context, fallback, conn_id);
-        if (!secured || !*secured) {
-            co_return secured;
+        if (!secured) {
+            co_return tl::unexpected(secured.error());
         }
-        stream = std::move(*secured);
+        auto* ready_stream = std::get_if<std::unique_ptr<AsyncStream>>(&*secured);
+        if (!ready_stream) {
+            co_return std::move(*secured);
+        }
+        stream = std::move(*ready_stream);
     }
 
     // 2. gRPC 层（服务端）
@@ -462,6 +467,7 @@ net::awaitable<TransportBuildResult> BuildInboundTransport(
             co_return tl::unexpected(grpc_result.error());
         }
         stream = std::move(*grpc_result);
+        if (!stream) co_return InboundTransportMultiplexed{};
     }
 
     // 3. HTTP / h2 层（服务端）
@@ -480,6 +486,7 @@ net::awaitable<TransportBuildResult> BuildInboundTransport(
             co_return tl::unexpected(http_result.error());
         }
         stream = std::move(*http_result);
+        if (!stream) co_return InboundTransportMultiplexed{};
     }
 
     // 4. XHTTP 层（服务端：H2 stream-one 或 H1 packet-up）
@@ -496,6 +503,7 @@ net::awaitable<TransportBuildResult> BuildInboundTransport(
             co_return tl::unexpected(xhttp_result.error());
         }
         stream = std::move(*xhttp_result);
+        if (!stream) co_return InboundTransportMultiplexed{};
     }
 
     // 5. WebSocket 层（服务端）
@@ -521,7 +529,8 @@ net::awaitable<TransportBuildResult> BuildInboundTransport(
         stream = std::move(*http_upgrade_result);
     }
 
-    co_return stream;
+    if (!stream) co_return InboundTransportMultiplexed{};
+    co_return std::move(stream);
 }
 
 net::awaitable<TransportBuildResult> BuildOutboundTransport(

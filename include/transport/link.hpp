@@ -7,15 +7,19 @@
 
 #include <asio/cancellation_signal.hpp>
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <new>
 #include <span>
 #include <utility>
+#include <variant>
 
 namespace transport {
 
 class AsyncStream;
+class DatagramSocket;
 
 // 把父协程取消槽与可选的连接取消源合流为一个本地信号，供单次异步等待绑定。
 // 驻留在等待协程帧内的稳定地址；析构先解除父槽，再由基类退订取消源。已停止的
@@ -136,13 +140,68 @@ protected:
     }
 };
 
+// Narrow control surface for logical, pooled, or multiplexed endpoints whose
+// lifecycle and deadlines are isolated from any shared physical carrier.
+class LogicalLinkControl {
+public:
+    virtual ~LogicalLinkControl() noexcept = default;
+    virtual void SetIdleTimeout(std::chrono::seconds) noexcept {}
+    virtual void SetWriteTimeout(std::chrono::seconds) noexcept {}
+    [[nodiscard]] virtual bool StartPhaseDeadline(std::chrono::seconds) { return true; }
+    virtual void ClearPhaseDeadline() noexcept {}
+    [[nodiscard]] virtual bool ConsumeTimeout() noexcept { return false; }
+    virtual void Cancel() noexcept = 0;
+    virtual void Close() noexcept {}
+    virtual void CloseAbortive() noexcept { Close(); }
+};
+
+using LinkControl = std::variant<
+    std::monostate,
+    AsyncStream*,
+    DatagramSocket*,
+    LogicalLinkControl*>;
+
 struct Link {
     MultiBufferReader* reader = nullptr;
     MultiBufferWriter* writer = nullptr;
-    AsyncStream* control = nullptr;
+    LinkControl control{};
+
+    Link() noexcept = default;
+    Link(MultiBufferReader* r, MultiBufferWriter* w) noexcept
+        : reader(r), writer(w) {}
+    Link(MultiBufferReader* r, MultiBufferWriter* w, std::nullptr_t) noexcept
+        : reader(r), writer(w) {}
+    Link(MultiBufferReader* r, MultiBufferWriter* w, AsyncStream* c) noexcept
+        : reader(r), writer(w), control(c ? LinkControl(c) : LinkControl{}) {}
+    Link(MultiBufferReader* r, MultiBufferWriter* w, DatagramSocket* c) noexcept
+        : reader(r), writer(w), control(c ? LinkControl(c) : LinkControl{}) {}
+    Link(MultiBufferReader* r, MultiBufferWriter* w, LogicalLinkControl* c) noexcept
+        : reader(r), writer(w), control(c ? LinkControl(c) : LinkControl{}) {}
+    Link(MultiBufferReader* r, MultiBufferWriter* w, LinkControl c) noexcept
+        : reader(r), writer(w), control(c) {}
 
     [[nodiscard]] bool Valid() const noexcept {
         return reader && writer;
+    }
+    [[nodiscard]] bool HasControl() const noexcept {
+        return !std::holds_alternative<std::monostate>(control);
+    }
+    [[nodiscard]] AsyncStream* StreamControl() const noexcept {
+        auto* const* stream = std::get_if<AsyncStream*>(&control);
+        return stream ? *stream : nullptr;
+    }
+};
+
+// Owns a logical message/datagram endpoint (e.g. Hysteria UDP session) that
+// enters the main pipeline directly as a symmetric transport::Link without
+// pretending to be a byte-oriented AsyncStream.
+class InboundMessageChannel
+    : public MultiBufferReader
+    , public MultiBufferWriter
+    , public LogicalLinkControl {
+public:
+    [[nodiscard]] Link AsLink() noexcept {
+        return {this, this, static_cast<LogicalLinkControl*>(this)};
     }
 };
 

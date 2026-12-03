@@ -409,11 +409,9 @@ public:
             : aggregate_.bytes_down + child.bytes_down;
     }
 
-    // A per-packet addressed carrier is Xray's udp.Dispatcher session
-    // (Trojan, Shadowsocks, native UDP): a failed target ends only its flow,
-    // and its next datagram starts another. A single-link carrier (VLESS/VMess
-    // UDP, a Mux or XUDP sub-session) is one Xray link: once its last flow
-    // fails, the request ends.
+    // PerPacket carriers survive individual destination failures; SingleLink
+    // carriers that enter the demuxer for QUIC CID routing still terminate if
+    // their last active flow fails.
     void CompleteFlow(
         const std::shared_ptr<UdpRouteFlow>& flow,
         const RelayResult& child) noexcept {
@@ -432,8 +430,6 @@ public:
             }
             const auto self = shared_from_this();
             try {
-                // A datagram read meanwhile may have started another flow,
-                // which keeps the link.
                 net::post(io_context_, [self, error = child.error]() {
                     if (self->active_ && self->flows_.empty()) self->Fail(error);
                 });
@@ -769,11 +765,11 @@ net::awaitable<void> DispatchUdpFlows(
         RelayResult child_result;
         common::ErrorCode child_cancellation = common::ErrorCode::OK;
         try {
-            co_await dispatcher->DispatchPreparedLink(
+            co_await dispatcher->DispatchFlow(
                 *io_context, *policy,
                 routing::DispatchRequest{transport::Link{flow.get(), flow.get()}},
                 flow->context, *stats, *timeouts,
-                pressure_idle_timeout, false,
+                pressure_idle_timeout,
                 child_result, child_cancellation);
         } catch (...) {
             const auto error = transport::ClassifyFailure(
