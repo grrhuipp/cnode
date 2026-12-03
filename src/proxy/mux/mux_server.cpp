@@ -9,7 +9,7 @@
 #include "common/multi_buffer.hpp"
 #include "common/session.hpp"
 #include "routing/dispatcher.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "infra/log.hpp"
 #include "transport/async_stream.hpp"
 #include "transport/link.hpp"

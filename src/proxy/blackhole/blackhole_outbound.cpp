@@ -1,5 +1,6 @@
 #include "app/outbound_handler.hpp"
 #include "common/constants.hpp"
+#include "infra/config_types.hpp"
 #include "proxy/outbound.hpp"
 
 #include <memory>

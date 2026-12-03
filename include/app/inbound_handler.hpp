@@ -5,7 +5,7 @@
 #include "app/user_online_tracker.hpp"
 #include "app/user_store.hpp"
 #include "routing/dispatcher.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "proxy/inbound.hpp"
 #include "proxy/packet_inbound.hpp"
 #include "transport/proxy_protocol.hpp"

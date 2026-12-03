@@ -6,7 +6,7 @@
 #include "transport/xhttp_session.hpp"
 #include "common/session.hpp"
 #include "infra/log.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "transport/http_headers.hpp"
 #include "transport/outbound_target_builder.hpp"
 #include "transport/tcp_stream.hpp"

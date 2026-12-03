@@ -12,7 +12,7 @@
 #include "common/allocator.hpp"
 #include "common/hash.hpp"
 #include "routing/dispatcher.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "infra/log.hpp"
 #include "transport/async_stream.hpp"
 

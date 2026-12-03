@@ -3,7 +3,7 @@
 #include "app/worker_mailbox.hpp"
 #include "app/user_store.hpp"
 #include "app/outbound_handler.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "common/asio_types.hpp"
 #include <cstdint>
 #include <atomic>

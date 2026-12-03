@@ -452,7 +452,7 @@ BuildPreparedVlessUser(const ::infra::InboundUserSpec& spec) {
     ::app::PreparedVlessUser info;
     info.uuid_bytes = *uuid_bytes;
     info.flow = common::LowerAscii(spec.flow);
-    info.profile = ::app::MakeUserProfile(spec);
+    info.profile = proxy::MakeUserProfile(spec);
     return info;
 }
 

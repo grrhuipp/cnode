@@ -11,7 +11,7 @@
 #include "common/session.hpp"
 #include "app/user_online_tracker.hpp"
 #include "routing/dispatcher.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "proxy/packet_inbound.hpp"
 #include "transport/timeout_scheduler.hpp"
 #include "transport/link.hpp"

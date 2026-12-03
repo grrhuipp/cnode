@@ -196,7 +196,7 @@ BuildPreparedVmessUser(const ::infra::InboundUserSpec& spec) {
         .uuid_bytes = user->uuid_bytes,
         .cmd_key = user->cmd_key,
         .auth_key = user->auth_key,
-        .profile = ::app::MakeUserProfile(spec),
+        .profile = proxy::MakeUserProfile(spec),
     };
 }
 

@@ -11,7 +11,7 @@
 #include "common/error.hpp"
 #include "common/session.hpp"
 #include "common/target_address.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "infra/log.hpp"
 #include "routing/dispatcher.hpp"
 #include "transport/async_stream.hpp"
@@ -316,15 +316,6 @@ inline net::awaitable<common::RelayResult> DispatchAdmittedSubstream(
     }
     co_return co_await DispatchAuthenticatedInbound(
         dispatcher, io_context, policy, std::move(request), ctx, stats, timeouts);
-}
-
-[[nodiscard]] inline common::UserProfile MakeUserProfile(const infra::InboundUserSpec& spec) {
-    common::UserProfile profile;
-    profile.email = spec.email;
-    profile.user_id = spec.user_id;
-    profile.speed_limit = spec.speed_limit;
-    profile.device_limit = spec.device_limit;
-    return profile;
 }
 
 [[nodiscard]] inline common::RelayResult RejectInbound(

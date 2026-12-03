@@ -1,5 +1,5 @@
 #include "infra/log.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 
 #include "common/session.hpp"
 

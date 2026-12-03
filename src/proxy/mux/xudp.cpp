@@ -6,7 +6,7 @@
 #include "common/awaitable_task_group.hpp"
 #include "common/hash.hpp"
 #include "common/session.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "infra/log.hpp"
 #include "proxy/inbound_admission.hpp"
 #include "routing/dispatcher.hpp"

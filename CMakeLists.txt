@@ -191,6 +191,7 @@ add_custom_target(cnode_tests DEPENDS cnode)
 # 单元测试、E2E 与基准共用的测试编译选项：Release 下断言同样生效，夹具从源码树读取。
 add_library(cnode_test_options INTERFACE)
 target_compile_options(cnode_test_options INTERFACE -UNDEBUG)
+target_include_directories(cnode_test_options INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_compile_definitions(cnode_test_options INTERFACE
     CNODE_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -208,54 +209,92 @@ target_precompile_headers(cnode_test_core PRIVATE src/pch.hpp)
 # define allocation_hook::hooks; __real_* stays the overriding mimalloc.
 add_library(cnode_allocation_hook INTERFACE)
 target_sources(cnode_allocation_hook INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/tests/allocation_hook.cpp)
-target_include_directories(cnode_allocation_hook INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_options(cnode_allocation_hook INTERFACE
     -Wl,--wrap=_Znwm -Wl,--wrap=_Znam
     -Wl,--wrap=_ZnwmRKSt9nothrow_t -Wl,--wrap=_ZnamRKSt9nothrow_t
     -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlPvm -Wl,--wrap=_ZdaPvm
     -Wl,--wrap=_ZdlPvRKSt9nothrow_t -Wl,--wrap=_ZdaPvRKSt9nothrow_t)
 
-# tests/<name>_test.cpp → cnode_<name>_test。默认链接 cnode_core；LIBRARY 改链接目标，
-# SOURCES 追加独立编译的源文件。
+# 独立链接的特殊单元测试（含 --wrap、allocation_hook、自定义宏/-include 或 fork/dup2）。
+# 其余 tests/*_test.cpp 按编译选项分别聚合成 cnode_unit_tests 与 cnode_instrumented_unit_tests，
+# 共用 PCH 并通过 gtest_discover_tests 保留逐用例并行执行与独立进程隔离。
 function(cnode_unit name)
-    cmake_parse_arguments(TEST "" "LIBRARY" "SOURCES" ${ARGN})
+    cmake_parse_arguments(TEST "" "LIBRARY;PCH_FROM" "SOURCES" ${ARGN})
     if(NOT TEST_LIBRARY)
         set(TEST_LIBRARY cnode_core)
     endif()
     set(target cnode_${name}_test)
     add_executable(${target} EXCLUDE_FROM_ALL tests/${name}_test.cpp ${TEST_SOURCES})
     target_link_libraries(${target} PRIVATE ${TEST_LIBRARY} cnode_test_options GTest::gtest_main)
+    if(TEST_PCH_FROM)
+        target_precompile_headers(${target} REUSE_FROM ${TEST_PCH_FROM})
+    endif()
     add_dependencies(cnode_tests ${target})
     gtest_discover_tests(${target} DISCOVERY_MODE PRE_TEST
         TEST_PREFIX "${name}." PROPERTIES LABELS unit TIMEOUT 90)
 endfunction()
 
-# 只有特殊链接的单元测试在此显式登记；其余 tests/*_test.cpp 由下方 glob 按默认方式登记。
-foreach(name IN ITEMS
-        allocator anytls_codec_errors anytls_outbound_lifecycle buffer_ownership
-        buffer_span_builder dispatcher_cancellation dns_cache dns_datagram http_handshake_read_ahead
-        quic_stream relay_initial_payload substream_inbound_lifecycle tcp_read
-        tls_record_buffer udp_socket_owner uot_ss2022 vless_udp_framing ss2022_salt_pool
-        worker_relay_backlog)
-    cnode_unit(${name} LIBRARY cnode_test_core)
+set(CNODE_INSTRUMENTED_UNIT_NAMES
+    allocator anytls_codec_errors buffer_ownership
+    buffer_span_builder dispatcher_cancellation dns_cache dns_datagram
+    http_handshake_read_ahead quic_stream relay_initial_payload
+    substream_inbound_lifecycle tcp_read tls_record_buffer
+    uot_ss2022 vless_udp_framing ss2022_salt_pool worker_relay_backlog)
+set(CNODE_INSTRUMENTED_UNIT_SOURCES)
+foreach(name IN LISTS CNODE_INSTRUMENTED_UNIT_NAMES)
+    list(APPEND CNODE_INSTRUMENTED_UNIT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_test.cpp")
 endforeach()
-foreach(name IN ITEMS protocol_registration inbound_tls_policy runtime_sampling worker_udp_retirement_runtime)
-    cnode_unit(${name} LIBRARY "$<LINK_LIBRARY:WHOLE_ARCHIVE,cnode_core>")
+add_executable(cnode_instrumented_unit_tests EXCLUDE_FROM_ALL ${CNODE_INSTRUMENTED_UNIT_SOURCES})
+target_link_libraries(cnode_instrumented_unit_tests PRIVATE
+    cnode_test_core cnode_test_options GTest::gtest_main)
+target_precompile_headers(cnode_instrumented_unit_tests PRIVATE src/pch.hpp <gtest/gtest.h>)
+add_dependencies(cnode_tests cnode_instrumented_unit_tests)
+gtest_discover_tests(cnode_instrumented_unit_tests DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX "unit." PROPERTIES LABELS unit TIMEOUT 90)
+
+set(CNODE_ISOLATED_CORE_UNIT_NAMES
+    log_format autosign_scheduler_wait startup_inbounds
+    inbound_process_errors inbound_transport_admission
+    anytls_padding xhttp_upload_stream_slot dns_inflight grpc_hunk user_store_batch)
+set(CNODE_ISOLATED_INSTRUMENTED_UNIT_NAMES
+    anytls_outbound_lifecycle udp_socket_owner)
+set(CNODE_ISOLATED_SEAM_UNIT_NAMES
+    awaitable_batch awaitable_task_group shadowsocks_stream_crypto timeout_scheduler vmess_cipher)
+
+set(CNODE_NON_AGGREGATED_UNIT_NAMES
+    ${CNODE_INSTRUMENTED_UNIT_NAMES}
+    ${CNODE_ISOLATED_CORE_UNIT_NAMES}
+    ${CNODE_ISOLATED_INSTRUMENTED_UNIT_NAMES}
+    ${CNODE_ISOLATED_SEAM_UNIT_NAMES})
+
+file(GLOB unit_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cpp")
+set(CNODE_AGGREGATED_UNIT_SOURCES)
+foreach(source IN LISTS unit_sources)
+    get_filename_component(name "${source}" NAME_WE)
+    string(REGEX REPLACE "_test$" "" name "${name}")
+    if(NOT name IN_LIST CNODE_NON_AGGREGATED_UNIT_NAMES)
+        list(APPEND CNODE_AGGREGATED_UNIT_SOURCES "${source}")
+    endif()
+endforeach()
+add_executable(cnode_unit_tests EXCLUDE_FROM_ALL ${CNODE_AGGREGATED_UNIT_SOURCES})
+target_link_libraries(cnode_unit_tests PRIVATE
+    "$<LINK_LIBRARY:WHOLE_ARCHIVE,cnode_core>" cnode_test_options GTest::gtest_main)
+target_precompile_headers(cnode_unit_tests PRIVATE src/pch.hpp <gtest/gtest.h>)
+add_dependencies(cnode_tests cnode_unit_tests)
+gtest_discover_tests(cnode_unit_tests DISCOVERY_MODE PRE_TEST
+    TEST_PREFIX "unit." PROPERTIES LABELS unit TIMEOUT 90)
+
+foreach(name IN LISTS CNODE_ISOLATED_CORE_UNIT_NAMES)
+    cnode_unit(${name} PCH_FROM cnode_unit_tests)
+endforeach()
+foreach(name IN LISTS CNODE_ISOLATED_INSTRUMENTED_UNIT_NAMES)
+    cnode_unit(${name} LIBRARY cnode_test_core PCH_FROM cnode_instrumented_unit_tests)
 endforeach()
 cnode_unit(awaitable_batch LIBRARY cnode_build_options)
 cnode_unit(awaitable_task_group LIBRARY cnode_build_options)
 cnode_unit(shadowsocks_stream_crypto LIBRARY cnode_build_options SOURCES src/proxy/shadowsocks/shadowsocks_protocol.cpp)
 cnode_unit(timeout_scheduler LIBRARY cnode_build_options SOURCES src/transport/timeout_scheduler.cpp src/app/group_coordinator.cpp src/infra/log.cpp)
 cnode_unit(vmess_cipher LIBRARY cnode_build_options SOURCES src/proxy/vmess/vmess_crypto.cpp)
-
-file(GLOB unit_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cpp")
-foreach(source IN LISTS unit_sources)
-    get_filename_component(name "${source}" NAME_WE)
-    string(REGEX REPLACE "_test$" "" name "${name}")
-    if(NOT TARGET cnode_${name}_test)
-        cnode_unit(${name})
-    endif()
-endforeach()
 
 # Small isolated seams do not pull production objects compiled with other macros.
 target_compile_options(cnode_awaitable_task_group_test PRIVATE
@@ -295,12 +334,18 @@ target_link_libraries(cnode_e2e_support PUBLIC
     cnode_build_options cnode_test_options GTest::gtest nlohmann_json::nlohmann_json)
 target_include_directories(cnode_e2e_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e)
 target_compile_definitions(cnode_e2e_support PUBLIC
-    CNODE_TEST_BINARY="$<TARGET_FILE:cnode>")
+    _GNU_SOURCE CNODE_TEST_BINARY="$<TARGET_FILE:cnode>")
+target_precompile_headers(cnode_e2e_support PRIVATE
+    src/pch.hpp <gtest/gtest.h> <nlohmann/json.hpp>)
 
 function(cnode_e2e name source)
+    cmake_parse_arguments(E2E "NO_PCH" "" "" ${ARGN})
     set(target cnode_e2e_${name})
     add_executable(${target} EXCLUDE_FROM_ALL "${source}")
     target_link_libraries(${target} PRIVATE cnode_e2e_support GTest::gtest_main)
+    if(NOT E2E_NO_PCH)
+        target_precompile_headers(${target} REUSE_FROM cnode_e2e_support)
+    endif()
     add_dependencies(${target} cnode)
     add_dependencies(cnode_tests ${target})
     set(timeout 180)
@@ -405,19 +450,19 @@ foreach(group IN ITEMS xray anytls hysteria)
             message(FATAL_ERROR "${reference} must name an existing executable for ${group} E2E")
         endif()
     endforeach()
-    cnode_e2e(reference_${group} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/reference_${group}.cpp")
+    cnode_e2e(reference_${group} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/reference_${group}.cpp" NO_PCH)
     foreach(reference IN LISTS references)
         target_compile_definitions(cnode_e2e_reference_${group} PRIVATE
             ${reference}="${${reference}}")
     endforeach()
     if(group STREQUAL "anytls")
         cnode_e2e(anytls_reference_padding_frame
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/anytls_padding_frame.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/anytls_padding_frame.cpp" NO_PCH)
         target_compile_definitions(cnode_e2e_anytls_reference_padding_frame PRIVATE
             CNODE_REFERENCE_ANYTLS_CLIENT="${CNODE_REFERENCE_ANYTLS_CLIENT}"
             CNODE_REFERENCE_GO="${CNODE_REFERENCE_GO}")
         cnode_e2e(anytls_sessions_reference
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/anytls_sessions_reference.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/anytls_sessions_reference.cpp" NO_PCH)
         target_compile_definitions(cnode_e2e_anytls_sessions_reference PRIVATE
             CNODE_REFERENCE_GO="${CNODE_REFERENCE_GO}"
             CNODE_REFERENCE_ANYTLS_CLIENT="${CNODE_REFERENCE_ANYTLS_CLIENT}"

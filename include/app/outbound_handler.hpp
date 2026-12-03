@@ -2,7 +2,7 @@
 
 #include "common/asio_types.hpp"
 #include "common/hash.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "proxy/outbound.hpp"
 #include "transport/outbound_target_builder.hpp"
 #include <chrono>
@@ -15,6 +15,12 @@
 #include <utility>
 #include <vector>
 #include <unordered_map>
+namespace infra {
+
+struct OutboundSourceConfig;
+
+}  // namespace infra
+
 namespace common {
 
 class AwaitableTaskGroup;

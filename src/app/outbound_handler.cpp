@@ -2,6 +2,7 @@
 
 #include "app/dns.hpp"
 #include "common/allocator.hpp"
+#include "infra/config_types.hpp"
 #include "infra/log.hpp"
 #include <map>
 #include <stdexcept>

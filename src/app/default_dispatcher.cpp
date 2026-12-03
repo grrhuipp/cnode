@@ -10,7 +10,7 @@
 #include "common/session.hpp"
 #include "common/rule.hpp"
 #include "app/outbound_handler.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "infra/log.hpp"
 #include "routing/router.hpp"
 #include "sniff/sniffer.hpp"

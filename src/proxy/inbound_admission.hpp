@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/inbound_admission.hpp"
+#include "infra/config_types.hpp"
 #include "proxy/handshake_errors.hpp"
 #include "proxy/inbound.hpp"
 
@@ -173,6 +174,15 @@ net::awaitable<common::RelayResult> Inbound::Execute(
     }, protocol.SessionArguments());
 }
 
+[[nodiscard]] inline common::UserProfile MakeUserProfile(const ::infra::InboundUserSpec& spec) {
+    common::UserProfile profile;
+    profile.email = spec.email;
+    profile.user_id = spec.user_id;
+    profile.speed_limit = spec.speed_limit;
+    profile.device_limit = spec.device_limit;
+    return profile;
+}
+
 template <typename PreparedUser, typename AssignCredential>
 [[nodiscard]] std::optional<::app::UserSet>
 BuildHashedInboundUsers(std::string_view protocol_name, const ::app::BuildRequest& req,
@@ -186,7 +196,7 @@ BuildHashedInboundUsers(std::string_view protocol_name, const ::app::BuildReques
         }
         PreparedUser user;
         assign_credential(user, spec.credential);
-        user.profile = app::MakeUserProfile(spec);
+        user.profile = MakeUserProfile(spec);
         users.push_back(std::move(user));
     }
     return ::app::UserSet{std::move(users)};

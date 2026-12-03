@@ -1,6 +1,6 @@
 #pragma once
 
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "app/group_coordinator.hpp"
 
 #include <array>

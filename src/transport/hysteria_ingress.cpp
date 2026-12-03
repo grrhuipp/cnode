@@ -21,7 +21,7 @@
 #include "common/defaults.hpp"
 #include "common/session.hpp"
 #include "common/hash.hpp"
-#include "infra/config_types.hpp"
+#include "infra/runtime_config_types.hpp"
 #include "infra/log.hpp"
 #include "transport/transport_stack.hpp"
 #include "transport/timeout_scheduler.hpp"
