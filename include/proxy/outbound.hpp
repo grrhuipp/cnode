@@ -181,14 +181,14 @@ public:
     Outbound(Outbound&&) = delete;
     Outbound& operator=(Outbound&&) = delete;
 
-    virtual net::awaitable<OutboundProcessResult> Process(
+    net::awaitable<OutboundProcessResult> Process(
         common::Context& ctx,
         transport::Link inbound,
         transport::OutboundDialer& dialer,
         const infra::TimeoutsConfig& timeouts,
         app::StatsShard& stats,
         const app::RelayConfig& relay_config,
-        common::MultiBufferBatch first_payload) final {
+        common::MultiBufferBatch first_payload) {
         return process_(*this, ctx, inbound, dialer, timeouts, stats,
                         relay_config, std::move(first_payload));
     }

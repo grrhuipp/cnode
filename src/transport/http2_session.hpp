@@ -49,7 +49,6 @@ inline constexpr std::string_view kHttp2ClientPreface =
 // gRPC server: reads the client preface, then serves the connection until it
 // ends. Logical streams are delivered to `stream_handler`.
 [[nodiscard]] net::awaitable<TransportBuildResult> DoGrpcServerHandshake(
-    app::GroupCoordinator& coordinator,
     std::unique_ptr<AsyncStream> stream,
     const GrpcConfig& cfg,
     net::io_context& io_context,
@@ -61,7 +60,7 @@ inline constexpr std::string_view kHttp2ClientPreface =
 // Each XHTTP upload must reach its session within `request_handshake_timeout`
 // (zero: unbounded).
 [[nodiscard]] net::awaitable<TransportBuildResult> RunHttp2ServerSession(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator* xhttp_coordinator,
     std::unique_ptr<AsyncStream> stream,
     const HttpConfig* cfg,
     const XHttpConfig* xhttp_cfg,

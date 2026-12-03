@@ -1,10 +1,10 @@
-#include "proxy/shadowsocks/shadowsocks_protocol.hpp"
-#include "proxy/blake3.hpp"
+#include "shadowsocks_protocol.hpp"
+#include "common/blake3.hpp"
 #include "common/scoped_cleanse.hpp"
 
+#include "common/binary_text_codec.hpp"
 #include "common/constants.hpp"
 #include "transport/http_headers.hpp"
-#include <openssl/base64.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hkdf.h>
@@ -120,83 +120,15 @@ KeyBytes Decode2022Psk(std::string_view password, size_t key_size) {
     if (key_size == 0 || key_size > KeyBytes::kMaxSize) {
         return key;
     }
-
-    std::string encoded;
-    common::ScopedCleanse cleanse_encoded{encoded};
-    encoded.reserve(44);
-    for (const char ch : password) {
-        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
-            continue;
-        }
-        if (encoded.size() >= 44) {
-            return key;
-        }
-        if (ch == '-') {
-            encoded.push_back('+');
-        } else if (ch == '_') {
-            encoded.push_back('/');
-        } else {
-            encoded.push_back(ch);
-        }
+    const auto decoded = common::DecodeBase64(
+        password,
+        std::span<uint8_t>(key.bytes.data(), key_size),
+        {.skip_ascii_whitespace = true});
+    if (!decoded || decoded->size != key_size) {
+        OPENSSL_cleanse(key.bytes.data(), key.bytes.size());
+        return KeyBytes{};
     }
-    if (encoded.empty() || encoded.size() % 4 == 1) {
-        return key;
-    }
-    while (encoded.size() % 4 != 0) {
-        if (encoded.size() >= 44) {
-            return key;
-        }
-        encoded.push_back('=');
-    }
-
-    size_t pad_count = 0;
-    const size_t first_pad = encoded.find('=');
-    if (first_pad != std::string::npos) {
-        pad_count = encoded.size() - first_pad;
-        if (pad_count > 2) {
-            return key;
-        }
-        for (size_t i = first_pad; i < encoded.size(); ++i) {
-            if (encoded[i] != '=') {
-                return key;
-            }
-        }
-    }
-
-    auto sextet_value = [](char c) noexcept -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
-    if (pad_count == 1) {
-        const int last_sextet = sextet_value(encoded[encoded.size() - 2]);
-        if (last_sextet < 0 || (last_sextet & 0x03) != 0) {
-            return key;
-        }
-    } else if (pad_count == 2) {
-        const int last_sextet = sextet_value(encoded[encoded.size() - 3]);
-        if (last_sextet < 0 || (last_sextet & 0x0F) != 0) {
-            return key;
-        }
-    }
-
-    std::array<uint8_t, 36> decoded{};
-    common::ScopedCleanse cleanse_decoded{decoded};
-    const int decoded_len = EVP_DecodeBlock(
-        decoded.data(),
-        reinterpret_cast<const uint8_t*>(encoded.data()),
-        static_cast<int>(encoded.size()));
-    if (decoded_len < 0 || static_cast<size_t>(decoded_len) < pad_count) {
-        return key;
-    }
-    const size_t plain_len = static_cast<size_t>(decoded_len) - pad_count;
-    if (plain_len != key_size) {
-        return key;
-    }
-    key.assign(std::span<const uint8_t>(decoded.data(), plain_len));
+    key.size = key_size;
     return key;
 }
 
@@ -239,7 +171,7 @@ bool Derive2022ContextKey(const char* context,
         salt_size == 0 || salt_size > KeyBytes::kMaxSize) {
         return false;
     }
-    Blake3DeriveKey(context,
+    common::Blake3DeriveKey(context,
                     {std::span<const uint8_t>(key, key_size),
                      std::span<const uint8_t>(salt, salt_size)},
                     std::span<uint8_t>(out_key, key_size));
@@ -266,7 +198,7 @@ bool Hash2022Psk(std::span<const uint8_t> key, std::span<uint8_t, 16> out_hash) 
     if (key.empty()) {
         return false;
     }
-    Blake3Digest(key, out_hash);
+    common::Blake3Digest(key, out_hash);
     return true;
 }
 

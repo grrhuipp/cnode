@@ -296,9 +296,11 @@ private:
 };
 
 // Single substream admission + dispatch entry shared by protocol-level
-// multiplexers (Mux, XUDP, AnyTLS). Inherits authenticated carrier identity
-// and quotas without re-reserving online devices.
-inline net::awaitable<common::RelayResult> DispatchAdmittedSubstream(
+// multiplexers (Mux, XUDP, AnyTLS) and message channels. Inherits authenticated
+// carrier identity and quotas without re-reserving online devices. Returns
+// std::nullopt when substream admission itself is refused so callers can send
+// protocol-level refusal frames before tearing down the logical stream.
+inline net::awaitable<std::optional<common::RelayResult>> DispatchAdmittedSubstream(
     const AdmissionEnvironment& admission,
     routing::Dispatcher& dispatcher,
     net::io_context& io_context,
@@ -310,12 +312,35 @@ inline net::awaitable<common::RelayResult> DispatchAdmittedSubstream(
     InboundSubstreamAdmission substream(stats);
     if (auto pending = InboundSubstreamAdmission::Reserve(admission, ctx);
         pending && !substream.Hold(co_await std::move(*pending), ctx, stats)) {
-        common::RelayResult rejected;
-        rejected.error = common::ErrorCode::BLOCKED;
-        co_return rejected;
+        co_return std::nullopt;
     }
     co_return co_await DispatchAuthenticatedInbound(
         dispatcher, io_context, policy, std::move(request), ctx, stats, timeouts);
+}
+
+template <typename PrepareRequest>
+net::awaitable<std::optional<common::RelayResult>> DispatchAdmittedSubstream(
+    const AdmissionEnvironment& admission,
+    routing::Dispatcher& dispatcher,
+    net::io_context& io_context,
+    const routing::DispatchPolicy& policy,
+    common::Context& ctx,
+    StatsShard& stats,
+    const infra::TimeoutsConfig& timeouts,
+    PrepareRequest prepare_request) {
+    InboundSubstreamAdmission substream(stats);
+    if (auto pending = InboundSubstreamAdmission::Reserve(admission, ctx);
+        pending && !substream.Hold(co_await std::move(*pending), ctx, stats)) {
+        co_return std::nullopt;
+    }
+    auto prepared = co_await prepare_request();
+    if (!prepared) {
+        common::RelayResult failed;
+        failed.error = prepared.error();
+        co_return failed;
+    }
+    co_return co_await DispatchAuthenticatedInbound(
+        dispatcher, io_context, policy, std::move(*prepared), ctx, stats, timeouts);
 }
 
 [[nodiscard]] inline common::RelayResult RejectInbound(

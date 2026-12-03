@@ -4,14 +4,15 @@
 // （tests/udp_request_test.cpp）使用；测试需要直接构造端点，因此放在私有头
 // 而不是 .cpp 内。
 
-#include "app/dns.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/error.hpp"
 #include "common/ip_address.hpp"
 #include "common/target_address.hpp"
-#include "proxy/outbound_endpoint_base.hpp"
-#include "proxy/outbound_stream_endpoint.hpp"
+#include "../outbound_endpoint_base.hpp"
+#include "../outbound_stream_endpoint.hpp"
+#include "transport/dns_resolver.hpp"
 #include "transport/link.hpp"
+#include "transport/outbound_target_builder.hpp"
 
 #include <utility>
 
@@ -21,7 +22,7 @@ namespace proxy {
 // its concrete transport owns the socket, byte I/O and aggregate deadlines.
 class FreedomUdpRequest final : public ::proxy::OutboundDatagramEndpointBase {
 public:
-    FreedomUdpRequest(net::io_context& io, app::DNSWorker& dns, const net::ip::address& bind_address)
+    FreedomUdpRequest(net::io_context& io, transport::DnsResolver& dns, const net::ip::address& bind_address)
         : OutboundDatagramEndpointBase(io, bind_address), dns_(dns) {}
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
@@ -73,7 +74,8 @@ public:
                 throw transport::LinkError(common::ErrorCode::INVALID_ARGUMENT);
             endpoint = udp::endpoint(*target.resolved_addr, target.port);
         } else {
-            auto resolved = co_await ResolveUdpEndpoint(dns_, target, socket_, write);
+            auto resolved = co_await transport::OutboundDialer::ResolveUdpEndpoint(
+                dns_, target, socket_, write);
             if (!resolved) throw transport::LinkError(resolved.error());
             endpoint = *resolved;
         }
@@ -102,7 +104,7 @@ public:
     }
 
 private:
-    app::DNSWorker& dns_;
+    transport::DnsResolver& dns_;
 };
 
 }  // namespace proxy

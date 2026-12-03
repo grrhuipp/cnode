@@ -1,5 +1,5 @@
-#include "proxy/vless/vless_codec.hpp"
-#include "proxy/udp_datagram_frame.hpp"
+#include "vless_codec.hpp"
+#include "../udp_datagram_frame.hpp"
 #include "common/address_codec.hpp"
 #include "common/const_buffer_span.hpp"
 #include "common/asio_types.hpp"
@@ -597,10 +597,14 @@ void VlessUdpFramer::Finish() {
 net::awaitable<common::MultiBuffer> VlessUdpFramer::ReadDatagram(
     transport::MultiBufferReader& src,
     const common::TargetAddress& session_target) {
-    if (pending_.Finished()) co_return common::MultiBuffer{};
-    for (;;) {
-        VlessFramedUdpPacket packet;
-        if (Next(packet)) {
+    return ReadFramedUdpDatagram(
+        src,
+        [this]() noexcept { return pending_.Finished(); },
+        [this, &session_target](common::MultiBuffer& out) {
+            VlessFramedUdpPacket packet;
+            if (!Next(packet)) {
+                return false;
+            }
             const common::TargetAddress& target = packet.target
                 ? *packet.target
                 : session_target;
@@ -608,40 +612,34 @@ net::awaitable<common::MultiBuffer> VlessUdpFramer::ReadDatagram(
                 pending_.Fail();
                 throw std::bad_alloc();
             }
-            co_return std::move(packet.payload);
-        }
-
-        common::MultiBuffer raw = co_await src.ReadMultiBuffer();
-        if (raw.byte_size() == 0) {
-            common::ThrowIfCancelledOnEof(co_await net::this_coro::cancellation_state);
-            Finish();
-            co_return common::MultiBuffer{};
-        }
-        Feed(std::move(raw));
-    }
+            out = std::move(packet.payload);
+            return true;
+        },
+        [this](common::MultiBuffer raw) { Feed(std::move(raw)); },
+        [this]() { Finish(); });
 }
 
 net::awaitable<void> WriteVlessUdpDatagram(
     transport::MultiBufferWriter& writer, common::MultiBuffer payload,
     bool packet_addr, const common::TargetAddress* fixed_target) {
-    const auto datagram = proxy::RequireUdpDatagram(
-        payload, packet_addr ? nullptr : fixed_target);
-    if (!datagram) co_return;
-    std::array<uint8_t, kMaxUdpHeaderSize> header{};
-    const auto size = EncodeRequiredUdpHeaderTo(
-        *datagram->target, packet_addr, datagram->payload_size, header);
-    const auto framed = proxy::BuildFramedDatagram(std::span(header).first(size), payload);
-    co_await writer.WriteBuffers(framed.Span());
+    return WriteFramedUdpDatagram<kMaxUdpHeaderSize>(
+        writer,
+        std::move(payload),
+        packet_addr ? nullptr : fixed_target,
+        [packet_addr](const common::TargetAddress& target, size_t payload_size, auto& header) {
+            return EncodeRequiredUdpHeaderTo(target, packet_addr, payload_size, header);
+        });
 }
 
 net::awaitable<void> WriteVlessUdpDatagram(
     transport::MultiBufferWriter& writer, const common::TargetAddress& target,
     bool packet_addr, std::span<const net::const_buffer> payload) {
-    const auto payload_size = proxy::RequireUdpPayloadSize(payload);
-    std::array<uint8_t, kMaxUdpHeaderSize> header{};
-    const auto size = EncodeRequiredUdpHeaderTo(target, packet_addr, payload_size, header);
-    const auto framed = proxy::BuildFramedDatagram(std::span(header).first(size), payload);
-    co_await writer.WriteBuffers(framed.Span());
+    return WriteFramedUdpDatagram<kMaxUdpHeaderSize>(
+        writer,
+        payload,
+        [&target, packet_addr](size_t payload_size, auto& header) {
+            return EncodeRequiredUdpHeaderTo(target, packet_addr, payload_size, header);
+        });
 }
 
 bool IsVisionFlow(std::string_view flow) noexcept {

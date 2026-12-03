@@ -3,8 +3,10 @@
 #include "common/error.hpp"
 #include "common/target_address.hpp"
 #include "transport/async_stream.hpp"
+#include "transport/dns_resolver.hpp"
 #include "transport/proxy_protocol.hpp"
 #include "transport/stream_settings.hpp"
+#include "transport/xhttp_coordinator.hpp"
 
 #include <tl/expected.hpp>
 
@@ -15,13 +17,6 @@
 #include <string_view>
 #include <variant>
 
-namespace app {
-
-class GroupCoordinator;
-struct StatsShard;
-class DNSWorker;
-
-}  // namespace app
 namespace infra {
 
 struct TimeoutsConfig;
@@ -73,33 +68,25 @@ public:
     virtual void OnInboundTransportRequest(AsyncStream&) {}
 };
 
-// Narrow relay callback injected by proxyman so transport stays free of
-// app/relay.hpp while REALITY dest fallback still reuses the shared relay,
-// stats and timeout accounting.
-using FallbackRelayFn = net::awaitable<void> (*)(
-    net::io_context& io_context,
-    Link inbound,
-    Link outbound,
-    common::Context& ctx,
-    app::StatsShard& stats,
-    const infra::TimeoutsConfig& timeouts,
-    common::MultiBuffer first_payload);
-
-// REALITY dest fallback stays in the transport layer (as in Xray) but reuses
-// the shared dial path, relay, stats and timeouts. Every member is borrowed
-// for the BuildInboundTransport call. |ctx| is the accepted connection's
-// unauthenticated session: it only carries conn id/logging and the relay byte
-// counters; it never reaches dispatch, routing or user accounting. The
-// caller's physical admission reservation must outlive the call, which then
-// covers the whole fallback relay.
+// REALITY dest fallback stays in the transport layer (as in Xray) while
+// delegating steady-state Link relay and stats accounting through this narrow
+// callback without pulling app/* into transport.
 struct InboundFallbackContext {
     common::Context& ctx;
-    app::StatsShard& stats;
     const infra::TimeoutsConfig& timeouts;
-    app::DNSWorker* dns_service = nullptr;
-    FallbackRelayFn relay = nullptr;
-};
+    DnsResolver* dns_service = nullptr;
 
+    InboundFallbackContext(common::Context& session_ctx,
+                           const infra::TimeoutsConfig& session_timeouts,
+                           DnsResolver* resolver = nullptr) noexcept
+        : ctx(session_ctx), timeouts(session_timeouts), dns_service(resolver) {}
+    virtual ~InboundFallbackContext() noexcept = default;
+    virtual net::awaitable<void> Relay(
+        net::io_context& io_context,
+        Link inbound,
+        Link outbound,
+        common::MultiBuffer first_payload) const = 0;
+};
 
 // Detect and consume a PROXY v1/v2 prefix, preserving ordinary application
 // bytes. The caller decides whether an absent header is allowed (auto) or
@@ -115,7 +102,7 @@ net::awaitable<ProxyProtocolReadResult> ReadInboundProxyProtocol(
 // relayed to dest and the call yields InboundTransportFallbackCompleted.
 // Multiplexed transports (H2/gRPC/XHTTP) yield InboundTransportMultiplexed.
 net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> raw,
     const StreamSettings& s,
@@ -150,5 +137,9 @@ net::awaitable<TransportBuildResult> BuildOutboundXHttpClientRequest(
     std::span<const net::const_buffer> packet_payload = {},
     uint64_t trace_conn_id = 0);
 
-}  // namespace transport
+// Explicit cross-Worker XHTTP lifecycle hooks mounted by app::WorkerExtension.
+void InstallXHttpWorkerMesh(std::span<net::io_context*> contexts);
+void StopXHttpWorkerMesh(net::io_context& io_context) noexcept;
+net::awaitable<void> JoinXHttpWorkerTasks(net::io_context& io_context);
 
+}  // namespace transport

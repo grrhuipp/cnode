@@ -20,59 +20,82 @@ namespace transport {
 
 class AsyncStream;
 
-// Borrowed observation of one owner's absolute phase deadline. The owner must
-// outlive the handle; replacing or clearing a deadline invalidates older views.
-class PhaseDeadlineToken {
-public:
-    PhaseDeadlineToken() = default;
-
-    PhaseDeadlineToken(
-        const uint8_t* flags,
-        uint8_t expired_mask,
-        const uint32_t* generation,
-        uint32_t captured_generation) noexcept
-        : flags_(flags)
-        , expired_mask_(expired_mask)
-        , generation_(generation)
-        , captured_generation_(captured_generation) {}
-
-    [[nodiscard]] bool Expired() const noexcept {
-        return flags_ &&
-               generation_ &&
-               *generation_ == captured_generation_ &&
-               ((*flags_ & expired_mask_) != 0);
-    }
-
-    explicit operator bool() const noexcept { return flags_ && generation_; }
-
-private:
-    const uint8_t* flags_ = nullptr;
-    uint8_t expired_mask_ = 0;
-    const uint32_t* generation_ = nullptr;
-    uint32_t captured_generation_ = 0;
-};
-
-// One logical stream's phase deadline, owned inline by that stream on its
-// Worker scheduler. The stream must outlive this member; no private timer or
+// One logical stream's independent deadlines (idle, write, phase), owned
+// inline by that stream on its Worker scheduler. Expiry cancels only this
+// logical stream, never a shared physical transport; no private timer or
 // background task is owned here.
 class StreamPhaseDeadline final : private TimeoutEvent {
 public:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
     StreamPhaseDeadline(net::io_context& io_context, AsyncStream& owner);
     ~StreamPhaseDeadline() noexcept;
     StreamPhaseDeadline(const StreamPhaseDeadline&) = delete;
     StreamPhaseDeadline& operator=(const StreamPhaseDeadline&) = delete;
 
+    void SetIdleTimeout(std::chrono::seconds timeout) noexcept;
+    void SetWriteTimeout(std::chrono::seconds timeout) noexcept;
     [[nodiscard]] PhaseDeadlineToken Start(std::chrono::seconds timeout);
-    // Clear invalidates borrowed handles; Consume only acknowledges expiry.
+    // ClearPhase invalidates borrowed phase handles while preserving idle/write.
+    void ClearPhase() noexcept;
+    // Clear stops all deadlines (idle, write, phase) when the stream closes.
     void Clear() noexcept;
+
+    [[nodiscard]] bool ConsumeIdleTimeout() noexcept;
+    [[nodiscard]] bool ConsumeWriteTimeout() noexcept;
     [[nodiscard]] bool Consume() noexcept;
 
+    void BeginWrite() noexcept;
+    void EndWrite() noexcept;
+    void TouchActivity() noexcept;
+
 private:
+    static constexpr uint8_t kIdleMask = 1u << 0;
+    static constexpr uint8_t kWriteMask = 1u << 2;
+    static constexpr uint8_t kPhaseMask = 1u << 3;
+    static constexpr TimePoint kNone = TimePoint::max();
+    static constexpr TimePoint kMaxArmed = TimePoint::max() - Clock::duration{1};
+
+    [[nodiscard]] static TimePoint Deadline(std::chrono::seconds timeout) noexcept;
+    [[nodiscard]] static TimePoint MakeDeadline(std::chrono::seconds timeout) noexcept;
+    [[nodiscard]] TimePoint Earliest() const noexcept;
+    void UpdateFlags() noexcept;
+    [[nodiscard]] bool ConsumeFlag(bool& expired) noexcept;
+    [[nodiscard]] bool Reconcile();
+    void ReconcileNoThrow() noexcept;
+    void Fail(common::ErrorCode reason) noexcept;
     void OnTimeout() noexcept override;
 
     AsyncStream& owner_;
-    uint32_t generation_ = 0;
-    uint8_t expired_ = 0;
+    TimePoint idle_deadline_ = kNone;
+    TimePoint write_deadline_ = kNone;
+    TimePoint phase_deadline_ = kNone;
+    TimePoint armed_deadline_ = kNone;
+    std::chrono::seconds idle_timeout_{0};
+    std::chrono::seconds write_timeout_{0};
+    uint32_t phase_generation_ = 0;
+    uint32_t write_depth_ = 0;
+    uint8_t flags_ = 0;
+    bool idle_enabled_ = false;
+    bool idle_expired_ = false;
+    bool write_expired_ = false;
+    bool phase_expired_ = false;
+};
+
+struct LogicalWriteTimeoutScope final {
+    explicit LogicalWriteTimeoutScope(StreamPhaseDeadline& deadline) noexcept
+        : deadline_(deadline) {
+        deadline_.BeginWrite();
+    }
+    LogicalWriteTimeoutScope(const LogicalWriteTimeoutScope&) = delete;
+    LogicalWriteTimeoutScope& operator=(const LogicalWriteTimeoutScope&) = delete;
+    ~LogicalWriteTimeoutScope() noexcept {
+        deadline_.EndWrite();
+    }
+
+private:
+    StreamPhaseDeadline& deadline_;
 };
 
 class TcpStream;
@@ -88,7 +111,8 @@ class TcpStream;
 // └─────────────────────────────────────────────────────────────────────────┘
 // ============================================================================
 class AsyncStream : public transport::MultiBufferReader,
-                    public transport::MultiBufferWriter {
+                    public transport::MultiBufferWriter,
+                    public transport::LinkControl {
 public:
     virtual ~AsyncStream() noexcept = default;
 
@@ -172,7 +196,7 @@ public:
      * 效果：所有挂起的 AsyncRead/WriteBuffers 返回 operation_aborted
      * 注意：不改变 socket 状态，不发送任何数据
      */
-    virtual void Cancel() noexcept = 0;
+    void Cancel() noexcept override = 0;
 
     // Observe cancellation while higher layers wait outside socket I/O.
     common::CancellationSource& Cancellation() noexcept override;
@@ -187,7 +211,7 @@ public:
      *
      * 调用后 IsOpen() 返回 false
      */
-    virtual void Close() = 0;
+    void Close() override = 0;
 
     /**
      * 异常/淘汰路径关闭连接（幂等）
@@ -196,18 +220,11 @@ public:
      * EOF 的路径。默认设置 TCP abortive close 后调用 Close()；TLS 包装层
      * 必须跳过 close_notify。
      */
-    virtual void CloseAbortive();
+    void CloseAbortive() override;
 
     // ========================================================================
     // 状态查询
     // ========================================================================
-
-    /**
-     * 获取底层文件描述符
-     *
-     * @return fd，或 -1 如果已关闭
-     */
-    virtual int NativeHandle() const = 0;
 
     /**
      * 判断是否打开
@@ -222,8 +239,8 @@ public:
     // Tcp 能力透传
     // ========================================================================
 
-    void SetIdleTimeout(std::chrono::seconds timeout);
-    virtual void SetWriteTimeout(std::chrono::seconds timeout);
+    void SetIdleTimeout(std::chrono::seconds timeout) override;
+    void SetWriteTimeout(std::chrono::seconds timeout) override;
     void SetAbortiveClose(bool enable = true) noexcept;
     // Shared byte transports can finish a started write when a logical caller
     // is cancelled. Explicit socket cancellation, closure and timeouts still act.
@@ -231,14 +248,15 @@ public:
 
     [[nodiscard]] bool ConsumeIdleTimeout() noexcept;
     [[nodiscard]] virtual bool ConsumeWriteTimeout() noexcept;
+    [[nodiscard]] bool ConsumeTimeout() noexcept override;
 
     // Logical streams select their inline deadline owner below; ordinary byte
     // streams continue to use the physical connection's aggregate deadlines.
-    [[nodiscard]] PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout);
-    void ClearPhaseDeadline();
+    [[nodiscard]] PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout) override;
+    void ClearPhaseDeadline() noexcept override;
     [[nodiscard]] bool ConsumePhaseDeadline() noexcept;
 
-    [[nodiscard]] std::optional<tcp::endpoint> LocalEndpoint() const;
+    [[nodiscard]] std::optional<tcp::endpoint> LocalEndpoint() const override;
     [[nodiscard]] std::optional<tcp::endpoint> RemoteEndpoint() const;
     [[nodiscard]] TcpStream* AsDirectTcpStream() noexcept;
 

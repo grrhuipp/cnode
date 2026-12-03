@@ -1,7 +1,7 @@
 #include "transport/tls_stream.hpp"
 #include "transport/tcp_stream.hpp"
-#include "transport/reality_tls.hpp"
-#include "transport/tls_context.hpp"
+#include "reality_tls.hpp"
+#include "tls_context.hpp"
 #include "transport/async_write_gate.hpp"
 #include "transport/stream_settings.hpp"
 #include "transport/connection_timeouts.hpp"
@@ -989,10 +989,6 @@ void TlsStream::CloseAbortive() {
 void TlsStream::Cancel() noexcept {
     NotifyCancellation();
     impl_->tcp->Cancel();
-}
-
-int TlsStream::NativeHandle() const {
-    return impl_->tcp->NativeHandle();
 }
 
 bool TlsStream::IsOpen() const {

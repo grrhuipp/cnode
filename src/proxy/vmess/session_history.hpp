@@ -1,6 +1,6 @@
 #pragma once
 
-#include "proxy/expiring_keyed_map.hpp"
+#include "common/expiring_keyed_map.hpp"
 
 #include <array>
 #include <cstddef>
@@ -38,7 +38,7 @@ public:
     }
 
 private:
-    proxy::ExpiringKeyedMap<32, std::monostate, int64_t> entries_;
+    common::ExpiringKeyedMap<32, std::monostate, int64_t> entries_;
     int64_t last_cleanup_ = 0;
 };
 

@@ -5,6 +5,9 @@
 #include <array>
 #include <new>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <string>
+#include <vector>
 
 #ifdef CNODE_TEST_CRYPTO_FAULT
 namespace {
@@ -124,4 +127,63 @@ TEST_P(VmessAuthenticatedCipher, RejectsTamperedEmptyRecordTag) {
 }
 INSTANTIATE_TEST_SUITE_P(AeadModes, VmessAuthenticatedCipher,
     testing::Values(VmessSecurity::AES_128_GCM, VmessSecurity::CHACHA20_POLY1305));
+
+std::array<uint8_t, 32> ReferenceNestedKdf(
+    std::span<const uint8_t> secret, std::span<const std::string_view> path) {
+    auto eval_parent = [](auto& self, std::span<const std::string_view> sub,
+                          std::span<const uint8_t> msg) -> std::array<uint8_t, 32> {
+        if (sub.empty()) {
+            std::array<uint8_t, 32> out{};
+            unsigned int len = 0;
+            const std::string_view root_salt(KDFSalt::VMESS_AEAD_KDF);
+            HMAC(EVP_sha256(), root_salt.data(), root_salt.size(),
+                 msg.data(), msg.size(), out.data(), &len);
+            return out;
+        }
+        const auto salt = sub.back();
+        const auto prefix = sub.subspan(0, sub.size() - 1);
+        uint8_t kblock[64]{};
+        if (salt.size() > 64) {
+            const auto hashed = self(self, prefix,
+                {reinterpret_cast<const uint8_t*>(salt.data()), salt.size()});
+            std::copy(hashed.begin(), hashed.end(), kblock);
+        } else {
+            std::copy(salt.begin(), salt.end(), kblock);
+        }
+        uint8_t ipad[64]{}, opad[64]{};
+        for (size_t i = 0; i < 64; ++i) {
+            ipad[i] = static_cast<uint8_t>(kblock[i] ^ 0x36);
+            opad[i] = static_cast<uint8_t>(kblock[i] ^ 0x5c);
+        }
+        std::vector<uint8_t> inner_msg(64 + msg.size());
+        std::copy_n(ipad, 64, inner_msg.begin());
+        std::copy(msg.begin(), msg.end(), inner_msg.begin() + 64);
+        const auto inner = self(self, prefix, inner_msg);
+        std::array<uint8_t, 96> outer_msg{};
+        std::copy_n(opad, 64, outer_msg.begin());
+        std::copy(inner.begin(), inner.end(), outer_msg.begin() + 64);
+        return self(self, prefix, outer_msg);
+    };
+    return eval_parent(eval_parent, path, secret);
+}
+
+TEST(VmessCipher, PrecomputedRootKdfMatchesNestedHmacSpecification) {
+    std::array<uint8_t, 16> cmd_key{};
+    for (size_t i = 0; i < cmd_key.size(); ++i) cmd_key[i] = static_cast<uint8_t>(0x11 + i * 7);
+    const std::string long_salt(90, 'z');
+
+    for (const auto& path : {
+             std::vector<std::string_view>{},
+             std::vector<std::string_view>{KDFSalt::AUTH_ID_ENCRYPTION_KEY},
+             std::vector<std::string_view>{
+                 KDFSalt::VMESS_HEADER_PAYLOAD_AEAD_KEY, "0123456789abcdef", "87654321"},
+             std::vector<std::string_view>{long_salt, "leaf"}}) {
+        std::array<uint8_t, 32> actual{};
+        KDF(cmd_key.data(), cmd_key.size(), path, actual.data(), actual.size());
+        const auto expected = ReferenceNestedKdf(cmd_key, path);
+        EXPECT_EQ(actual, expected);
+        const auto kdf16 = KDF16(cmd_key.data(), cmd_key.size(), path);
+        EXPECT_TRUE(std::equal(kdf16.begin(), kdf16.end(), expected.begin()));
+    }
+}
 }  // namespace

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "app/inbound_admission.hpp"
+#include "handshake_errors.hpp"
 #include "infra/config_types.hpp"
-#include "proxy/handshake_errors.hpp"
 #include "proxy/inbound.hpp"
 
 #include <functional>
@@ -16,14 +16,6 @@
 #include <vector>
 
 namespace proxy {
-
-using app::AdmissionEnvironment;
-using app::AuthenticatedInbound;
-using app::BindInboundRequestTarget;
-using app::InboundAuthentication;
-using app::InboundRequestTarget;
-using app::LogInboundAuthFailure;
-using app::LogInboundRequestRejected;
 
 [[nodiscard]] inline common::ErrorCode ClassifyInboundHandshakeException(
     std::exception_ptr failure,
@@ -41,7 +33,7 @@ using app::LogInboundRequestRejected;
 }
 
 struct InboundContext {
-    const AdmissionEnvironment& admission;
+    const app::AdmissionEnvironment& admission;
     routing::Dispatcher& dispatcher;
     InboundSettings settings;
     net::io_context& io_context;

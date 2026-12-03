@@ -1,9 +1,9 @@
-#include "proxy/inbound_admission.hpp"
-#include "proxy/handshake_errors.hpp"
+#include "../inbound_process.hpp"
+#include "../handshake_errors.hpp"
 #include "common/scoped_cleanse.hpp"
 #include "proxy/inbound.hpp"
 #include "transport/async_stream.hpp"
-#include "proxy/trojan/trojan_codec.hpp"
+#include "trojan_codec.hpp"
 #include "routing/dispatcher.hpp"
 #include "app/inbound_handler.hpp"
 #include "app/user_store.hpp"
@@ -69,9 +69,9 @@ struct TrojanSession {
 
     std::optional<TrojanUdpStreamEndpoint> udp_endpoint;
 
-    net::awaitable<tl::expected<AuthenticatedInbound, common::ErrorCode>>
+    net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
     Authenticate(transport::AsyncStream& stream,
-                 InboundAuthentication authentication,
+                 app::InboundAuthentication authentication,
                  InboundContext& context) {
         auto& ctx = context.session;
         auto parsed_request = co_await ReadRawTrojanRequest(stream, ctx);
@@ -92,7 +92,7 @@ struct TrojanSession {
         const common::Network network = request.command == TrojanCommand::UDP_ASSOCIATE
             ? common::Network::UDP : common::Network::TCP;
         co_return std::move(authentication).Bind(user_info->profile,
-            InboundRequestTarget{network, std::move(request.target), std::move(request.forwarded)});
+            app::InboundRequestTarget{network, std::move(request.target), std::move(request.forwarded)});
     }
 
     InboundPrepared Prepare(std::unique_ptr<transport::AsyncStream>& stream,
@@ -136,8 +136,7 @@ TrojanInboundHandler::TrojanInboundHandler(
 // ============================================================================
 // 自注册（静态初始化）
 // ============================================================================
-namespace {
-const bool kTrojanInboundRegistered = [] {
+void RegisterTrojanInbound() {
     ::app::ProxyRegistration reg;
     reg.user_protocol = ::app::UserProtocol::Trojan;
     reg.traits.requires_tls = true;
@@ -163,7 +162,5 @@ const bool kTrojanInboundRegistered = [] {
 
     ::app::RegisterProxy(
         ::common::kTrojan, std::move(reg));
-    return true;
-}();
-}  // namespace
+}
 }  // namespace proxy

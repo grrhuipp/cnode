@@ -1,7 +1,7 @@
 #pragma once
-#include "transport/http2_session.hpp"
+#include "http2_session.hpp"
 #include "transport/http1_handshake.hpp"
-#include "transport/hpack.hpp"
+#include "hpack.hpp"
 #include "common/byte_reader.hpp"
 #include <algorithm>
 #include <cstring>

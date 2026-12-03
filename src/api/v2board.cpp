@@ -1,13 +1,13 @@
 #include "api/api.hpp"
+#include "common/http_headers.hpp"
 #include "common/ip_address.hpp"
 #include "common/constants.hpp"
 #include "infra/config.hpp"
-#include "transport/http_headers.hpp"
-#include "app/dns.hpp"
+#include "transport/dns_resolver.hpp"
 #include "infra/json.hpp"
 #include "infra/log.hpp"
-#include "api/panel_wire.hpp"
-#include "api/request_task.hpp"
+#include "panel_wire.hpp"
+#include "request_task.hpp"
 #include "transport/http1_handshake.hpp"
 
 #include <asio/co_spawn.hpp>
@@ -18,6 +18,7 @@
 #include <asio/write.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <format>
@@ -28,11 +29,14 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 #include <openssl/x509_vfy.h>
+#include <zlib.h>
 
 namespace api {
 
@@ -138,13 +142,36 @@ std::string_view MethodName(HttpMethod method) noexcept {
     return "GET";
 }
 
+class PanelConnection : public transport::AsyncStream {
+public:
+    [[nodiscard]] virtual int NativeFd() noexcept = 0;
+    [[nodiscard]] virtual bool IsCleanForIdlePool() noexcept = 0;
+};
+
 // Adapts the existing Asio owner to byte I/O; HTTP parsing stays in transport.
 template <typename Stream>
-class PanelStream final : public transport::AsyncStream {
+class PanelStream final : public PanelConnection {
 public:
     template <typename... Args>
     explicit PanelStream(Args&&... args) : stream(std::forward<Args>(args)...) {}
     ~PanelStream() override { Close(); }
+
+    int NativeFd() noexcept override { return Socket().native_handle(); }
+
+    bool IsCleanForIdlePool() noexcept override {
+        if (!IsOpen()) return false;
+        if constexpr (!std::is_same_v<Stream, tcp::socket>) {
+            if (SSL_pending(stream.native_handle()) != 0) return false;
+        }
+        const int fd = Socket().native_handle();
+        if (fd < 0) return false;
+        uint8_t probe = 0;
+        ssize_t rc = 0;
+        do {
+            rc = ::recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+        } while (rc < 0 && errno == EINTR);
+        return rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    }
 
     net::awaitable<size_t> AsyncRead(net::mutable_buffer buffer) override {
         IoErrorCode ec;
@@ -193,9 +220,6 @@ public:
         IoErrorCode ec;
         stream.lowest_layer().cancel(ec);
     }
-    int NativeHandle() const override {
-        return const_cast<Stream&>(stream).lowest_layer().native_handle();
-    }
     bool IsOpen() const override { return stream.lowest_layer().is_open(); }
 
     Stream stream;
@@ -206,64 +230,429 @@ private:
     }
 };
 
+// Guards a PanelConnection during HTTP/1.1 body reading. Any exception, early
+// return, cancellation, or explicit close tears down the connection; only
+// `ReleaseIfHealthy()` after a complete keep-alive response detaches it.
+class PanelBodyLease final : public transport::AsyncStream {
+public:
+    explicit PanelBodyLease(std::unique_ptr<PanelConnection> conn) noexcept
+        : conn_(std::move(conn)) {}
+    ~PanelBodyLease() noexcept override { Close(); }
+
+    [[nodiscard]] std::unique_ptr<PanelConnection> ReleaseIfHealthy() noexcept {
+        if (!conn_ || failed_ || !conn_->IsOpen()) return nullptr;
+        return std::move(conn_);
+    }
+
+    net::awaitable<size_t> AsyncRead(net::mutable_buffer buffer) override {
+        return conn_->AsyncRead(buffer);
+    }
+    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
+        return conn_->ReadMultiBuffer();
+    }
+    net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
+        return conn_->WriteBuffers(buffers);
+    }
+    void ShutdownRead() override {
+        failed_ = true;
+        if (conn_) conn_->ShutdownRead();
+    }
+    void ShutdownWrite() override {
+        failed_ = true;
+        if (conn_) conn_->ShutdownWrite();
+    }
+    net::awaitable<void> AsyncShutdownWrite() override {
+        failed_ = true;
+        if (conn_) co_await conn_->AsyncShutdownWrite();
+    }
+    void Close() override {
+        NotifyClosed();
+        if (conn_) {
+            conn_->Close();
+            conn_.reset();
+        }
+    }
+    void CloseAbortive() override {
+        failed_ = true;
+        NotifyClosed();
+        if (conn_) {
+            conn_->CloseAbortive();
+            conn_.reset();
+        }
+    }
+    void Cancel() noexcept override {
+        failed_ = true;
+        NotifyCancellation();
+        if (conn_) conn_->Cancel();
+    }
+    bool IsOpen() const override { return conn_ && conn_->IsOpen(); }
+
+private:
+    std::unique_ptr<PanelConnection> conn_;
+    bool failed_ = false;
+};
+
+struct PanelOriginKey {
+    std::string lower_host;
+    uint16_t port = 0;
+    bool use_ssl = false;
+    const ssl::context* tls_context = nullptr;
+
+    bool operator==(const PanelOriginKey&) const noexcept = default;
+};
+
+struct PanelOriginKeyHash {
+    size_t operator()(const PanelOriginKey& key) const noexcept {
+        uint64_t h = common::Fnv1a64(key.lower_host);
+        h = common::Fnv1a64Step(h, static_cast<uint8_t>(key.port >> 8));
+        h = common::Fnv1a64Step(h, static_cast<uint8_t>(key.port & 0xFF));
+        h = common::Fnv1a64Step(h, key.use_ssl ? 1 : 0);
+        h ^= reinterpret_cast<uintptr_t>(key.tls_context);
+        return static_cast<size_t>(common::Mix64(h));
+    }
+};
+
+// Bounded single-threaded (main_ctx) HTTP/1.1 keep-alive idle pool shared by
+// all APIClient node instances targeting the same panel origin + TLS context.
+class PanelOriginPool final {
+public:
+    static constexpr size_t kMaxIdleConnections = 4;
+    static constexpr auto kMaxIdleAge = std::chrono::seconds(55);
+
+    PanelOriginPool() = default;
+    ~PanelOriginPool() { Shutdown(); }
+    PanelOriginPool(const PanelOriginPool&) = delete;
+    PanelOriginPool& operator=(const PanelOriginPool&) = delete;
+
+    [[nodiscard]] std::unique_ptr<PanelConnection> TakeIdle() noexcept {
+        if (shutting_down_) return nullptr;
+        const auto now = std::chrono::steady_clock::now();
+        PruneExpired(now);
+        while (!idle_.empty()) {
+            auto conn = std::move(idle_.back().conn);
+            idle_.pop_back();
+            if (conn && conn->IsCleanForIdlePool()) {
+                return conn;
+            }
+            if (conn) conn->Close();
+        }
+        return nullptr;
+    }
+
+    void PutIdle(std::unique_ptr<PanelConnection> conn) noexcept {
+        if (!conn) return;
+        if (shutting_down_ || !conn->IsCleanForIdlePool()) {
+            conn->Close();
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        PruneExpired(now);
+        while (idle_.size() >= kMaxIdleConnections) {
+            if (idle_.front().conn) idle_.front().conn->Close();
+            idle_.erase(idle_.begin());
+        }
+        try {
+            idle_.push_back(IdleEntry{std::move(conn), now});
+        } catch (const std::bad_alloc&) {
+            if (conn) conn->Close();
+        }
+    }
+
+    void Shutdown() noexcept {
+        shutting_down_ = true;
+        for (auto& entry : idle_) {
+            if (entry.conn) entry.conn->Close();
+        }
+        std::vector<IdleEntry>{}.swap(idle_);
+    }
+
+private:
+    struct IdleEntry {
+        std::unique_ptr<PanelConnection> conn;
+        std::chrono::steady_clock::time_point idle_since{};
+    };
+
+    void PruneExpired(std::chrono::steady_clock::time_point now) noexcept {
+        size_t keep_from = 0;
+        while (keep_from < idle_.size() &&
+               now - idle_[keep_from].idle_since >= kMaxIdleAge) {
+            if (idle_[keep_from].conn) idle_[keep_from].conn->Close();
+            ++keep_from;
+        }
+        if (keep_from > 0) {
+            idle_.erase(idle_.begin(), idle_.begin() + static_cast<std::ptrdiff_t>(keep_from));
+        }
+    }
+
+    std::vector<IdleEntry> idle_;
+    bool shutting_down_ = false;
+};
+
+class PanelConnectionPoolService final : public net::execution_context::service {
+public:
+    static inline net::execution_context::id id;
+
+    explicit PanelConnectionPoolService(net::execution_context& context)
+        : net::execution_context::service(context) {}
+
+    [[nodiscard]] std::shared_ptr<PanelOriginPool> Acquire(const PanelOriginKey& key) {
+        for (auto it = pools_.begin(); it != pools_.end();) {
+            if (it->second.expired()) it = pools_.erase(it);
+            else ++it;
+        }
+        auto& slot = pools_[key];
+        if (auto existing = slot.lock()) return existing;
+        auto created = std::make_shared<PanelOriginPool>();
+        slot = created;
+        return created;
+    }
+
+private:
+    void shutdown() override {
+        for (auto& [key, weak_pool] : pools_) {
+            (void)key;
+            if (auto pool = weak_pool.lock()) {
+                pool->Shutdown();
+            }
+        }
+        pools_.clear();
+    }
+
+    std::unordered_map<PanelOriginKey, std::weak_ptr<PanelOriginPool>, PanelOriginKeyHash> pools_;
+};
+
+enum class PanelContentCoding : uint8_t {
+    Identity,
+    Gzip,
+    Unsupported,
+};
+
+[[nodiscard]] PanelContentCoding ParsePanelContentEncoding(std::string_view head) noexcept {
+    size_t line_start = 0;
+    size_t token_count = 0;
+    PanelContentCoding coding = PanelContentCoding::Identity;
+    while (line_start < head.size()) {
+        const size_t line_end = head.find("\r\n", line_start);
+        if (line_end == std::string_view::npos || line_end == line_start) break;
+        const std::string_view line = head.substr(line_start, line_end - line_start);
+        if (const size_t colon = line.find(':');
+            colon != std::string_view::npos &&
+            common::EqualsAsciiCI(line.substr(0, colon), "Content-Encoding")) {
+            std::string_view value = line.substr(colon + 1);
+            while (!value.empty()) {
+                const size_t comma = value.find(',');
+                const std::string_view token = common::TrimAscii(value.substr(0, comma));
+                if (!token.empty()) {
+                    ++token_count;
+                    if (token_count > 1) return PanelContentCoding::Unsupported;
+                    if (common::EqualsAsciiCI(token, "identity")) {
+                        coding = PanelContentCoding::Identity;
+                    } else if (common::EqualsAsciiCI(token, "gzip") ||
+                               common::EqualsAsciiCI(token, "x-gzip")) {
+                        coding = PanelContentCoding::Gzip;
+                    } else {
+                        return PanelContentCoding::Unsupported;
+                    }
+                }
+                if (comma == std::string_view::npos) break;
+                value.remove_prefix(comma + 1);
+            }
+        }
+        line_start = line_end + 2;
+    }
+    return coding;
+}
+
+class PanelGzipDecoder final {
+public:
+    PanelGzipDecoder() {
+        if (inflateInit2(&stream_, 16 + MAX_WBITS) != Z_OK) {
+            throw std::bad_alloc();
+        }
+        initialized_ = true;
+    }
+    ~PanelGzipDecoder() noexcept {
+        if (initialized_) inflateEnd(&stream_);
+    }
+    PanelGzipDecoder(const PanelGzipDecoder&) = delete;
+    PanelGzipDecoder& operator=(const PanelGzipDecoder&) = delete;
+
+    [[nodiscard]] bool Feed(std::span<const uint8_t> input, std::string& out,
+                            size_t max_bytes, bool& overflow) {
+        if (input.empty()) return true;
+        common::BufferGuard scratch{common::Buffer::New()};
+        if (!scratch) throw std::bad_alloc();
+        size_t offset = 0;
+        while (offset < input.size()) {
+            if (at_member_end_) {
+                if (inflateReset(&stream_) != Z_OK) return false;
+                at_member_end_ = false;
+            }
+            const size_t chunk_in = std::min<size_t>(
+                input.size() - offset, std::numeric_limits<uInt>::max());
+            stream_.next_in = const_cast<Bytef*>(
+                reinterpret_cast<const Bytef*>(input.data() + offset));
+            stream_.avail_in = static_cast<uInt>(chunk_in);
+
+            bool hit_end = false;
+            do {
+                stream_.next_out = reinterpret_cast<Bytef*>(scratch->data);
+                stream_.avail_out = static_cast<uInt>(common::Buffer::kSize);
+                const int rc = inflate(&stream_, Z_NO_FLUSH);
+                if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+                    return false;
+                }
+                const size_t produced = common::Buffer::kSize - stream_.avail_out;
+                if (produced > 0) {
+                    if (produced > max_bytes - out.size()) {
+                        overflow = true;
+                        return false;
+                    }
+                    out.append(reinterpret_cast<const char*>(scratch->data), produced);
+                }
+                if (rc == Z_STREAM_END) {
+                    saw_any_member_ = true;
+                    at_member_end_ = true;
+                    hit_end = true;
+                    break;
+                }
+            } while (stream_.avail_out == 0);
+
+            const size_t consumed = chunk_in - stream_.avail_in;
+            if (consumed == 0 && !hit_end) {
+                return false;
+            }
+            offset += consumed;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool Finish() const noexcept {
+        return saw_any_member_ && at_member_end_;
+    }
+
+private:
+    z_stream stream_{};
+    bool initialized_ = false;
+    bool saw_any_member_ = false;
+    bool at_member_end_ = false;
+};
+
 net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
-    std::unique_ptr<transport::AsyncStream> stream, std::string request) {
+    std::unique_ptr<PanelConnection> conn, std::string request, PanelOriginPool* pool) {
     constexpr size_t kMaxBodySize = 64 * 1024 * 1024;
     constexpr size_t kMaxLineSize = 64 * 1024;
     constexpr size_t kMaxHeaderSize = 256 * 1024;
     if (!request.empty()) {
         const net::const_buffer request_buf(request.data(), request.size());
         try {
-            co_await stream->WriteBuffers(
+            co_await conn->WriteBuffers(
                 std::span<const net::const_buffer>{&request_buf, 1});
         } catch (...) {
             std::string{}.swap(request);
+            conn->Close();
             co_return PanelHttpResponse{.status = -1, .body = "HTTP request write failed"};
         }
     }
     std::string{}.swap(request);
     transport::Http1ResponseHead response;
-    if (auto read = co_await transport::ReadHttp1ResponseHead(*stream, response,
-            {.max_head_bytes = kMaxHeaderSize, .max_line_bytes = kMaxLineSize}); !read)
+    if (auto read = co_await transport::ReadHttp1ResponseHead(*conn, response,
+            {.max_head_bytes = kMaxHeaderSize, .max_line_bytes = kMaxLineSize}); !read) {
+        conn->Close();
         co_return PanelHttpResponse{.status = -1,
             .body = read.error() == common::ErrorCode::PROTOCOL_UNSUPPORTED
                 ? "unsupported HTTP transfer coding" : "invalid HTTP response headers"};
+    }
 
     PanelHttpResponse result{.status = response.status};
     result.not_modified = result.status == 304;
     const auto head = response.head.Text();
-    if (transport::CountHeadersCI(head, "ETag") > 1)
+    if (transport::CountHeadersCI(head, "ETag") > 1) {
+        conn->Close();
         co_return PanelHttpResponse{.status = -1, .body = "duplicate ETag"};
+    }
     auto etag = transport::ExtractHeaderValueCI(head, "ETag");
     if (etag.size() >= 2 && etag.front() == '"' && etag.back() == '"')
         etag = etag.substr(1, etag.size() - 2);
     if (!std::ranges::all_of(etag, [](unsigned char ch) {
             return ch > 0x20 && ch != 0x7f;
-        }))
+        })) {
+        conn->Close();
         co_return PanelHttpResponse{.status = -1, .body = "invalid ETag"};
+    }
     result.etag.assign(etag);
-    if (const auto* length = std::get_if<transport::Http1BodyContentLength>(&response.framing);
-        length && length->bytes > kMaxBodySize)
-        co_return PanelHttpResponse{.status = -1, .body = "HTTP body too large"};
 
-    auto body = transport::MakeHttp1BodyStream(std::move(stream), response.framing, false,
+    const auto coding = ParsePanelContentEncoding(head);
+    if (coding == PanelContentCoding::Unsupported) {
+        conn->Close();
+        co_return PanelHttpResponse{.status = -1, .body = "unsupported HTTP Content-Encoding"};
+    }
+
+    if (const auto* length = std::get_if<transport::Http1BodyContentLength>(&response.framing);
+        length && length->bytes > kMaxBodySize) {
+        conn->Close();
+        co_return PanelHttpResponse{.status = -1, .body = "HTTP body too large"};
+    }
+
+    const bool has_body = result.status != 204 && result.status != 304;
+    const bool had_no_body_read_ahead = !has_body && !response.head.ReadAhead().empty();
+    const bool response_allows_keep_alive =
+        pool != nullptr &&
+        head.starts_with("HTTP/1.1 ") &&
+        !std::holds_alternative<transport::Http1BodyUntilClose>(response.framing) &&
+        !transport::HeaderListContainsTokenCI(head, "Connection", "close") &&
+        !had_no_body_read_ahead;
+
+    auto lease = std::make_unique<PanelBodyLease>(std::move(conn));
+    auto* lease_ptr = lease.get();
+    auto body = transport::MakeHttp1BodyStream(std::move(lease), response.framing, false,
         response.head.TakeReadAheadMultiBuffer(),
         {.max_body_bytes = kMaxBodySize,
          .max_line_bytes = kMaxLineSize,
          .max_trailer_lines = std::numeric_limits<size_t>::max(),
          .max_trailer_bytes = kMaxHeaderSize - response.header_bytes,
          .count_trailer_terminator = true,
-         .reject_trailing_read_ahead = result.status != 204 && result.status != 304});
+         .reject_trailing_read_ahead = has_body});
+
+    std::optional<PanelGzipDecoder> gzip_decoder;
+    if (coding == PanelContentCoding::Gzip && has_body) {
+        gzip_decoder.emplace();
+    }
+
     for (;;) {
         auto chunk = co_await body->ReadMultiBuffer();
         const auto bytes = chunk.FrontSpan();
         if (bytes.empty()) break;
-        if (bytes.size() > kMaxBodySize - result.body.size())
-            co_return PanelHttpResponse{.status = -1, .body = "HTTP body too large"};
-        // Grow for bytes actually received, never for a declared length.
-        result.body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        if (gzip_decoder) {
+            bool overflow = false;
+            if (!gzip_decoder->Feed(bytes, result.body, kMaxBodySize, overflow)) {
+                co_return PanelHttpResponse{
+                    .status = -1,
+                    .body = overflow ? "HTTP body too large" : "invalid gzip HTTP body",
+                };
+            }
+        } else {
+            if (bytes.size() > kMaxBodySize - result.body.size())
+                co_return PanelHttpResponse{.status = -1, .body = "HTTP body too large"};
+            // Grow for bytes actually received, never for a declared length.
+            result.body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        }
     }
-    // A completed response survives cancellation of best-effort TLS cleanup.
+    if (gzip_decoder && !gzip_decoder->Finish()) {
+        co_return PanelHttpResponse{.status = -1, .body = "invalid gzip HTTP body"};
+    }
+
+    const auto cancellation = co_await net::this_coro::cancellation_state;
+    if (response_allows_keep_alive &&
+        cancellation.cancelled() == net::cancellation_type::none) {
+        if (auto reusable = lease_ptr->ReleaseIfHealthy()) {
+            body.reset();
+            pool->PutIdle(std::move(reusable));
+            co_return result;
+        }
+    }
+
+    // Non-reusable or close-delimited connection: best-effort orderly close.
     try { co_await body->AsyncShutdownWrite(); } catch (const std::exception&) {}
     co_return result;
 }
@@ -296,7 +685,7 @@ class APIClient final : public API {
 public:
     APIClient(net::io_context& io_context,
               Config config,
-              app::DNSWorker& dns_service);
+              transport::DnsResolver& dns_service);
     ~APIClient() override = default;
 
     net::awaitable<NodeInfoFetchResult>
@@ -355,14 +744,15 @@ private:
     std::optional<net::ip::address> literal_address_;
     std::string api_node_type_;
     std::string host_header_;
-    app::DNSWorker& dns_service_;
+    transport::DnsResolver& dns_service_;
 
     std::shared_ptr<ssl::context> https_context_;
+    std::shared_ptr<PanelOriginPool> origin_pool_;
 };
 
 APIClient::APIClient(net::io_context& io_context,
                      Config config,
-                     app::DNSWorker& dns_service)
+                     transport::DnsResolver& dns_service)
     : io_context_(io_context)
     , config_(std::move(config))
     , log_context_{config_.Name, config_.APIHost, config_.NodeID, config_.NodeType}
@@ -389,6 +779,13 @@ APIClient::APIClient(net::io_context& io_context,
         host_header_, url_parts_.host, url_parts_.port, url_parts_.use_ssl);
 
     if (url_parts_.use_ssl) https_context_ = AcquireHttpsClientContext();
+    origin_pool_ = net::use_service<PanelConnectionPoolService>(io_context_).Acquire(
+        PanelOriginKey{
+            .lower_host = common::LowerAscii(url_parts_.host),
+            .port = url_parts_.port,
+            .use_ssl = url_parts_.use_ssl,
+            .tls_context = https_context_.get(),
+        });
 }
 
 net::awaitable<PanelHttpResponse>
@@ -407,31 +804,10 @@ APIClient::HttpExchange(HttpMethod method,
                         std::string path,
                         std::string body_text,
                         std::string if_none_match) {
-    PanelHttpResponse result;
-
-    // 面板同步是冷路径；保留完整候选地址，避免双栈环境只尝试第一个解析结果。
-    std::vector<tcp::endpoint> endpoints;
-    const uint16_t port = url_parts_.port;
-
-    if (literal_address_) {
-        endpoints.emplace_back(*literal_address_, port);
-    } else {
-        auto dns_result = co_await dns_service_.Resolve(url_parts_.host);
-        if (!dns_result.Ok() || dns_result.addresses.empty()) {
-            result.status = 0;
-            result.body = "DNS resolve failed for " + url_parts_.host;
-            co_return result;
-        }
-        endpoints.reserve(dns_result.addresses.size());
-        for (const auto& address : dns_result.addresses) {
-            endpoints.emplace_back(address, port);
-        }
-    }
-
     const bool has_query = url_parts_.path_prefix.find('?') != std::string::npos ||
                            path.find('?') != std::string::npos;
     std::string request;
-    request.reserve(512 + url_parts_.path_prefix.size() + path.size() + body_text.size());
+    request.reserve(544 + url_parts_.path_prefix.size() + path.size() + body_text.size());
     request += MethodName(method);
     request += ' ';
     if (url_parts_.path_prefix.empty() && path.empty()) {
@@ -448,7 +824,7 @@ APIClient::HttpExchange(HttpMethod method,
     request += config_.Key;
     request += "\r\nX-API-Key: ";
     request += config_.Key;
-    request += "\r\nAccept: application/json\r\nConnection: close\r\n";
+    request += "\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n";
     if (!if_none_match.empty()) {
         request += "If-None-Match: ";
         request += if_none_match;
@@ -467,6 +843,37 @@ APIClient::HttpExchange(HttpMethod method,
     std::string{}.swap(path);
     std::string{}.swap(body_text);
     std::string{}.swap(if_none_match);
+
+    // Reuse a clean idle HTTP/1.1 connection validated via non-blocking MSG_PEEK
+    // before sending any bytes. Once writing starts on the chosen connection,
+    // failures never retry (preserving non-idempotent /push safety).
+    if (origin_pool_) {
+        if (auto pooled = origin_pool_->TakeIdle()) {
+            co_return co_await WriteRequestAndReadResponse(
+                std::move(pooled), std::move(request), origin_pool_.get());
+        }
+    }
+
+    PanelHttpResponse result;
+    // 面板同步是冷路径；保留完整候选地址，避免双栈环境只尝试第一个解析结果。
+    std::vector<tcp::endpoint> endpoints;
+    const uint16_t port = url_parts_.port;
+
+    if (literal_address_) {
+        endpoints.emplace_back(*literal_address_, port);
+    } else {
+        auto dns_result = co_await dns_service_.Resolve(url_parts_.host);
+        if (!dns_result.Ok() || dns_result.addresses.empty()) {
+            std::string{}.swap(request);
+            result.status = 0;
+            result.body = "DNS resolve failed for " + url_parts_.host;
+            co_return result;
+        }
+        endpoints.reserve(dns_result.addresses.size());
+        for (const auto& address : dns_result.addresses) {
+            endpoints.emplace_back(address, port);
+        }
+    }
 
     if (url_parts_.use_ssl) {
         co_return co_await ConnectAndExchange<ssl::stream<tcp::socket>>(
@@ -526,7 +933,8 @@ APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
 
         std::vector<tcp::endpoint>{}.swap(endpoints);
         std::string{}.swap(last_error);
-        co_return co_await WriteRequestAndReadResponse(std::move(stream), std::move(request));
+        co_return co_await WriteRequestAndReadResponse(
+            std::move(stream), std::move(request), origin_pool_.get());
     }
     co_return PanelHttpResponse{
         .status = -1,
@@ -734,7 +1142,7 @@ APIClient::ReportNodeOnlineUsers(const std::vector<OnlineUser>& online_users) {
 std::unique_ptr<API> CreatePanelClient(
     net::io_context& io_context,
     Config config,
-    app::DNSWorker& dns_service) {
+    transport::DnsResolver& dns_service) {
     return std::make_unique<APIClient>(io_context, std::move(config), dns_service);
 }
 

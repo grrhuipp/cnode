@@ -1,9 +1,9 @@
 #include "transport/transport_stack.hpp"
 
 #include "transport/http1_handshake.hpp"
-#include "transport/http2_session.hpp"
-#include "transport/reality_tls.hpp"
-#include "transport/xhttp_session.hpp"
+#include "http2_session.hpp"
+#include "reality_tls.hpp"
+#include "xhttp_session.hpp"
 #include "common/session.hpp"
 #include "infra/log.hpp"
 #include "infra/runtime_config_types.hpp"
@@ -128,7 +128,7 @@ net::awaitable<void> RunRealityFallbackProxy(
         const size_t proxy_header_len = EncodeProxyProtocolHeader(
             reality.xver,
             client_tcp->RemoteEndpoint(),
-            client_tcp->LocalEndpoint(),
+            client_tcp->LocalEndpoint().value_or(tcp::endpoint{}),
             proxy_header);
         first_ok = first.AppendSpan(std::span<const uint8_t>(proxy_header.data(), proxy_header_len));
         if (first_ok) {
@@ -156,20 +156,11 @@ net::awaitable<void> RunRealityFallbackProxy(
         stream->SetWriteTimeout(write_timeout);
     }
 
-    if (!fallback.relay) {
-        dest_stream->CloseAbortive();
-        client_tcp->CloseAbortive();
-        co_return;
-    }
-
     AsyncStream& client = *client_tcp;
-    co_await fallback.relay(
+    co_await fallback.Relay(
         io_context,
         transport::Link{&client, &client, &client},
         transport::Link{dest_stream.get(), dest_stream.get(), dest_stream.get()},
-        ctx,
-        fallback.stats,
-        timeouts,
         std::move(first));
 }
 
@@ -308,7 +299,7 @@ net::awaitable<TransportBuildResult> ConnectOutboundSecurity(
 // `request_handshake_timeout` bounds each HTTP/2 XHTTP upload (zero: unbounded);
 // HTTP/1 requests use the connection's own handshake deadline.
 net::awaitable<TransportBuildResult> DoHttpServerHandshake(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     std::unique_ptr<AsyncStream> stream,
     const HttpConfig* cfg,
     net::io_context& io_context,
@@ -335,7 +326,8 @@ net::awaitable<TransportBuildResult> DoHttpServerHandshake(
 
     if (std::string_view(reinterpret_cast<const char*>(first.data()), total) ==
         kHttp2ClientPreface) {
-        co_return co_await RunHttp2ServerSession(coordinator,
+        co_return co_await RunHttp2ServerSession(
+            xhttp_config ? &coordinator : nullptr,
             std::move(stream),
             cfg,
             xhttp_config,
@@ -420,7 +412,7 @@ net::awaitable<TransportBuildResult> BuildOutboundXHttpStreamOne(
 }  // namespace
 
 net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> raw,
     const StreamSettings& s,
@@ -456,7 +448,7 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
 
     // 2. gRPC 层（服务端）
     if (s.IsGrpc()) {
-        auto grpc_result = co_await DoGrpcServerHandshake(coordinator, 
+        auto grpc_result = co_await DoGrpcServerHandshake(
             std::move(stream),
             s.grpc,
             io_context,

@@ -1,13 +1,13 @@
 #include "infra/config.hpp"
 #include "common/ascii.hpp"
 #include "common/domain_name.hpp"
+#include "common/http_headers.hpp"
 #include "common/ip_address.hpp"
 #include "common/target_address.hpp"
 #include "common/constants.hpp"
 #include "infra/json.hpp"
 #include "proxy/anytls_padding.hpp"
 #include "routing/dispatcher.hpp"
-#include "transport/http_headers.hpp"
 #include "transport/tls_stream.hpp"
 #include "infra/log.hpp"
 #include <algorithm>
@@ -378,14 +378,14 @@ transport::TlsVersion ParseTlsVersion(
 
 void require_http_header_name(
     std::string_view value, std::string_view field) {
-    if (!value.empty() && !transport::IsValidHttpHeaderName(value)) {
+    if (!value.empty() && !common::IsValidHttpHeaderName(value)) {
         throw std::invalid_argument(std::format(
             "{} must be a valid HTTP header name", field));
     }
 }
 
 void parse_http_headers(const object& j,
-                        transport::HttpHeaders& headers,
+                        common::HttpHeaders& headers,
                         std::string_view key = "headers") {
     const auto* declaration = j.if_contains(key);
     if (!declaration) return;
@@ -393,7 +393,7 @@ void parse_http_headers(const object& j,
         throw std::invalid_argument(std::format("{} must be an object", key));
     }
     for (const auto& [name, raw_value] : declaration->as_object()) {
-        if (!transport::IsValidHttpHeaderName(name)) {
+        if (!common::IsValidHttpHeaderName(name)) {
             throw std::invalid_argument("HTTP header name is invalid");
         }
         if (!raw_value.is_string()) {
@@ -402,7 +402,7 @@ void parse_http_headers(const object& j,
         }
         const std::string normalized =
             common::LowerAscii(name);
-        if (!transport::IsValidHttpHeaderValue(raw_value.as_string())) {
+        if (!common::IsValidHttpHeaderValue(raw_value.as_string())) {
             throw std::invalid_argument(std::format(
                 "HTTP header '{}' contains invalid control characters",
                 normalized));
@@ -423,7 +423,7 @@ void parse_http_headers(const object& j,
 
 uint16_t ParseRoutingPortNumber(std::string_view value,
                                 std::string_view field) {
-    value = transport::TrimHttpOws(value);
+    value = common::TrimHttpOws(value);
     uint16_t port = 0;
     if (!common::TargetAddress::ParsePort(value, port)) {
         throw std::invalid_argument(std::format(
@@ -462,7 +462,7 @@ std::vector<std::string_view> SplitRoutingList(std::string_view text) {
     for (;;) {
         const size_t comma = text.find(',', start);
         const size_t end = comma == std::string_view::npos ? text.size() : comma;
-        items.push_back(transport::TrimHttpOws(text.substr(start, end - start)));
+        items.push_back(common::TrimHttpOws(text.substr(start, end - start)));
         if (comma == std::string_view::npos) {
             return items;
         }
@@ -886,7 +886,7 @@ transport::HttpConfig ParseHttpConfig(const object& j) {
         JsonStringOr(j, "host", ""), "http host"));
     cfg.method = JsonStringOr(j, "method", "");
     if (!cfg.method.empty() &&
-        !transport::IsValidHttpHeaderName(cfg.method)) {
+        !common::IsValidHttpHeaderName(cfg.method)) {
         throw std::invalid_argument("http method must be a valid HTTP token");
     }
     parse_http_headers(j, cfg.headers);
@@ -906,7 +906,7 @@ transport::GrpcConfig ParseGrpcConfig(const object& j) {
     cfg.multi_mode = JsonBoolOr(j, "multiMode", false);
     RequireJson(infra::ValidateGrpcServiceName(
         cfg.service_name, "grpc serviceName"));
-    if (!transport::IsValidHttpHeaderValue(cfg.user_agent)) {
+    if (!common::IsValidHttpHeaderValue(cfg.user_agent)) {
         throw std::invalid_argument(
             "grpc userAgent contains invalid control characters");
     }
@@ -1060,7 +1060,7 @@ transport::RealityConfig ParseRealityConfig(const object& j) {
     cfg.spider_x = JsonStringOr(j, "spiderX", "");
     if (!cfg.spider_x.empty() &&
         (cfg.spider_x.front() != '/' ||
-         !transport::IsValidHttpRequestTarget(cfg.spider_x))) {
+         !common::IsValidHttpRequestTarget(cfg.spider_x))) {
         throw std::invalid_argument(
             "REALITY spiderX must be a valid HTTP path starting with '/'");
     }
@@ -1177,9 +1177,6 @@ transport::StreamSettings ParseStreamSettings(
             cfg.tls.cert_file = std::move(direct_cert_file);
             cfg.tls.key_file = std::move(direct_key_file);
         }
-        // Workers build their contexts from these bytes; no file is opened
-        // after configuration load.
-        transport::LoadTlsPemMaterial(cfg.tls);
     }
 
     if (const auto* reality = RequireJson(ParseJsonObject(j, "realitySettings"))) {
@@ -2012,9 +2009,28 @@ std::shared_ptr<const transport::TlsPemMaterial> LoadValidatedPanelTlsPem(
     return std::move(tls.pem);
 }
 
+void PrepareStreamTlsMaterials(transport::StreamSettings& settings) {
+    if (settings.IsTls() && !settings.tls.pem &&
+        (settings.tls.HasCertificatePair() || !settings.tls.ca_file.empty())) {
+        transport::LoadTlsPemMaterial(settings.tls);
+    }
+    if (settings.IsXHttp() && settings.xhttp.download_settings) {
+        auto download = *settings.xhttp.download_settings;
+        PrepareStreamTlsMaterials(download.stream_settings);
+        settings.xhttp.download_settings =
+            std::make_shared<const transport::XHttpDownloadSettings>(std::move(download));
+    }
+}
+
 }  // namespace
 
 void PreparePanelTlsMaterials(Config& config) {
+    for (auto& inbound : config.static_inbounds) {
+        PrepareStreamTlsMaterials(inbound.stream_settings);
+    }
+    for (auto& outbound : config.outbounds) {
+        PrepareStreamTlsMaterials(outbound.stream_settings);
+    }
     for (auto& panel : config.panels) {
         if (panel.TLSEnable && !panel.TLSCert.empty() && !panel.TLSKey.empty() && !panel.TLSPem) {
             panel.TLSPem = LoadValidatedPanelTlsPem(panel.TLSCert, panel.TLSKey);
@@ -2118,7 +2134,7 @@ std::optional<PanelApiUrlParts> ParsePanelApiUrl(std::string_view url) {
         ? std::string_view{}
         : rest.substr(path_pos);
 
-    if (!transport::IsValidHttpAuthority(authority)) {
+    if (!common::IsValidHttpAuthority(authority)) {
         return std::nullopt;
     }
     for (const unsigned char ch : path_prefix) {
@@ -2418,7 +2434,7 @@ tl::expected<std::string, std::string> NormalizeTransportPath(
     if (value.empty()) {
         return std::string(common::kRootPath);
     }
-    if (!transport::IsValidHttpRequestTarget(value)) {
+    if (!common::IsValidHttpRequestTarget(value)) {
         return tl::unexpected(std::format(
             "{} must be a valid HTTP request target", field));
     }
@@ -2430,7 +2446,7 @@ tl::expected<std::string, std::string> NormalizeHttpAuthority(
     if (value.empty()) {
         return std::string{};
     }
-    if (!transport::IsValidHttpAuthority(value)) {
+    if (!common::IsValidHttpAuthority(value)) {
         return tl::unexpected(std::format(
             "{} must be a valid HTTP authority", field));
     }
@@ -2447,7 +2463,7 @@ tl::expected<void, std::string> ValidateGrpcServiceName(
     }
     transport::GrpcConfig probe;
     probe.service_name = std::string(value);
-    if (!transport::IsValidHttpRequestTarget(probe.RequestPath())) {
+    if (!common::IsValidHttpRequestTarget(probe.RequestPath())) {
         return tl::unexpected(std::format(
             "{} path must be a valid HTTP request target", field));
     }

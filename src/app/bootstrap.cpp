@@ -2,7 +2,7 @@
 #include "app/version.hpp"
 #include "app/worker_batch.hpp"
 #include "common/monitor_loop.hpp"
-#include "app/process_descriptors.hpp"
+#include "process_descriptors.hpp"
 #include "api/api.hpp"
 #include "app/dns.hpp"
 #include "app/prepared_inbound.hpp"
@@ -23,6 +23,7 @@
 #include "common/error.hpp"
 #include "app/outbound_handler.hpp"
 #include "controller/controller.hpp"
+#include "proxy/register_builtins.hpp"
 #include "transport/timeout_scheduler.hpp"
 #include "transport/tls_stream.hpp"
 #include <asio/co_spawn.hpp>
@@ -430,6 +431,7 @@ void SetupPanels(net::io_context& main_ctx,
 [[nodiscard]] BootstrapEnvironment CreateBootstrapEnvironment(
     infra::Config config,
     bool test_mode) {
+    proxy::EnsureBuiltinProtocolsRegistered();
     transport::TlsStream::InitializeIo();
     infra::PreparePanelTlsMaterials(config);
     BootstrapEnvironment env;
@@ -676,11 +678,18 @@ public:
             bool collected = false;
         };
         std::vector<IdleHeapState> heap_states(env.worker_pool.workers.size());
+        std::vector<WorkerRuntimeStatsSnapshot> worker_snapshots(env.worker_pool.workers.size());
         std::vector<Worker*> idle_workers;
         idle_workers.reserve(env.worker_pool.workers.size());
         auto last_log_flush_at = std::chrono::steady_clock::time_point{};
         while (true) {
-            auto worker_snapshots = co_await CollectWorkerRuntimeStats(false);
+            ThrowIfStopping(stopping);
+            // Read each Worker's single-writer relaxed StatsShard directly without
+            // posting cross-core tasks that would wake idle Workers out of epoll_wait.
+            for (size_t index = 0; index < worker_snapshots.size(); ++index) {
+                worker_snapshots[index] = env.stats->GetShard(
+                    static_cast<uint32_t>(index)).RuntimeSnapshot(static_cast<uint32_t>(index));
+            }
             auto aggregate_stats = AggregateWorkerStats(worker_snapshots);
             env.stats->SampleNow(aggregate_stats);
             constexpr auto kAsyncLogFlushInterval = std::chrono::seconds(5);
@@ -697,12 +706,25 @@ public:
                     .udp_sockets = snapshot.udp_sockets,
                 };
                 auto& state = heap_states[index];
-                if (!state.previous || *state.previous != activity) {
-                    const bool became_idle = state.previous &&
+                if (!state.previous) {
+                    const bool any_activity =
+                        activity.connections_total > 0 ||
+                        activity.connections_active > 0 ||
+                        activity.bytes_in > 0 ||
+                        activity.bytes_out > 0 ||
+                        activity.errors > 0 ||
+                        activity.active_sessions > 0 ||
+                        activity.udp_sockets > 0;
+                    state.previous = activity;
+                    state.collected = !any_activity;
+                } else if (*state.previous != activity) {
+                    const bool became_idle =
                         (state.previous->active_sessions > 0 ||
-                         state.previous->connections_active > 0) &&
+                         state.previous->connections_active > 0 ||
+                         state.previous->udp_sockets > 0) &&
                         activity.active_sessions == 0 &&
-                        activity.connections_active == 0;
+                        activity.connections_active == 0 &&
+                        activity.udp_sockets == 0;
                     state.previous = activity;
                     state.collected = false;
                     if (became_idle) {
@@ -1022,6 +1044,7 @@ int RunApplicationRuntime(BootstrapEnvironment& env) noexcept {
 // RunFromCommandLine
 // ============================================================================
 int RunFromCommandLine(int argc, char* argv[]) {
+    proxy::EnsureBuiltinProtocolsRegistered();
     const CommandLineOptions cli = ParseCommandLine(argc, argv);
     if (cli.action == CommandLineAction::Help) {
         PrintUsage(std::cout, argv[0]);
@@ -1049,6 +1072,15 @@ int RunFromCommandLine(int argc, char* argv[]) {
 
     if (!infra::ValidateConfig(config)) {
         infra::Log::WriteConsole(infra::LogLevel::ERROR, "Invalid configuration");
+        return 1;
+    }
+
+    try {
+        infra::PreparePanelTlsMaterials(*config_opt);
+    } catch (const std::exception& e) {
+        infra::Log::WriteConsole(
+            infra::LogLevel::ERROR,
+            std::format("Failed to prepare TLS materials: {}", e.what()));
         return 1;
     }
 

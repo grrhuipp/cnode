@@ -1,11 +1,9 @@
 #include "app/relay.hpp"
-#include "app/token_bucket.hpp"
+#include "token_bucket.hpp"
 #include "common/session.hpp"
 
 #include "infra/log.hpp"
 #include "transport/async_delay.hpp"
-#include "transport/async_stream.hpp"
-#include "transport/datagram_socket.hpp"
 #include "transport/link.hpp"
 
 #include <asio/as_tuple.hpp>
@@ -14,7 +12,6 @@
 #include <memory>
 #include <algorithm>
 #include <limits>
-#include <variant>
 
 namespace app {
 
@@ -171,115 +168,23 @@ struct RelayState {
     common::SignalChannel wake;
 };
 
-template <class... Ts>
-struct Overloaded : Ts... { using Ts::operator()...; };
-template <class... Ts>
-Overloaded(Ts...) -> Overloaded<Ts...>;
-
-void SetLinkWriteTimeout(const transport::LinkControl& control, std::chrono::seconds timeout) noexcept {
-    std::visit(Overloaded{
-        [](std::monostate) noexcept {},
-        [timeout](transport::AsyncStream* stream) noexcept { stream->SetWriteTimeout(timeout); },
-        [timeout](transport::DatagramSocket* socket) noexcept { socket->SetWriteTimeout(timeout); },
-        [timeout](transport::LogicalLinkControl* logical) noexcept { logical->SetWriteTimeout(timeout); },
-    }, control);
+void SetLinkWriteTimeout(transport::LinkControl* control, std::chrono::seconds timeout) noexcept {
+    if (!control) return;
+    try { control->SetWriteTimeout(timeout); } catch (...) {}
 }
 
 [[nodiscard]] bool StartLinkPhaseDeadline(
-    const transport::LinkControl& control, std::chrono::seconds timeout) {
-    return std::visit(Overloaded{
-        [](std::monostate) noexcept { return true; },
-        [timeout](transport::AsyncStream* stream) {
-            return static_cast<bool>(stream->StartPhaseDeadline(timeout));
-        },
-        [timeout](transport::DatagramSocket* socket) {
-            return static_cast<bool>(socket->StartPhaseDeadline(timeout));
-        },
-        [timeout](transport::LogicalLinkControl* logical) {
-            return logical->StartPhaseDeadline(timeout);
-        },
-    }, control);
+    transport::LinkControl* control, std::chrono::seconds timeout) {
+    return !control || static_cast<bool>(control->StartPhaseDeadline(timeout));
 }
 
-void ClearLinkPhaseDeadline(const transport::LinkControl& control) noexcept {
-    std::visit(Overloaded{
-        [](std::monostate) noexcept {},
-        [](transport::AsyncStream* stream) noexcept {
-            try { stream->ClearPhaseDeadline(); } catch (...) {}
-        },
-        [](transport::DatagramSocket* socket) noexcept {
-            socket->ClearPhaseDeadline();
-        },
-        [](transport::LogicalLinkControl* logical) noexcept {
-            logical->ClearPhaseDeadline();
-        },
-    }, control);
+void CancelLink(transport::LinkControl* control) noexcept {
+    if (control) control->Cancel();
 }
 
-[[nodiscard]] bool ConsumeLinkTimeout(const transport::LinkControl& control) {
-    return std::visit(Overloaded{
-        [](std::monostate) noexcept { return false; },
-        [](transport::AsyncStream* stream) {
-            bool expired = stream->ConsumeWriteTimeout();
-            expired = stream->ConsumeIdleTimeout() || expired;
-            expired = stream->ConsumePhaseDeadline() || expired;
-            return expired;
-        },
-        [](transport::DatagramSocket* socket) noexcept {
-            bool expired = socket->ConsumeWriteTimeout();
-            expired = socket->ConsumeIdleTimeout() || expired;
-            expired = socket->ConsumePhaseDeadline() || expired;
-            return expired;
-        },
-        [](transport::LogicalLinkControl* logical) noexcept {
-            return logical->ConsumeTimeout();
-        },
-    }, control);
-}
-
-void CancelLink(const transport::LinkControl& control) noexcept {
-    std::visit(Overloaded{
-        [](std::monostate) noexcept {},
-        [](transport::AsyncStream* stream) noexcept {
-            try { stream->Cancel(); } catch (...) {}
-        },
-        [](transport::DatagramSocket* socket) noexcept {
-            try { socket->Cancel(); } catch (...) {}
-        },
-        [](transport::LogicalLinkControl* logical) noexcept {
-            logical->Cancel();
-        },
-    }, control);
-}
-
-void CloseLink(const transport::LinkControl& control) noexcept {
-    std::visit(Overloaded{
-        [](std::monostate) noexcept {},
-        [](transport::AsyncStream* stream) noexcept {
-            try { stream->Close(); } catch (...) {}
-        },
-        [](transport::DatagramSocket* socket) noexcept {
-            try { socket->Close(); } catch (...) {}
-        },
-        [](transport::LogicalLinkControl* logical) noexcept {
-            logical->Close();
-        },
-    }, control);
-}
-
-void CloseLinkAbortive(const transport::LinkControl& control) noexcept {
-    std::visit(Overloaded{
-        [](std::monostate) noexcept {},
-        [](transport::AsyncStream* stream) noexcept {
-            try { stream->CloseAbortive(); } catch (...) {}
-        },
-        [](transport::DatagramSocket* socket) noexcept {
-            try { socket->Close(); } catch (...) {}
-        },
-        [](transport::LogicalLinkControl* logical) noexcept {
-            logical->CloseAbortive();
-        },
-    }, control);
+void CloseLink(transport::LinkControl* control) noexcept {
+    if (!control) return;
+    try { control->Close(); } catch (...) {}
 }
 
 net::awaitable<void> ShutdownLinkWrite(
@@ -310,16 +215,16 @@ struct CancellationContext {
             owner.Stop(cancellation.reason);
         }
     };
-    const transport::LinkControl& inbound;
-    const transport::LinkControl& outbound;
+    transport::LinkControl* inbound;
+    transport::LinkControl* outbound;
     RelayState& state;
     RelayRateLimits* limits;
     bool notifying = false;
     Subscription client_cancel{*this};
     Subscription target_cancel{*this};
 
-    CancellationContext(const transport::LinkControl& inbound,
-                        const transport::LinkControl& outbound,
+    CancellationContext(transport::LinkControl* inbound,
+                        transport::LinkControl* outbound,
                         RelayState& state, RelayRateLimits* limits)
         : inbound(inbound), outbound(outbound), state(state), limits(limits) {}
 
@@ -392,27 +297,26 @@ net::awaitable<void> ShutdownRelaySides(
 
 }  // namespace
 
+void ClearLinkPhaseDeadline(transport::LinkControl* control) noexcept {
+    if (control) control->ClearPhaseDeadline();
+}
+
+bool ConsumeLinkTimeout(transport::LinkControl* control) noexcept {
+    return control && control->ConsumeTimeout();
+}
+
+void CloseLinkAbortive(transport::LinkControl* control) noexcept {
+    if (!control) return;
+    try { control->CloseAbortive(); } catch (...) {}
+}
+
 void PrepareOutboundLinkControl(
-    const transport::LinkControl& control,
+    transport::LinkControl* control,
     const RelayConfig& config) noexcept {
-    std::visit(Overloaded{
-        [](std::monostate) noexcept {},
-        [&config](transport::AsyncStream* stream) noexcept {
-            stream->SetIdleTimeout(config.idle_timeout);
-            stream->SetWriteTimeout(config.write_timeout);
-            try { stream->ClearPhaseDeadline(); } catch (...) {}
-        },
-        [&config](transport::DatagramSocket* socket) noexcept {
-            socket->SetIdleTimeout(config.idle_timeout);
-            socket->SetWriteTimeout(config.write_timeout);
-            socket->ClearPhaseDeadline();
-        },
-        [&config](transport::LogicalLinkControl* logical) noexcept {
-            logical->SetIdleTimeout(config.idle_timeout);
-            logical->SetWriteTimeout(config.write_timeout);
-            logical->ClearPhaseDeadline();
-        },
-    }, control);
+    if (!control) return;
+    try { control->SetIdleTimeout(config.idle_timeout); } catch (...) {}
+    try { control->SetWriteTimeout(config.write_timeout); } catch (...) {}
+    control->ClearPhaseDeadline();
 }
 
 net::awaitable<common::RelayResult> DoRelayLink(
@@ -449,7 +353,8 @@ net::awaitable<common::RelayResult> DoRelayLink(
         auto& sink = upload ? outbound : inbound;
         uint64_t unreported = 0;
         const auto flush_stats = [&]() noexcept {
-            (upload ? stats.bytes_out : stats.bytes_in) += unreported;
+            if (upload) stats.AddBytesOut(unreported);
+            else stats.AddBytesIn(unreported);
             unreported = 0;
         };
         bool operation_side_is_client = upload;

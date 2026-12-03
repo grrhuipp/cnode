@@ -1,4 +1,4 @@
-#include "transport/xhttp_client.hpp"
+#include "xhttp_client.hpp"
 
 #include "common/multi_buffer.hpp"
 #include "common/binary_text_codec.hpp"
@@ -173,10 +173,6 @@ public:
 
     void CloseAbortive() override {
         CloseImpl(true);
-    }
-
-    int NativeHandle() const override {
-        return downlink_ ? downlink_->NativeHandle() : -1;
     }
 
     bool IsOpen() const override {

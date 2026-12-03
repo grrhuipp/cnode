@@ -101,7 +101,8 @@ void Case(bool outbound, bool tls, bool upgrade, bool fragmented, bool abortive)
     socket.connect(acceptor.local_endpoint());
     acceptor.accept(peer_socket);
     auto raw = std::make_unique<::transport::TcpStream>(std::move(socket));
-    const int native = raw->NativeHandle();
+        const auto local_endpoint = raw->LocalEndpoint();
+        ASSERT_TRUE(local_endpoint.has_value());
     raw->SetIdleTimeout(3s);
     raw->SetWriteTimeout(2s);
     (void)raw->StartPhaseDeadline(3s);
@@ -233,7 +234,7 @@ void Case(bool outbound, bool tls, bool upgrade, bool fragmented, bool abortive)
         EXPECT_TRUE(built.has_value()) << "HTTP transport handshake failed";
         if (!built || !*built) throw std::runtime_error("cannot read from failed HTTP handshake");
         stream = std::move(*built);
-        EXPECT_EQ(stream->NativeHandle(), native) << "handshake changed underlying socket ownership";
+        EXPECT_EQ(stream->LocalEndpoint(), local_endpoint) << "handshake changed underlying socket ownership";
         stream->ClearPhaseDeadline();
         // Force a prepend while the actual read end still has handshake residual.
         // This prefix must precede both that residual and unread SSL/socket input.

@@ -9,7 +9,7 @@
 #include "app/worker.hpp"
 #include "worker_coordinator_fixture.hpp"
 #include "common/allocator.hpp"
-#include "proxy/inbound_admission.hpp"
+#include "proxy/inbound_process.hpp"
 #include "transport/async_stream.hpp"
 
 #include <asio/co_spawn.hpp>
@@ -55,8 +55,8 @@ public:
         Session() = default;
         Session(const Session&) = delete;
         Session(Session&&) = delete;
-        net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
-        Authenticate(transport::AsyncStream& stream, proxy::InboundAuthentication,
+        net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
+        Authenticate(transport::AsyncStream& stream, app::InboundAuthentication,
                      proxy::InboundContext&) {
             const std::array<char, 1> admitted{'A'};
             const net::const_buffer admitted_buffer = net::buffer(admitted);
@@ -100,8 +100,8 @@ net::awaitable<void> Pause(net::io_context& io) {
     co_await timer.async_wait(net::use_awaitable);
 }
 
-net::awaitable<void> PublishListener(
-    app::Worker& worker, std::string tag, uint16_t port, std::string_view previous_tag = {}) {
+net::awaitable<app::InboundInstallFailure> TryPublishListener(
+    app::Worker& worker, const std::string& tag, uint16_t port, std::string_view previous_tag = {}) {
     const auto listen = transport::InboundListen::Parse("127.0.0.1");
     if (!listen) throw std::runtime_error("invalid loopback fixture address");
     const app::PreparedInbound inbound{
@@ -119,15 +119,26 @@ net::awaitable<void> PublishListener(
     const bool ready = result.failure == app::InboundInstallFailure::None;
     if (ready) publication->Commit();
     co_await worker.FinishPublication(ready);
-    if (!ready) throw std::runtime_error("TCP fixture listener failed");
+    co_return result.failure;
+}
+
+net::awaitable<void> PublishListener(
+    app::Worker& worker, std::string tag, uint16_t port, std::string_view previous_tag = {}) {
+    if (co_await TryPublishListener(worker, tag, port, previous_tag) != app::InboundInstallFailure::None) {
+        throw std::runtime_error("TCP fixture listener failed");
+    }
 }
 
 net::awaitable<uint16_t> Listen(net::io_context& io, app::Worker& worker, std::string tag) {
-    tcp::acceptor reservation(io, {net::ip::address_v4::loopback(), 0});
-    const auto port = reservation.local_endpoint().port();
-    reservation.close();
-    co_await PublishListener(worker, std::move(tag), port);
-    co_return port;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        tcp::acceptor reservation(io, {net::ip::address_v4::loopback(), 0});
+        const auto port = reservation.local_endpoint().port();
+        reservation.close();
+        const auto failure = co_await TryPublishListener(worker, tag, port);
+        if (failure == app::InboundInstallFailure::None) co_return port;
+        if (failure != app::InboundInstallFailure::TcpListen) break;
+    }
+    throw std::runtime_error("TCP fixture listener failed");
 }
 
 net::awaitable<tcp::socket> Connect(net::io_context& io, uint16_t port, bool admitted) {

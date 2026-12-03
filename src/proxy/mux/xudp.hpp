@@ -224,5 +224,6 @@ struct XudpDispatchEnvironment {
 // Worker shutdown: ends every flow of `io_context`, then joins them.
 void StopXudpSessions(net::io_context& io_context) noexcept;
 [[nodiscard]] net::awaitable<void> JoinXudpSessions(net::io_context& io_context);
+void RegisterXudpWorkerExtension();
 
 }  // namespace proxy

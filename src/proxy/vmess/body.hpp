@@ -8,14 +8,14 @@
 // 方向，因此编码器与解码器各只保留一份实现。
 // ============================================================================
 
-#include "proxy/vmess/vmess_crypto.hpp"
+#include "vmess_crypto.hpp"
 #include "app/user_store.hpp"
 #include "common/asio_types.hpp"
 #include "common/address_codec.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/error.hpp"
 #include "common/target_address.hpp"
-#include "proxy/udp_datagram_frame.hpp"
+#include "../udp_datagram_frame.hpp"
 #include "transport/async_stream.hpp"
 #include "transport/link.hpp"
 #include <openssl/aes.h>
@@ -40,11 +40,39 @@ class GroupCoordinator;
 
 namespace proxy {
 
+// Per-inbound Worker-local hot-user cache. Owned by VmessInboundHandler so
+// distinct VMess inbounds on the same Worker track their independent per-tag
+// UserStore revisions without evicting each other's hot entries.
+struct alignas(64) VmessHotUserCache {
+    static constexpr size_t kMaxHotUsers = 32;
+    static constexpr int64_t kWindowSeconds = 300;
+    using Credential = app::UserStore::VmessCredential;
+    using AuthIDLookupTable = app::UserStore::VmessUserMap;
+
+    struct HotEntry {
+        const Credential* user = nullptr;
+        const AuthIDLookupTable* table = nullptr;
+        int64_t last_seen = 0;
+    };
+
+    std::array<HotEntry, kMaxHotUsers> entries{};
+    size_t size = 0;
+    uint64_t view_revision = 0;
+    const AuthIDLookupTable* view_table = nullptr;
+    int64_t last_cleanup = 0;
+    uint64_t cache_hits = 0;
+
+    void Touch(const Credential* user, const AuthIDLookupTable* table, int64_t now) noexcept;
+    void Cleanup(int64_t now) noexcept;
+    void Clear() noexcept { size = 0; }
+};
+
 // 通过 AuthID 查找用户，限定 tag（优化：O(N_tag) 而非 O(N_total)）
 [[nodiscard]] std::shared_ptr<const app::UserStore::VmessCredential>
 FindByAuthIDForTag(std::string_view tag,
                    const uint8_t* auth_id,
-                   int64_t* out_timestamp = nullptr);
+                   int64_t* out_timestamp = nullptr,
+                   VmessHotUserCache* hot_cache = nullptr);
 
 // Records AEAD request body key/IV for replay protection.
 // Returns false for replay or full tracking capacity; unexpired tuples are never
@@ -410,7 +438,7 @@ public:
         VMessRequest request;
     };
 
-    explicit ServerSession(std::string_view tag);
+    explicit ServerSession(std::string_view tag, VmessHotUserCache* hot_cache = nullptr);
 
     // Re-submit the same growing prefix until complete. RequiredHeaderBytes()
     // is the next structured boundary; zero with no request is terminal failure.
@@ -437,6 +465,7 @@ public:
         transport::AsyncStream& stream);
 private:
     std::string_view tag_;
+    VmessHotUserCache* hot_cache_ = nullptr;
     std::variant<Pending, Rejected, Accepted> state_;
     size_t required_header_bytes_ = kRequestHeaderPrefixSize;
     std::string_view header_failure_reason_;

@@ -1,14 +1,14 @@
-#include "proxy/inbound_admission.hpp"
-#include "proxy/handshake_errors.hpp"
+#include "../inbound_process.hpp"
+#include "../handshake_errors.hpp"
 #include "app/relay.hpp"
 #include "common/byte_reader.hpp"
 #include "common/scoped_cleanse.hpp"
 #include "common/awaitable_task_group.hpp"
 
-#include "proxy/anytls/anytls_codec.hpp"
+#include "anytls_codec.hpp"
 #include "common/bounded_stream_input.hpp"
 #include "proxy/anytls_padding.hpp"
-#include "proxy/uot/uot.hpp"
+#include "../uot/uot.hpp"
 #include "transport/async_write_gate.hpp"
 #include "app/stats.hpp"
 #include "common/session.hpp"
@@ -150,6 +150,7 @@ public:
                        std::chrono::seconds control_idle_timeout,
                        const AnyTlsPaddingScheme* padding_scheme)
         : stream_(std::move(stream))
+        , frame_reader_(*stream_)
         , dispatcher_(dispatcher)
         , policy_(policy)
         , environment_(environment)
@@ -359,6 +360,7 @@ private:
         }
         streams_ = std::move(streams);
         if (stream_) {
+            frame_reader_.Clear();
             stream_->CloseAbortive();
         }
     }
@@ -436,7 +438,7 @@ private:
     net::awaitable<PreparedSubstream> PrepareStream(
         AnyTLSSubStream& sub, std::chrono::steady_clock::time_point opened_at);
 
-    net::awaitable<common::ErrorCode> ProcessUdpSubstream(
+    net::awaitable<tl::expected<PreparedRequest, common::ErrorCode>> PrepareUdpSubstream(
         AnyTLSSubStream& sub,
         UotVersion uot_version,
         common::MultiBuffer pending,
@@ -451,6 +453,7 @@ private:
     net::awaitable<common::RelayResult> ReadFrames(common::AwaitableTaskGroup& tasks);
 
     std::unique_ptr<transport::AsyncStream> stream_;
+    AnyTlsFrameReader frame_reader_;
     routing::Dispatcher& dispatcher_;
     const routing::DispatchPolicy& policy_;
     const app::AdmissionEnvironment& environment_;
@@ -485,7 +488,8 @@ net::awaitable<void> AnyTLSSubStream::AsyncShutdownWrite() {
         throw transport::LinkError(result.error());
 }
 
-net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessUdpSubstream(
+net::awaitable<tl::expected<PreparedRequest, common::ErrorCode>>
+AnyTLSDemuxSession::PrepareUdpSubstream(
     AnyTLSSubStream& sub,
     UotVersion uot_version,
     common::MultiBuffer pending,
@@ -494,7 +498,7 @@ net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessUdpSubstream(
     {
         ScopedHandshakeDeadline guard(sub, opened_at + timeouts_.HandshakeTimeout());
         if (const auto arm_err = guard.Arm(io_context_); arm_err != common::ErrorCode::OK) {
-            co_return arm_err;
+            co_return tl::unexpected(arm_err);
         }
         common::ErrorCode phase_error = common::ErrorCode::OK;
         try {
@@ -510,31 +514,16 @@ net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessUdpSubstream(
         }
         if (const auto finished = guard.Finish(phase_error);
             finished != common::ErrorCode::OK) {
-            co_return finished;
+            co_return tl::unexpected(finished);
         }
     }
     // As for a byte stream: only datagrams sent before the client's FIN
     // justify dispatching an association it already closed.
     if (sub.IsClosed() && prepared->pending.empty() && prepared->initial_decoded.empty() &&
         !sub.HasQueuedInput()) {
-        co_return common::ErrorCode::CONNECTION_CLOSED;
+        co_return tl::unexpected(common::ErrorCode::CONNECTION_CLOSED);
     }
-
-    const bool is_connect = prepared->is_connect;
-    common::InitialPayload initial_payload(std::move(prepared->initial_decoded));
-    auto reader_destination = is_connect
-        ? prepared->destination : common::TargetAddress{};
-    BindInboundRequestTarget(sub.ctx, InboundRequestTarget{
-        common::Network::UDP, std::move(prepared->destination),
-        std::move(prepared->forwarded)});
-    UotPacketReader reader(sub, is_connect,
-        std::move(reader_destination), std::move(prepared->pending));
-    UotPacketWriter writer(sub, is_connect, sub.ctx.outbound.target);
-    routing::DispatchRequest request{transport::Link{&reader, &writer}, std::move(initial_payload)};
-    request.udp_addressing = is_connect ? routing::UdpAddressing::SingleLink : routing::UdpAddressing::PerPacket;
-    (void)co_await app::DispatchAuthenticatedInbound(
-        dispatcher_, io_context_, policy_, std::move(request), sub.ctx, environment_.stats, timeouts_);
-    co_return common::ErrorCode::OK;
+    co_return std::move(*prepared);
 }
 
 net::awaitable<AnyTLSDemuxSession::PreparedSubstream> AnyTLSDemuxSession::PrepareStream(
@@ -558,9 +547,9 @@ net::awaitable<AnyTLSDemuxSession::PreparedSubstream> AnyTLSDemuxSession::Prepar
             if (!parsed->target.IsValid() && !out.uot_version) {
                 phase_error = common::ErrorCode::PROTOCOL_INVALID_ADDRESS;
             } else {
-                proxy::BindInboundRequestTarget(
+                app::BindInboundRequestTarget(
                     sub.ctx,
-                    proxy::InboundRequestTarget{
+                    app::InboundRequestTarget{
                         out.uot_version ? common::Network::UDP : common::Network::TCP,
                         out.uot_version ? common::TargetAddress{} : std::move(parsed->target),
                         std::move(parsed->forwarded)});
@@ -588,10 +577,53 @@ net::awaitable<AnyTLSDemuxSession::PreparedSubstream> AnyTLSDemuxSession::Prepar
 net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessStream(
     AnyTLSSubStream& sub, std::chrono::steady_clock::time_point opened_at) {
     common::Context& ctx = sub.ctx;
-    // Held for the stream's lifetime; a refusal ends only this stream.
-    app::InboundSubstreamAdmission admission(environment_.stats);
-    if (auto pending = app::InboundSubstreamAdmission::Reserve(environment_, ctx);
-        pending && !admission.Hold(co_await std::move(*pending), ctx, environment_.stats)) {
+    std::optional<UotPacketReader> uot_reader;
+    std::optional<UotPacketWriter> uot_writer;
+    bool dispatched = false;
+    auto outcome = co_await app::DispatchAdmittedSubstream(
+        environment_, dispatcher_, io_context_, policy_, ctx,
+        environment_.stats, timeouts_,
+        [&]() -> net::awaitable<tl::expected<routing::DispatchRequest, common::ErrorCode>> {
+            auto prepared = co_await PrepareStream(sub, opened_at);
+            if (prepared.error != common::ErrorCode::OK) {
+                co_return tl::unexpected(prepared.error);
+            }
+            // A stream its client already closed is dispatched only to deliver
+            // the bytes sent before that FIN; with none it is simply released.
+            if (sub.IsClosed() && prepared.pending.empty() && !sub.HasQueuedInput()) {
+                co_return tl::unexpected(common::ErrorCode::CONNECTION_CLOSED);
+            }
+            if (prepared.uot_version) {
+                auto uot = co_await PrepareUdpSubstream(
+                    sub, *prepared.uot_version, std::move(prepared.pending), opened_at);
+                if (!uot) {
+                    co_return tl::unexpected(uot.error());
+                }
+                const bool is_connect = uot->is_connect;
+                common::InitialPayload initial_payload(std::move(uot->initial_decoded));
+                auto reader_destination = is_connect
+                    ? uot->destination : common::TargetAddress{};
+                app::BindInboundRequestTarget(ctx, app::InboundRequestTarget{
+                    common::Network::UDP, std::move(uot->destination),
+                    std::move(uot->forwarded)});
+                uot_reader.emplace(sub, is_connect,
+                    std::move(reader_destination), std::move(uot->pending));
+                uot_writer.emplace(sub, is_connect, ctx.outbound.target);
+                routing::DispatchRequest request{
+                    transport::Link{&*uot_reader, &*uot_writer},
+                    std::move(initial_payload)};
+                request.udp_addressing = is_connect
+                    ? routing::UdpAddressing::SingleLink
+                    : routing::UdpAddressing::PerPacket;
+                dispatched = true;
+                co_return std::move(request);
+            }
+            dispatched = true;
+            co_return routing::DispatchRequest{
+                transport::Link{&sub, &sub},
+                common::InitialPayload{std::move(prepared.pending)}};
+        });
+    if (!outcome) {
         if (session_version_ == SessionVersion::V2) {
             constexpr std::string_view message = "connection rejected";
             (void)co_await WriteFrameSerialized(kCmdSYNACK, sub.Sid(),
@@ -599,27 +631,7 @@ net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessStream(
         }
         co_return common::ErrorCode::BLOCKED;
     }
-    common::InitialPayload initial_payload;
-    {
-        auto prepared = co_await PrepareStream(sub, opened_at);
-        if (prepared.error != common::ErrorCode::OK) {
-            co_return prepared.error;
-        }
-        // A stream its client already closed is dispatched only to deliver
-        // the bytes sent before that FIN; with none it is simply released.
-        if (sub.IsClosed() && prepared.pending.empty() && !sub.HasQueuedInput()) {
-            co_return common::ErrorCode::CONNECTION_CLOSED;
-        }
-        if (prepared.uot_version) {
-            co_return co_await ProcessUdpSubstream(
-                sub, *prepared.uot_version, std::move(prepared.pending), opened_at);
-        }
-        initial_payload = common::InitialPayload{std::move(prepared.pending)};
-    }
-    (void)co_await app::DispatchAuthenticatedInbound(dispatcher_, io_context_, policy_,
-        routing::DispatchRequest{transport::Link{&sub, &sub}, std::move(initial_payload)},
-        ctx, environment_.stats, timeouts_);
-    co_return common::ErrorCode::OK;
+    co_return dispatched ? common::ErrorCode::OK : outcome->error;
 }
 
 net::awaitable<void> AnyTLSDemuxSession::RunStream(
@@ -677,7 +689,7 @@ net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadClientSettings(const
             bool update_padding = false;
             std::optional<common::ErrorCode> settings_error;
             {
-                auto text = co_await ReadFrameText(*stream_, header.length);
+                auto text = co_await frame_reader_.ReadText(header.length);
                 if (!text) {
                     result.error = proxy::ResolveHandshakeReadFailure(*stream_, text.error());
                     co_return result;
@@ -743,7 +755,7 @@ net::awaitable<common::RelayResult> AnyTLSDemuxSession::RejectOrRefuseClientStre
     if (!rejection.empty()) {
         co_return co_await RejectSession(rejection, common::ErrorCode::PROTOCOL_INVALID_COMMAND);
     }
-    proxy::LogInboundRequestRejected(session_ctx_, "concurrent stream limit");
+    app::LogInboundRequestRejected(session_ctx_, "concurrent stream limit");
     last_stream_id_ = sid; // A refused ID is retired, never reusable.
     environment_.stats.OnError();
     if (session_version_ == SessionVersion::V2) {
@@ -766,11 +778,21 @@ net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadFrames(common::Await
             ? proxy::ResolveHandshakeReadFailure(*stream_, error)
             : error;
     };
+    auto discard_payload = [&](uint16_t length) -> net::awaitable<tl::expected<void, common::ErrorCode>> {
+        if (frame_reader_.TryDiscardPayload(length)) {
+            co_return tl::expected<void, common::ErrorCode>{};
+        }
+        co_return co_await frame_reader_.DiscardPayload(length);
+    };
     while (!cancelled_) {
-        auto header = co_await ReadAnyTlsFrameHeader(*stream_);
+        std::optional<AnyTlsFrameHeader> header = frame_reader_.TryReadHeader();
         if (!header) {
-            result.error = resolve_handshake_error(header.error());
-            break;
+            auto awaited = co_await frame_reader_.ReadHeader();
+            if (!awaited) {
+                result.error = resolve_handshake_error(awaited.error());
+                break;
+            }
+            header.emplace(*awaited);
         }
 
         if (header->cmd == kCmdSettings) {
@@ -794,7 +816,7 @@ net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadFrames(common::Await
         }
         if (header->cmd == kCmdWaste) {
             if (header->length != 0) {
-                if (auto ok = co_await DiscardFramePayload(*stream_, header->length); !ok) {
+                if (auto ok = co_await discard_payload(header->length); !ok) {
                     result.error = resolve_handshake_error(ok.error());
                     break;
                 }
@@ -813,7 +835,7 @@ net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadFrames(common::Await
         if ((header->cmd != kCmdFIN && header->cmd != kCmdPSH) ||
             sid == 0 || sid > last_stream_id_) {
             if (header->length != 0) {
-                if (auto ok = co_await DiscardFramePayload(*stream_, header->length); !ok) {
+                if (auto ok = co_await discard_payload(header->length); !ok) {
                     result.error = ok.error();
                     break;
                 }
@@ -827,7 +849,7 @@ net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadFrames(common::Await
         const auto sub = FindStream(sid);
         if (!sub || header->cmd == kCmdFIN || sub->IsClosed()) {
             if (header->length != 0) {
-                if (auto ok = co_await DiscardFramePayload(*stream_, header->length); !ok) {
+                if (auto ok = co_await discard_payload(header->length); !ok) {
                     result.error = ok.error();
                     break;
                 }
@@ -838,7 +860,10 @@ net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadFrames(common::Await
             continue;
         }
 
-        auto payload = co_await ReadFramePayload(*stream_, header->length);
+        tl::expected<common::MultiBuffer, common::ErrorCode> payload;
+        if (!frame_reader_.TryReadPayload(header->length, payload)) {
+            payload = co_await frame_reader_.ReadPayload(header->length);
+        }
         if (!payload) {
             result.error = payload.error();
             break;
@@ -858,15 +883,24 @@ net::awaitable<tl::expected<void, common::ErrorCode>> ReadAuth(
 
     std::array<uint8_t, kAuthPrefixSize> auth{};
     common::ScopedCleanse cleanse_auth{auth};
-    auto read = co_await proxy::ReadHandshakeExact(
-        stream, auth, proxy::HandshakeProgress::NotStarted);
-    if (!read) co_return tl::unexpected(read.error());
+    if (auto read = co_await proxy::ReadHandshakeExact(
+            stream, auth, proxy::HandshakeProgress::NotStarted);
+        !read) {
+        co_return tl::unexpected(read.error());
+    }
     std::copy_n(auth.begin(), hash.size(), hash.begin());
-    const uint16_t padding = common::LoadU16BE(&auth[32]);
+    uint16_t remaining = common::LoadU16BE(&auth[32]);
     OPENSSL_cleanse(auth.data(), auth.size());
-    if (auto ok = co_await DiscardFramePayload(stream, padding); !ok) {
-        co_return tl::unexpected(
-            proxy::ResolveHandshakeReadFailure(stream, ok.error()));
+    std::array<uint8_t, 512> scratch{};
+    while (remaining > 0) {
+        const size_t chunk = std::min<size_t>(remaining, scratch.size());
+        if (auto ok = co_await proxy::ReadHandshakeExact(
+                stream, std::span<uint8_t>(scratch.data(), chunk),
+                proxy::HandshakeProgress::Started);
+            !ok) {
+            co_return tl::unexpected(ok.error());
+        }
+        remaining = static_cast<uint16_t>(remaining - chunk);
     }
     co_return tl::expected<void, common::ErrorCode>{};
 }
@@ -879,9 +913,9 @@ struct AnyTlsInboundSession final : InboundSessionDriver {
     AnyTlsInboundSession(const AnyTlsInboundSession&) = delete;
     AnyTlsInboundSession(AnyTlsInboundSession&&) = delete;
 
-    net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
+    net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
     Authenticate(transport::AsyncStream& stream,
-                 proxy::InboundAuthentication authentication,
+                 app::InboundAuthentication authentication,
                  proxy::InboundContext& context) {
         auto& ctx = context.session;
         control_idle_timeout = context.timeouts.IdleTimeout();
@@ -943,7 +977,9 @@ namespace {
     return req.settings ? std::get_if<::app::AnyTlsInboundSettings>(req.settings.get()) : nullptr;
 }
 
-const bool kInboundRegistered = [] {
+}  // namespace
+
+void RegisterAnyTlsInbound() {
     ::app::ProxyRegistration reg;
     reg.user_protocol = ::app::UserProtocol::AnyTls;
     reg.traits = {.mailbox_email_defaults_to_tag = true, .requires_tls = true};
@@ -996,7 +1032,5 @@ const bool kInboundRegistered = [] {
 
     ::app::RegisterProxy(
         ::common::kAnyTLS, std::move(reg));
-    return true;
-}();
-}  // namespace
+}
 }  // namespace proxy

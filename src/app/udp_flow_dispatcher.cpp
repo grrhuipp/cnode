@@ -1,6 +1,7 @@
-#include "app/udp_flow_dispatcher.hpp"
+#include "udp_flow_dispatcher.hpp"
 
 #include "app/default_dispatcher.hpp"
+#include "app/relay.hpp"
 #include "app/stats.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "common/hash.hpp"
@@ -746,6 +747,15 @@ net::awaitable<void> DispatchUdpFlows(
         result.error = common::ErrorCode::PROTOCOL_DECODE_FAILED;
         co_return;
     }
+    auto relay_idle_timeout = timeouts.IdleTimeout();
+    if (pressure_idle_timeout > 0) {
+        relay_idle_timeout = std::min(
+            relay_idle_timeout, std::chrono::seconds(pressure_idle_timeout));
+    }
+    PrepareOutboundLinkControl(parent_link.control, RelayConfig{
+        .idle_timeout = relay_idle_timeout,
+        .write_timeout = std::min(timeouts.WriteTimeout(), relay_idle_timeout),
+    });
 
     auto state = std::make_shared<UdpAssociationState>(
         parent_link, parent_context, stats, io_context, request.udp_addressing);
@@ -864,6 +874,8 @@ net::awaitable<void> DispatchUdpFlows(
         failure = std::current_exception();
     }
 
+    const bool parent_timed_out = failure && ConsumeLinkTimeout(parent_link.control);
+
     // Children borrow this frame's dispatcher, policy, stats and timeouts.
     // A cancelled parent would otherwise throw at the join's co_await and
     // return while children still run, so the join must not observe it.
@@ -871,8 +883,10 @@ net::awaitable<void> DispatchUdpFlows(
     co_await net::this_coro::throw_if_cancelled(false);
     try {
         if (failure) {
-            state->CloseAll(transport::ClassifyFailure(
-                failure, common::ErrorCode::SOCKET_READ_FAILED));
+            state->CloseAll(parent_timed_out
+                ? common::ErrorCode::RELAY_TIMEOUT
+                : transport::ClassifyFailure(
+                      failure, common::ErrorCode::SOCKET_READ_FAILED));
             co_await children.AsyncJoin();
         } else {
             state->FinishInputs();
@@ -884,6 +898,12 @@ net::awaitable<void> DispatchUdpFlows(
     co_await net::this_coro::throw_if_cancelled(previous_throw_setting);
     state->Deactivate();
 
+    if (parent_timed_out) {
+        CloseLinkAbortive(parent_link.control);
+        result = state->Aggregate();
+        result.error = common::ErrorCode::RELAY_TIMEOUT;
+        co_return;
+    }
     if (failure) std::rethrow_exception(failure);
     result = state->Aggregate();
     result.error = cancellation_reason != common::ErrorCode::OK

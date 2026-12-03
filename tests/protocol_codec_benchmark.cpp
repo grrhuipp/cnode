@@ -89,7 +89,6 @@ public:
     void ShutdownWrite() override {}
     void Close() override { pending_.clear(); }
     void Cancel() noexcept override {}
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return true; }
 
     common::MultiBuffer& Pending() noexcept { return pending_; }
@@ -293,13 +292,14 @@ TEST(ProtocolCodecBenchmark, AnyTlsFrameBatchAndPadding) {
         io.run();
         Require(write_fut.get().has_value(), "AnyTLS frame write failed");
 
-        auto hdr_fut = net::co_spawn(io, proxy::ReadAnyTlsFrameHeader(loop), net::use_future);
+        proxy::AnyTlsFrameReader frame_reader(loop);
+        auto hdr_fut = net::co_spawn(io, frame_reader.ReadHeader(), net::use_future);
         io.restart();
         io.run();
         const auto hdr = hdr_fut.get();
         Require(hdr.has_value() && hdr->length == payload.size(), "AnyTLS frame header mismatch");
 
-        auto body_fut = net::co_spawn(io, proxy::ReadFramePayload(loop, hdr->length), net::use_future);
+        auto body_fut = net::co_spawn(io, frame_reader.ReadPayload(hdr->length), net::use_future);
         io.restart();
         io.run();
         const auto body = body_fut.get();

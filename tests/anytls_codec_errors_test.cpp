@@ -62,11 +62,22 @@ public:
             } else transferred += buffer.size();
         }
     }
-    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override { co_return common::MultiBuffer{}; }
+    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
+        if (fault != Fault::None && transferred >= threshold) co_await Fail();
+        const size_t count = fault == Fault::None
+            ? std::min<size_t>(common::Buffer::kSize, eof_after - transferred)
+            : std::min<size_t>(common::Buffer::kSize, threshold - transferred);
+        if (count == 0) co_return common::MultiBuffer{};
+        common::BufferGuard block{common::Buffer::New(count)};
+        if (!block) throw std::bad_alloc();
+        std::memset(block->Tail().data(), 0, count);
+        block->Produce(count);
+        transferred += count;
+        co_return common::MultiBuffer{std::move(block)};
+    }
     void ShutdownWrite() override {}
     void Cancel() noexcept override { NotifyCancellation(); }
     void Close() override { closed = true; }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return !closed; }
 };
 
@@ -92,11 +103,12 @@ net::awaitable<common::ErrorCode> Invoke(Stream& stream, int operation) {
     const std::array<uint8_t, 9> bytes{1, 2, 3, 4, 5, 6, 7, 8, 9};
     std::array<net::const_buffer, 9> buffers;
     for (size_t i = 0; i < buffers.size(); ++i) buffers[i] = net::buffer(bytes.data() + i, 1);
+    proxy::AnyTlsFrameReader reader(stream);
     switch (operation) {
-        case 0: co_return Result(co_await proxy::ReadAnyTlsFrameHeader(stream));
-        case 1: co_return Result(co_await proxy::ReadFrameText(stream, 19));
-        case 2: co_return Result(co_await proxy::DiscardFramePayload(stream, 9000));
-        case 3: co_return Result(co_await proxy::ReadFramePayload(stream, 9000));
+        case 0: co_return Result(co_await reader.ReadHeader());
+        case 1: co_return Result(co_await reader.ReadText(19));
+        case 2: co_return Result(co_await reader.DiscardPayload(9000));
+        case 3: co_return Result(co_await reader.ReadPayload(9000));
         case 4: co_return Result(co_await proxy::WriteAll(stream, bytes));
         case 5: co_return Result(co_await proxy::WriteFrame(stream, 2, 1, bytes));
         case 6: {
@@ -255,7 +267,8 @@ TEST(AnytlsCodecErrors, HandshakeEofDistinguishesCloseFromTruncation) {
         common::ErrorCode result = common::ErrorCode::INTERNAL;
         std::exception_ptr failure;
         bool has_header = true;
-        net::co_spawn(io, proxy::ReadAnyTlsFrameHeader(stream),
+        proxy::AnyTlsFrameReader reader(stream);
+        net::co_spawn(io, reader.ReadHeader(),
             [&](std::exception_ptr error, tl::expected<proxy::AnyTlsFrameHeader, common::ErrorCode> header) {
                 failure = error;
                 has_header = header.has_value();
@@ -285,7 +298,6 @@ TEST(AnytlsCodecErrors, LargeMultiBufferSplitsIntoMaxPayloadFrames) {
         void ShutdownWrite() override {}
         void Cancel() noexcept override { NotifyCancellation(); }
         void Close() override {}
-        int NativeHandle() const override { return -1; }
         bool IsOpen() const override { return true; }
     };
 

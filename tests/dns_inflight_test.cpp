@@ -386,7 +386,7 @@ TEST_P(DnsWorkerCapacity, FullMailboxRejectsRequestsAndCancellationReturnsSlot) 
                         watchdog.cancel();
                     });
             } else {
-                net::co_spawn(main_context, worker.Resolve("192.0.2.4"),
+                net::co_spawn(main_context, worker.Resolve("overflow.example"),
                     [&](std::exception_ptr error, DnsResult result) {
                         failure = error;
                         rejected = result.error == ::common::ErrorCode::RESOURCE_EXHAUSTED;
@@ -408,14 +408,184 @@ TEST_P(DnsWorkerCapacity, FullMailboxRejectsRequestsAndCancellationReturnsSlot) 
                 recovered = !error;
             });
     } else {
-        net::co_spawn(main_context, worker.Resolve("192.0.2.4"),
+        auto reply_nxdomain = [&](auto& self) -> void {
+            sink.async_receive_from(net::buffer(query), sender,
+                [&](const ::IoErrorCode& error, size_t bytes) {
+                    if (error || bytes < 12) return;
+                    auto reply = query;
+                    reply[2] = 0x81;
+                    reply[3] = 0x83;
+                    ::IoErrorCode ignored;
+                    sink.send_to(net::buffer(reply.data(), bytes), sender, 0, ignored);
+                    self(self);
+                });
+        };
+        reply_nxdomain(reply_nxdomain);
+        net::co_spawn(main_context, worker.Resolve("recovered.example"),
             [&](std::exception_ptr error, DnsResult result) {
-                recovered = !error && result.Ok();
+                recovered = !error && result.error == ::common::ErrorCode::DNS_NO_RECORD;
+                sink.cancel();
             });
     }
     main_context.run();
     JoinService(main_context, worker);
     EXPECT_TRUE(recovered) << "cancellation must release the DNS mailbox slot";
+}
+
+TEST(DnsWorker, FastPathLiteralInvalidAndCachedDomainsBypassFullMailbox) {
+    net::io_context main_context;
+    net::ip::udp::socket sink(main_context, {net::ip::address_v4::loopback(), 0});
+    ::app::DnsConfig config;
+    config.servers = {sink.local_endpoint()};
+    config.timeout_sec = 2;
+    config.min_ttl = 30;
+    config.max_ttl = 60;
+    ::app::DNSWorker worker(main_context, config, 1);
+
+    // Prime one positive domain into cache and thread-local L1.
+    std::array<uint8_t, 512> query{};
+    net::ip::udp::endpoint sender;
+    size_t primed_packets = 0;
+    auto prime_reply = [&](auto& self) -> void {
+        sink.async_receive_from(net::buffer(query), sender,
+            [&](const ::IoErrorCode& error, size_t bytes) {
+                if (error || bytes < 17 || primed_packets >= 2) return;
+                ++primed_packets;
+                size_t qend = 12;
+                while (qend < bytes && query[qend] != 0) qend += 1 + query[qend];
+                if (qend + 5 > bytes) return;
+                const bool is_aaaa = query[qend + 2] == 28;
+                std::vector<uint8_t> reply(query.begin(), query.begin() + qend + 5);
+                reply[2] = 0x81;
+                reply[3] = 0x80;
+                reply[6] = 0;
+                reply[7] = is_aaaa ? 0 : 1;
+                reply[8] = reply[9] = reply[10] = reply[11] = 0;
+                if (!is_aaaa) {
+                    const std::array<uint8_t, 16> rr{
+                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 88};
+                    reply.insert(reply.end(), rr.begin(), rr.end());
+                }
+                ::IoErrorCode ignored;
+                sink.send_to(net::buffer(reply), sender, 0, ignored);
+                if (primed_packets < 2) self(self);
+            });
+    };
+    prime_reply(prime_reply);
+
+    DnsResult primed_result;
+    net::co_spawn(main_context, worker.Resolve("warm.example"),
+        [&](std::exception_ptr error, DnsResult result) {
+            ASSERT_FALSE(error);
+            primed_result = std::move(result);
+        });
+    main_context.run();
+    ASSERT_TRUE(primed_result.Ok());
+    ASSERT_EQ(primed_result.addresses.front(), net::ip::make_address("192.0.2.88"));
+
+    // Hold the single mailbox slot with a stalled upstream query, then verify
+    // IP literals, invalid names, and L1 positive cache hits succeed with zero
+    // mailbox slots while a cold domain is rejected with RESOURCE_EXHAUSTED.
+    main_context.restart();
+    net::cancellation_signal cancel;
+    bool stalled_done = false;
+    DnsResult v4_literal, v6_literal, invalid_host, warm_hit, cold_miss;
+    net::co_spawn(main_context, worker.Resolve("stalled.example"),
+        net::bind_cancellation_slot(cancel.slot(),
+            [&](std::exception_ptr, DnsResult) { stalled_done = true; }));
+    sink.async_receive_from(net::buffer(query), sender,
+        [&](const ::IoErrorCode& error, size_t) {
+            if (error) return;
+            auto check_all = [&]() -> net::awaitable<void> {
+                v4_literal = co_await worker.Resolve("192.0.2.4");
+                v6_literal = co_await worker.Resolve("2001:db8::4");
+                invalid_host = co_await worker.Resolve("invalid..example");
+                warm_hit = co_await worker.Resolve("WARM.EXAMPLE.");
+                cold_miss = co_await worker.Resolve("cold.example");
+                cancel.emit(net::cancellation_type::terminal);
+            };
+            net::co_spawn(main_context, check_all(), net::detached);
+        });
+    main_context.run();
+    EXPECT_TRUE(stalled_done);
+    EXPECT_TRUE(v4_literal.Ok());
+    EXPECT_EQ(v4_literal.addresses, (std::vector<net::ip::address>{net::ip::make_address("192.0.2.4")}));
+    EXPECT_TRUE(v6_literal.Ok());
+    EXPECT_EQ(v6_literal.addresses, (std::vector<net::ip::address>{net::ip::make_address("2001:db8::4")}));
+    EXPECT_EQ(invalid_host.error, ::common::ErrorCode::INVALID_ARGUMENT);
+    EXPECT_TRUE(warm_hit.Ok());
+    EXPECT_TRUE(warm_hit.from_cache);
+    EXPECT_EQ(warm_hit.addresses, (std::vector<net::ip::address>{net::ip::make_address("192.0.2.88")}));
+    EXPECT_EQ(cold_miss.error, ::common::ErrorCode::RESOURCE_EXHAUSTED);
+
+    main_context.restart();
+    ::app::DnsCacheStats stats{};
+    net::co_spawn(main_context, worker.GetCacheStats(),
+        [&](std::exception_ptr error, ::app::DnsCacheStats value) {
+            ASSERT_FALSE(error);
+            stats = value;
+        });
+    main_context.run();
+    EXPECT_EQ(stats.hits, 1u);
+    JoinService(main_context, worker);
+}
+
+TEST(DnsWorker, ThreadLocalL1CacheIsolatesDistinctWorkerInstances) {
+    net::io_context io;
+    auto serve_two = [](net::ip::udp::socket& sock, uint8_t last_octet) -> net::awaitable<void> {
+        std::array<uint8_t, 512> buf{};
+        net::ip::udp::endpoint peer;
+        for (int i = 0; i < 2; ++i) {
+            const size_t n = co_await sock.async_receive_from(
+                net::buffer(buf), peer, net::use_awaitable);
+            if (n < 17) continue;
+            size_t qend = 12;
+            while (qend < n && buf[qend] != 0) qend += 1 + buf[qend];
+            if (qend + 5 > n) continue;
+            const bool is_aaaa = buf[qend + 2] == 28;
+            std::vector<uint8_t> reply(buf.begin(), buf.begin() + qend + 5);
+            reply[2] = 0x81;
+            reply[3] = 0x80;
+            reply[6] = 0;
+            reply[7] = is_aaaa ? 0 : 1;
+            reply[8] = reply[9] = reply[10] = reply[11] = 0;
+            if (!is_aaaa) {
+                const std::array<uint8_t, 16> rr{
+                    0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, last_octet};
+                reply.insert(reply.end(), rr.begin(), rr.end());
+            }
+            co_await sock.async_send_to(net::buffer(reply), peer, net::use_awaitable);
+        }
+    };
+
+    {
+        net::ip::udp::socket sock1(io, {net::ip::address_v4::loopback(), 0});
+        ::app::DnsConfig cfg1{.servers = {sock1.local_endpoint()}, .min_ttl = 60, .max_ttl = 60};
+        ::app::DNSWorker worker1(io, cfg1, 8);
+        net::co_spawn(io, serve_two(sock1, 11), net::detached);
+        DnsResult r1;
+        net::co_spawn(io, worker1.Resolve("isolated.example"),
+            [&](std::exception_ptr e, DnsResult r) { ASSERT_FALSE(e); r1 = std::move(r); });
+        io.run();
+        ASSERT_TRUE(r1.Ok());
+        EXPECT_EQ(r1.addresses.front(), net::ip::make_address("192.0.2.11"));
+        JoinService(io, worker1);
+    }
+    {
+        io.restart();
+        net::ip::udp::socket sock2(io, {net::ip::address_v4::loopback(), 0});
+        ::app::DnsConfig cfg2{.servers = {sock2.local_endpoint()}, .min_ttl = 60, .max_ttl = 60};
+        ::app::DNSWorker worker2(io, cfg2, 8);
+        net::co_spawn(io, serve_two(sock2, 22), net::detached);
+        DnsResult r2;
+        net::co_spawn(io, worker2.Resolve("isolated.example"),
+            [&](std::exception_ptr e, DnsResult r) { ASSERT_FALSE(e); r2 = std::move(r); });
+        io.run();
+        ASSERT_TRUE(r2.Ok());
+        EXPECT_FALSE(r2.from_cache);
+        EXPECT_EQ(r2.addresses.front(), net::ip::make_address("192.0.2.22"));
+        JoinService(io, worker2);
+    }
 }
 
 TEST(DnsInflight, StopJoinsLeaderAndSubscribersBeforeDestruction) {

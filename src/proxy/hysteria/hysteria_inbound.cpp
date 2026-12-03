@@ -1,5 +1,5 @@
-#include "proxy/inbound_admission.hpp"
-#include "proxy/handshake_errors.hpp"
+#include "../inbound_process.hpp"
+#include "../handshake_errors.hpp"
 #include "transport/hysteria_wire.hpp"
 #include "transport/quic_listener.hpp"
 #include "app/inbound_handler.hpp"
@@ -84,7 +84,7 @@ CompleteHysteriaTcpHandshake(
         }
         const std::string_view reason = target.error() == transport::ProtocolError::Incomplete
             ? "request header too large" : "invalid request header";
-        LogInboundRequestRejected(ctx, reason);
+        app::LogInboundRequestRejected(ctx, reason);
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
 
@@ -103,8 +103,8 @@ CompleteHysteriaTcpHandshake(
         co_return tl::unexpected(ClassifyHandshakeWriteException(stream, error));
     }
 
-    BindInboundRequestTarget(
-        ctx, InboundRequestTarget{common::Network::TCP, std::move(decoded_target)});
+    app::BindInboundRequestTarget(
+        ctx, app::InboundRequestTarget{common::Network::TCP, std::move(decoded_target)});
     stream.ClearPhaseDeadline();
     co_return common::InitialPayload(std::move(received));
 }
@@ -195,13 +195,21 @@ app::ProxyRegistration Registration() {
     registration.user_protocol = app::UserProtocol::Hysteria;
     registration.datagram_transport = app::DatagramTransport::Quic;
     registration.traits = {.mailbox_email_defaults_to_tag = true, .requires_tls = true};
-    registration.create_quic_listener = &transport::CreateHysteriaListener;
+    registration.create_quic_listener = +[](uint32_t worker_id,
+                                            uint32_t worker_count,
+                                            net::io_context& io,
+                                            app::DatagramSessionEnvironment environment) {
+        return transport::CreateHysteriaListener(
+            worker_id, worker_count, io, app::MakeQuicCarrierHost(std::move(environment)));
+    };
     registration.create_tcp_handler = &CreateInbound;
     registration.build_users = &BuildUsers;
     return registration;
 }
 
-const bool kHysteriaRegistered = [] {
+}  // namespace
+
+void RegisterHysteriaInbounds() {
     auto v1 = Registration();
     v1.tcp_listener = app::TcpListenerMode::None;
     v1.prepare_settings = [](std::string_view, const infra::InboundProtocolSettings& config,
@@ -217,8 +225,6 @@ const bool kHysteriaRegistered = [] {
         return PrepareSettings(transport::HysteriaVersion::V2, config, stream_settings);
     };
     app::RegisterProxy(common::kHysteria2, std::move(v2));
-    return true;
-}();
+}
 
-}  // namespace
 }  // namespace proxy

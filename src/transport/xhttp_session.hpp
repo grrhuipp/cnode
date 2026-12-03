@@ -1,10 +1,11 @@
 #pragma once
 
 #include "common/allocator.hpp"
+#include "common/hash.hpp"
 #include "common/multi_buffer.hpp"
 #include "transport/async_stream.hpp"
 #include "transport/transport_stack.hpp"
-#include "transport/xhttp_upload_relay.hpp"
+#include "xhttp_upload_relay.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +17,7 @@
 #include <map>
 #include <string>
 
-#include "transport/http2_session.hpp"
+#include "http2_session.hpp"
 namespace transport {
 
 struct XHttpPacketSessionKeyRef {
@@ -38,10 +39,9 @@ struct XHttpPacketSessionKeyHash {
 
     [[nodiscard]] size_t operator()(
         XHttpPacketSessionKeyRef key) const noexcept {
-        const size_t session_hash = std::hash<std::string_view>{}(key.session_id);
-        const size_t namespace_hash = std::hash<std::string_view>{}(key.session_namespace);
-        return namespace_hash ^
-            (session_hash + size_t{0x9e3779b9} + (namespace_hash << 6) + (namespace_hash >> 2));
+        const uint64_t session_hash = common::ProcessSipHash24(key.session_id);
+        const uint64_t namespace_hash = common::ProcessSipHash24(key.session_namespace);
+        return static_cast<size_t>(common::Mix64(namespace_hash) ^ session_hash);
     }
 };
 
@@ -421,7 +421,7 @@ enum class XHttpSessionAccess : uint8_t {
 // Workers. Null when the tables are full or another Worker already owns a
 // live session of this id.
 [[nodiscard]] net::awaitable<std::shared_ptr<XHttpPacketUpSession>> OpenXHttpDownlinkSession(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::string_view session_namespace,
     std::string_view session_id);
@@ -450,7 +450,7 @@ struct XHttpUploadTarget {
 // upload reaching the directory before its downlink waits for the downlink's
 // Worker to claim the session, until `cancellation` fires.
 [[nodiscard]] net::awaitable<XHttpUploadTarget> ResolveXHttpUploadTarget(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::string_view session_namespace,
     std::string_view session_id,
@@ -534,7 +534,7 @@ struct XHttpRefererScratch {
     XHttpClientRequestKind kind,
     XHttpRefererScratch& referer_scratch);
 [[nodiscard]] net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> stream,
     const XHttpConfig& xhttp_cfg,

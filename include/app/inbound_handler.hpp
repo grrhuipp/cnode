@@ -34,6 +34,7 @@ struct InboundTransportMetadata;
 class InboundMessageChannel;
 class InboundTransportStreamHandler;
 class AsyncStream;
+class QuicCarrierHost;
 class QuicListener;
 
 }  // namespace transport
@@ -212,6 +213,9 @@ void RegisterProxy(std::string_view protocol, ProxyRegistration registration);
 [[nodiscard]] std::unique_ptr<transport::QuicListener> NewQuicListener(
     std::string_view protocol, uint32_t worker_id, uint32_t worker_count,
     net::io_context& io, app::DatagramSessionEnvironment environment);
+
+[[nodiscard]] std::shared_ptr<const transport::QuicCarrierHost> MakeQuicCarrierHost(
+    DatagramSessionEnvironment environment);
 
 [[nodiscard]] std::optional<BuildRequest> PrepareBuildRequest(
     std::string_view protocol,

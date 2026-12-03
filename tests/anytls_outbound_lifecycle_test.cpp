@@ -303,10 +303,10 @@ public:
         const auto count = std::min(output.size(), wire_->input.size() - wire_->offset);
         std::memcpy(output.data(), wire_->input.data() + wire_->offset, count);
         wire_->offset += count;
-        if (wire_->fail_on_header && count == 7) {
+        if (wire_->fail_on_header && count >= 7) {
             wire_->fail_on_header = false;
             // Fail the production codec's next coroutine/string allocation,
-            // after ReadFrameHeader has successfully returned this header.
+            // after ReadHeader has buffered this header.
             ArmNextAllocationFailure();
         }
         co_return count;
@@ -385,6 +385,10 @@ public:
                     }
                     co_await net::post(net::use_awaitable);
                 }
+                if (wire_->queue && wire_->queue->mode == 5 && !wire_->queue->snapshot) {
+                    wire_->queue->queued_blocks = BufferCount() ? BufferCount() - 1 : 0;
+                    wire_->queue->snapshot = true;
+                }
             }
             if (wire_->queue && wire_->queue->mode == 6) {
                 wire_->open_gate.expires_at(net::steady_timer::time_point::max());
@@ -393,11 +397,46 @@ public:
         }
         co_return;
     }
-    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override { co_return common::MultiBuffer{}; }
+    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
+        while (wire_->offset == wire_->input.size() && !wire_->closed && !wire_->read_eof) {
+            if (wire_->queue && wire_->responded && !wire_->queue->snapshot) {
+                wire_->queue->queued_blocks = BufferCount();
+                wire_->queue->snapshot = true;
+            }
+            wire_->wake.expires_at(net::steady_timer::time_point::max());
+            ++wire_->active_reads;
+            const auto [error] = co_await wire_->wake.async_wait(net::as_tuple(net::use_awaitable));
+            if (wire_->closed) {
+                co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
+                net::steady_timer cleanup(co_await net::this_coro::executor, 20ms);
+                co_await cleanup.async_wait(net::use_awaitable);
+                wire_->cleanup_completed = true;
+            }
+            --wire_->active_reads;
+            if (error && wire_->offset == wire_->input.size() && !wire_->closed) throw IoSystemError(error);
+        }
+        if (wire_->closed || (wire_->read_eof && wire_->offset == wire_->input.size())) {
+            co_return common::MultiBuffer{};
+        }
+        if (wire_->io_fault_mode == 1 && wire_->responded) {
+            co_await net::post(net::use_awaitable);
+            wire_->RaiseIoFault();
+        }
+        const auto avail = std::min<size_t>(common::Buffer::kSize, wire_->input.size() - wire_->offset);
+        common::BufferGuard block{common::Buffer::New(avail)};
+        if (!block) throw std::bad_alloc();
+        std::memcpy(block->Tail().data(), wire_->input.data() + wire_->offset, avail);
+        block->Produce(avail);
+        wire_->offset += avail;
+        if (wire_->fail_on_header && avail >= 7) {
+            wire_->fail_on_header = false;
+            ArmNextAllocationFailure();
+        }
+        co_return common::MultiBuffer{std::move(block)};
+    }
     void ShutdownWrite() override {}
     void Cancel() noexcept override { NotifyCancellation(); wire_->wake.cancel(); }
     void Close() override { wire_->closed = true; NotifyClosed(); wire_->wake.cancel(); }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return !wire_->closed; }
 private:
     std::shared_ptr<Wire> wire_;

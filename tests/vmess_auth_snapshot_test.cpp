@@ -94,4 +94,34 @@ TEST_F(VmessSnapshot, WorkerShutdownPreservesSessionLeaseButRejectsNewAuthentica
     EXPECT_EQ(credential->profile.user_id, 1);
     EXPECT_FALSE(::proxy::FindByAuthIDForTag(tag, auth.data(), &timestamp));
 }
+
+TEST_F(VmessSnapshot, PerInboundHotCachesRetainHitsAcrossDistinctTagRevisions) {
+    auto other = user;
+    other.auth_key.fill(0x3b);
+    other.profile.user_id = 9;
+    Commit(UserStore::PrepareUsers(other_tag, UserSet{PreparedVmessUsers{other}}));
+    Commit(UserStore::PrepareUsers(other_tag, UserSet{PreparedVmessUsers{other}}));
+    ASSERT_NE(UserStore::VmessUsers(tag).revision, UserStore::VmessUsers(other_tag).revision);
+
+    std::array<uint8_t, 16> other_auth{};
+    ::proxy::GenerateAuthID(::proxy::ExpandAuthIDEncryptKey(other.auth_key), now, other_auth.data());
+
+    ::proxy::VmessHotUserCache first_cache;
+    ::proxy::VmessHotUserCache second_cache;
+    ASSERT_TRUE(::proxy::FindByAuthIDForTag(tag, auth.data(), &timestamp, &first_cache));
+    ASSERT_TRUE(::proxy::FindByAuthIDForTag(other_tag, other_auth.data(), &timestamp, &second_cache));
+    EXPECT_EQ(first_cache.cache_hits, 0u);
+    EXPECT_EQ(second_cache.cache_hits, 0u);
+
+    for (uint64_t round = 1; round <= 4; ++round) {
+        const auto first = ::proxy::FindByAuthIDForTag(tag, auth.data(), &timestamp, &first_cache);
+        const auto second = ::proxy::FindByAuthIDForTag(other_tag, other_auth.data(), &timestamp, &second_cache);
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(second);
+        EXPECT_EQ(first->profile.user_id, 1);
+        EXPECT_EQ(second->profile.user_id, 9);
+        EXPECT_EQ(first_cache.cache_hits, round);
+        EXPECT_EQ(second_cache.cache_hits, round);
+    }
+}
 }  // namespace

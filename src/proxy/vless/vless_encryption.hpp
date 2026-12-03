@@ -4,9 +4,9 @@
 #include "common/multi_buffer.hpp"
 #include "common/error.hpp"
 #include "transport/link.hpp"
-#include "proxy/buffered_stream_reader.hpp"
-#include "proxy/aead.hpp"
-#include "proxy/expiring_keyed_map.hpp"
+#include "transport/buffered_stream_reader.hpp"
+#include "common/aead.hpp"
+#include "common/expiring_keyed_map.hpp"
 #include "proxy/vless_config.hpp"
 #include <tl/expected.hpp>
 
@@ -209,7 +209,7 @@ public:
 private:
     VlessEncryptionNonce nonce_{};
     VlessEncryptionAeadCipher cipher_ = VlessEncryptionAeadCipher::Aes256Gcm;
-    proxy::AeadContext aead_;
+    common::AeadContext aead_;
 };
 
 [[nodiscard]] std::optional<size_t> SealVlessEncryptionRecord(
@@ -496,7 +496,7 @@ private:
     [[nodiscard]] VlessEncryptionAead& KeyDeferredRead(
         const VlessEncryptionDeferredRead& deferred);
 
-    proxy::BufferedStreamReader src_;
+    transport::BufferedStreamReader src_;
     VlessEncryptionReadKeys keys_;
     VlessEncryptionUnitedKey united_key_;
     std::optional<VlessEncryptionHeaderXor> header_xor_;
@@ -581,12 +581,12 @@ using VlessEncryptionHandshakeResult =
 // `plain_reader` borrows `reader` and both borrow the raw endpoints, so the
 // owner is address-stable and must outlive every borrowed raw endpoint use.
 struct VlessActiveIo {
-    proxy::BufferedStreamReader* reader = nullptr;
+    transport::BufferedStreamReader* reader = nullptr;
     transport::MultiBufferWriter* writer = nullptr;
 };
 
 struct VlessEncryptedIo {
-    VlessEncryptedIo(proxy::BufferedStreamReader& raw_reader,
+    VlessEncryptedIo(transport::BufferedStreamReader& raw_reader,
                      transport::MultiBufferWriter& raw_writer,
                      VlessEncryptionRuntime runtime);
 
@@ -597,7 +597,7 @@ struct VlessEncryptedIo {
 
     VlessEncryptionReader reader;
     VlessEncryptionWriter writer;
-    proxy::BufferedStreamReader plain_reader;
+    transport::BufferedStreamReader plain_reader;
 };
 
 struct VlessEncryptionClientTicketCache {
@@ -656,11 +656,11 @@ private:
     struct Session {
         VlessEncryptionPfsKey pfs_key;
         std::optional<std::array<uint8_t, 16>> identity;
-        std::unordered_set<NfsKeyDigest, proxy::SecretKeyedHash, proxy::TimingSafeEqual>
+        std::unordered_set<NfsKeyDigest, common::SecretKeyedHash, common::TimingSafeEqual>
             seen_nfs_keys;
     };
 
-    using SessionMap = proxy::ExpiringKeyedMap<kVlessEncryptionTicketSize, Session,
+    using SessionMap = common::ExpiringKeyedMap<kVlessEncryptionTicketSize, Session,
         std::chrono::steady_clock::time_point>;
 
     void Prune(std::chrono::steady_clock::time_point now);
@@ -672,7 +672,7 @@ private:
 
 [[nodiscard]] net::awaitable<VlessEncryptionHandshakeResult>
 RunVlessEncryptionClientHandshake(
-    proxy::BufferedStreamReader& raw_reader,
+    transport::BufferedStreamReader& raw_reader,
     transport::MultiBufferWriter& raw_writer,
     const VlessEncryptionConfig& config,
     VlessEncryptionClientTicketCache* ticket_cache,
@@ -681,7 +681,7 @@ RunVlessEncryptionClientHandshake(
 [[nodiscard]] net::awaitable<VlessEncryptionHandshakeResult>
 RunVlessEncryptionServerHandshake(
     app::GroupCoordinator& coordinator,
-    proxy::BufferedStreamReader& raw_reader,
+    transport::BufferedStreamReader& raw_reader,
     transport::MultiBufferWriter& raw_writer,
     const std::shared_ptr<const VlessEncryptionConfig>& config,
     std::string_view inbound_tag,

@@ -1,11 +1,11 @@
-#include "proxy/shadowsocks/ss_inbound.hpp"
-#include "proxy/shadowsocks/ss_salt_pool.hpp"
-#include "proxy/handshake_errors.hpp"
+#include "ss_inbound.hpp"
+#include "ss_salt_pool.hpp"
+#include "../handshake_errors.hpp"
 #include "common/scoped_cleanse.hpp"
-#include "proxy/inbound_admission.hpp"
+#include "../inbound_process.hpp"
 #include "transport/async_stream.hpp"
 #include "common/address_codec.hpp"
-#include "proxy/uot/uot.hpp"
+#include "../uot/uot.hpp"
 #include "routing/dispatcher.hpp"
 #include "app/inbound_handler.hpp"
 #include "infra/config_types.hpp"
@@ -74,10 +74,11 @@ struct Ss2022RequestHeader {
 void AuthenticateSs2022Header(
     const app::UserStore::ShadowsocksUsersView& users,
     const SsCipherInfo& cipher_info, ReadTCPSessionResult& result,
-    Ss2022RequestHeader& header, SsAeadCipher& read_cipher, size_t& last_matched_index) {
+    Ss2022RequestHeader& header, SsAeadCipher& read_cipher,
+    SsMatchedUserHint& matched_user) {
     const bool use_identity = Is2022AesCipher(cipher_info.type) &&
         users[users.size() - 1].identity_key.size >= cipher_info.key_size;
-    const size_t hint = last_matched_index;
+    const size_t hint = matched_user.IndexFor(users);
 
     auto try_user = [&](size_t index) -> bool {
         const auto& user = users[index];
@@ -91,7 +92,7 @@ void AuthenticateSs2022Header(
             return false;
         }
         result.user = users.Share(user);
-        last_matched_index = index;
+        matched_user.Record(users, index);
         return true;
     };
 
@@ -182,7 +183,7 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
     transport::AsyncStream& stream,
     const SsCipherInfo& cipher_info,
     std::string_view tag,
-    size_t& last_matched_index) {
+    SsMatchedUserHint& matched_user) {
     try {
     const size_t salt_size = cipher_info.salt_size;
     const size_t key_size = cipher_info.key_size;
@@ -219,7 +220,7 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
 
     SsAeadCipher read_cipher(cipher_info.type);
     common::ScopedCleanse cleanse_req_fixed{header.plain};
-    AuthenticateSs2022Header(users, cipher_info, result, header, read_cipher, last_matched_index);
+    AuthenticateSs2022Header(users, cipher_info, result, header, read_cipher, matched_user);
 
     if (!result.user) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_AUTH_FAILED);
@@ -257,7 +258,7 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
     transport::AsyncStream& stream,
     const SsCipherInfo& cipher_info,
     std::string_view tag,
-    size_t& last_matched_index) {
+    SsMatchedUserHint& matched_user) {
     try {
     const size_t salt_size = cipher_info.salt_size;
     const size_t key_size = cipher_info.key_size;
@@ -301,7 +302,7 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
         return read_cipher.Decrypt(nonce0.data(), enc_len.data(), enc_len.size(), len_plain);
     };
 
-    const size_t hint = last_matched_index;
+    const size_t hint = matched_user.IndexFor(users);
     if (hint < users.size() && try_user(users[hint])) {
         result.user = users.Share(users[hint]);
     } else {
@@ -309,7 +310,7 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
             if (i == hint) continue;
             if (try_user(users[i])) {
                 result.user = users.Share(users[i]);
-                last_matched_index = i;
+                matched_user.Record(users, i);
                 break;
             }
         }
@@ -353,11 +354,11 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
     transport::AsyncStream& stream,
     const SsCipherInfo& cipher_info,
     std::string_view tag,
-    size_t& last_matched_index) {
+    SsMatchedUserHint& matched_user) {
     if (Is2022Cipher(cipher_info.type)) {
-        return ReadTCPSession2022(stream, cipher_info, tag, last_matched_index);
+        return ReadTCPSession2022(stream, cipher_info, tag, matched_user);
     }
-    return ReadTCPSessionClassic(stream, cipher_info, tag, last_matched_index);
+    return ReadTCPSessionClassic(stream, cipher_info, tag, matched_user);
 }
 tl::expected<SsStreamWriter, common::ErrorCode> WriteTCPResponse(
     const app::UserStore::ShadowsocksCredential& user,
@@ -379,8 +380,8 @@ struct PreparedSsTcpSession {
 };
 
 struct SsTcpSession {
-    SsTcpSession(proxy::SsCipherInfo cipher, size_t& matched_index) noexcept
-        : cipher_info(cipher), last_matched_index(matched_index) {}
+    SsTcpSession(proxy::SsCipherInfo cipher, SsMatchedUserHint& matched_hint) noexcept
+        : cipher_info(cipher), matched_user(matched_hint) {}
     SsTcpSession(const SsTcpSession&) = delete;
     SsTcpSession(SsTcpSession&&) = delete;
 
@@ -390,18 +391,18 @@ struct SsTcpSession {
     };
 
     proxy::SsCipherInfo cipher_info;
-    size_t& last_matched_index;
+    SsMatchedUserHint& matched_user;
     std::variant<std::monostate, ReadTCPSessionResult, PreparedSsTcpSession> state;
     std::optional<proxy::UotVersion> uot_version;
     std::unique_ptr<UotState> uot;
 
-    net::awaitable<tl::expected<AuthenticatedInbound, common::ErrorCode>>
+    net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
     Authenticate(transport::AsyncStream& stream,
-                 InboundAuthentication authentication,
+                 app::InboundAuthentication authentication,
                  InboundContext& context) {
         auto& ctx = context.session;
         auto session_result = co_await proxy::ReadTCPSession(
-            stream, cipher_info, ctx.inbound.tag, last_matched_index);
+            stream, cipher_info, ctx.inbound.tag, matched_user);
         if (!session_result) {
             const common::ErrorCode error = session_result.error();
             if (error == common::ErrorCode::PROTOCOL_AUTH_FAILED) {
@@ -424,7 +425,7 @@ struct SsTcpSession {
         // UoT's magic TCP target is admitted before reading its UDP header.
         uot_version = proxy::VersionFromMagicAddress(session_result->target);
         auto bound = std::move(authentication).Bind(matched->profile,
-            InboundRequestTarget{
+            app::InboundRequestTarget{
                 common::Network::TCP,
                 std::move(session_result->target),
                 std::move(session_result->forwarded)});
@@ -477,7 +478,7 @@ net::awaitable<InboundPrepared> SsTcpSession::Prepare(
         auto initial_payload = common::InitialPayload(std::move(request->initial_decoded));
         auto reader_destination = is_connect
             ? request->destination : common::TargetAddress{};
-        BindInboundRequestTarget(context.session, InboundRequestTarget{
+        app::BindInboundRequestTarget(context.session, app::InboundRequestTarget{
             common::Network::UDP, std::move(request->destination),
             std::move(request->forwarded)});
         uot = std::make_unique<UotState>(
@@ -593,7 +594,9 @@ namespace {
     return req.settings ? std::get_if<::app::ShadowsocksInboundSettings>(req.settings.get()) : nullptr;
 }
 
-const bool kSsInboundRegistered = [] {
+}  // namespace
+
+void RegisterShadowsocksInbound() {
     ::app::ProxyRegistration reg;
     reg.user_protocol = ::app::UserProtocol::Shadowsocks;
     reg.datagram_transport =
@@ -699,7 +702,5 @@ const bool kSsInboundRegistered = [] {
 
     ::app::RegisterProxy(
         ::common::kShadowsocks, std::move(reg));
-    return true;
-}();
-}  // namespace
+}
 }  // namespace proxy

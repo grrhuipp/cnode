@@ -46,7 +46,7 @@ public:
     void ShutdownWrite() override;
     void Close() override;
     void Cancel() noexcept override;
-    int NativeHandle() const override;
+    int NativeHandle() const;
     bool IsOpen() const override;
 
     // Return bytes read ahead by a completed handshake before unread socket data.
@@ -54,16 +54,16 @@ public:
     void PrependReadBytes(std::span<const uint8_t> data) override;
     void PrependReadMultiBuffer(common::MultiBuffer&& mb) override;
 
-    // ── 超时控制 & 端点查询（仅 TcpStream 实现，非虚）─────────────────────────
+    // ── 超时控制 & 端点查询 ───────────────────────────────────────────────────
     tcp::socket::executor_type GetExecutor() noexcept;
-    tcp::endpoint LocalEndpoint() const;
+    std::optional<tcp::endpoint> LocalEndpoint() const override;
     tcp::endpoint RemoteEndpoint() const;
-    void SetIdleTimeout(std::chrono::seconds timeout);
+    void SetIdleTimeout(std::chrono::seconds timeout) override;
     bool ConsumeIdleTimeout() noexcept;
     void SetWriteTimeout(std::chrono::seconds timeout) override;
     bool ConsumeWriteTimeout() noexcept override;
-    PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout);
-    void ClearPhaseDeadline();
+    PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout) override;
+    void ClearPhaseDeadline() noexcept override;
     bool ConsumePhaseDeadline() noexcept;
     void TouchActivity() noexcept;
 

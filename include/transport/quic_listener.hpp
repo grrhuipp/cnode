@@ -1,15 +1,82 @@
 #pragma once
 
 #include "common/asio_types.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string_view>
 
-namespace app {
-struct DatagramSessionEnvironment;
-class Publication;
-}
+namespace common {
+struct Context;
+}  // namespace common
 
 namespace transport {
+
+enum class HysteriaVersion : uint8_t;
+struct HysteriaSettings;
+struct StreamSettings;
+class SslContext;
+class InboundTransportStreamHandler;
+
+// Cold-path publication gate observed by QUIC listeners during two-phase swap.
+class QuicPublicationGate {
+public:
+    virtual ~QuicPublicationGate() noexcept = default;
+    [[nodiscard]] virtual bool Committed() const noexcept = 0;
+    [[nodiscard]] virtual std::chrono::steady_clock::time_point RetirementDeadline() const noexcept = 0;
+};
+
+// Pure RAII physical-connection admission lease held by an accepted QUIC carrier.
+class QuicCarrierLease {
+public:
+    virtual ~QuicCarrierLease() noexcept = default;
+};
+
+// Pure RAII online-device session lease held after QUIC client authentication.
+class QuicAuthenticatedSessionLease {
+public:
+    virtual ~QuicAuthenticatedSessionLease() noexcept = default;
+};
+
+enum class QuicAuthStatus : uint8_t {
+    Admitted,
+    AuthFailed,
+    DeviceLimited,
+    Limited,
+};
+
+struct QuicAuthResult {
+    QuicAuthStatus status = QuicAuthStatus::Limited;
+    std::unique_ptr<QuicAuthenticatedSessionLease> session_lease;
+    std::shared_ptr<InboundTransportStreamHandler> stream_sink;
+};
+
+// Narrow host contract injected by proxyman so transport-level QUIC listeners
+// own zero app/* or proxy/* types.
+class QuicCarrierHost {
+public:
+    virtual ~QuicCarrierHost() noexcept = default;
+    [[nodiscard]] virtual const HysteriaSettings& Settings() const noexcept = 0;
+    [[nodiscard]] virtual const SslContext& ServerSslContext() const noexcept = 0;
+    [[nodiscard]] virtual std::chrono::seconds HandshakeTimeout() const noexcept = 0;
+    [[nodiscard]] virtual std::chrono::seconds IdleTimeout() const noexcept = 0;
+    virtual void PopulateInboundContext(common::Context& ctx) const = 0;
+    virtual void OnConnectionAccepted() const noexcept = 0;
+    virtual void OnConnectionClosed() const noexcept = 0;
+    virtual void OnPhysicalConnectionOpened() const noexcept = 0;
+    virtual void OnPhysicalConnectionClosed() const noexcept = 0;
+    virtual void OnError() const noexcept = 0;
+    [[nodiscard]] virtual net::awaitable<std::unique_ptr<QuicCarrierLease>>
+    ReserveCarrier(common::Context& ctx) const = 0;
+    [[nodiscard]] virtual net::awaitable<QuicAuthResult>
+    AuthenticateCarrier(net::io_context& io_context,
+                        std::shared_ptr<common::Context> session_ctx,
+                        const std::array<uint8_t, 32>& credential_hash,
+                        const QuicCarrierLease& carrier_lease) const = 0;
+};
+
 // Cold-path lifecycle boundary. Requests remain owned by the concrete listener.
 class QuicListener {
 public:
@@ -17,24 +84,23 @@ public:
     virtual ~QuicListener() noexcept = default;
     [[nodiscard]] virtual SocketPtr MakeSocket() = 0;
     [[nodiscard]] virtual SocketPtr AttachSocket(std::string_view key, SocketPtr socket) = 0;
-    // Switch admission only; existing QUIC connections keep their environment.
-    virtual void StageAdmission(const app::Publication& publication, bool before_commit,
+    // Switch admission only; existing QUIC connections keep their host.
+    virtual void StageAdmission(const QuicPublicationGate& publication,
+                                bool before_commit,
                                 bool after_commit,
-                                const app::DatagramSessionEnvironment* replacement = nullptr) = 0;
+                                std::shared_ptr<const QuicCarrierHost> replacement = nullptr) = 0;
     virtual void FinishAdmission(bool commit) noexcept = 0;
     virtual void Start() = 0;
     virtual void RequestStop() noexcept = 0;
     virtual net::awaitable<void> AsyncJoin() = 0;
 };
 
-enum class HysteriaVersion : uint8_t;
-struct StreamSettings;
-
-// Cold-path Hysteria QUIC listener factory and server security preparation
-// (implemented in src/transport/hysteria_ingress.cpp).
+// Cold-path Hysteria QUIC listener factory and server security preparation.
 void PrepareHysteriaServerSecurity(HysteriaVersion version, StreamSettings& stream_settings);
 [[nodiscard]] std::unique_ptr<QuicListener> CreateHysteriaListener(
-    uint32_t worker_id, uint32_t worker_count, net::io_context& io,
-    app::DatagramSessionEnvironment environment);
+    uint32_t worker_id,
+    uint32_t worker_count,
+    net::io_context& io,
+    std::shared_ptr<const QuicCarrierHost> host);
 
-} // namespace transport
+}  // namespace transport

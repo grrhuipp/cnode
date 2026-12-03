@@ -235,10 +235,6 @@ public:
         inner_->CloseAbortive();
     }
 
-    int NativeHandle() const override {
-        return inner_->NativeHandle();
-    }
-
     bool IsOpen() const override {
         return !closed_ && inner_->IsOpen();
     }

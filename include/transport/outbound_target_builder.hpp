@@ -8,6 +8,8 @@
 #include "common/session.hpp"
 #include "common/target_address.hpp"
 #include "transport/async_stream.hpp"
+#include "transport/datagram_socket.hpp"
+#include "transport/dns_resolver.hpp"
 #include "transport/outbound_bind.hpp"
 #include "transport/outbound_server.hpp"
 #include "transport/stream_settings.hpp"
@@ -23,10 +25,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-namespace app {
-class DNSWorker;
-}  // namespace app
 
 namespace transport {
 
@@ -78,7 +76,7 @@ struct OutboundTransportTarget {
 };
 
 struct OutboundTargetOptions {
-    app::DNSWorker* dns_service = nullptr;
+    DnsResolver* dns_service = nullptr;
     std::string_view address{};
     std::optional<net::ip::address> literal_address = std::nullopt;
     uint16_t port = 0;
@@ -155,7 +153,7 @@ public:
     };
 
     OutboundDialer(net::io_context& io_context,
-                   app::DNSWorker& dns,
+                   DnsResolver& dns,
                    const OutboundSenderSettings& sender,
                    std::chrono::seconds timeout);
     OutboundDialer(const OutboundDialer&) = delete;
@@ -203,6 +201,14 @@ public:
         return {};
     }
 
+    // Outbound-only UDP endpoint preparation. A packet's target and payload
+    // remain owned by its logical write until DNS and socket I/O finish.
+    [[nodiscard]] static net::awaitable<tl::expected<udp::endpoint, common::ErrorCode>>
+    ResolveUdpEndpoint(DnsResolver& dns,
+                       const common::TargetAddress& target,
+                       DatagramSocket& socket,
+                       const DatagramSocket::WriteOperation& write);
+
     // Records the egress of a pooled transport reused for this request, exactly
     // as a fresh dial does (connected local address and access log).
     void RecordConnected(common::Context& ctx, const AsyncStream& stream) const;
@@ -228,7 +234,7 @@ private:
                       const std::optional<net::ip::address>& local) const;
 
     net::io_context& io_context_;
-    app::DNSWorker& dns_;
+    DnsResolver& dns_;
     const OutboundSenderSettings& sender_;
     TransportSecurity security_;  // Contexts for sender_.stream_settings.
     std::chrono::seconds timeout_;

@@ -1,12 +1,14 @@
-#include "app/dns_internal.hpp"
+#include "dns_internal.hpp"
 #include "app/worker_mailbox.hpp"
 #include "common/byte_reader.hpp"
 #include "common/domain_name.hpp"
+#include "common/hash.hpp"
 #include "common/ip_address.hpp"
 #include "infra/log.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <format>
 #include <stdexcept>
@@ -63,14 +65,184 @@ constexpr size_t kMaxCnameChain = 11;
     return (ttl & 0x80000000u) != 0 ? 0 : ttl;
 }
 
+constexpr size_t kMaxDnsL1Entries = 256;
+
+[[nodiscard]] std::string_view NormalizeHostnameToBuffer(
+    std::string_view domain, std::span<char, 253> buffer) noexcept {
+    domain = common::WithoutTrailingRootDot(domain);
+    const size_t n = std::min(domain.size(), buffer.size());
+    for (size_t i = 0; i < n; ++i) {
+        buffer[i] = common::ToLowerAscii(static_cast<unsigned char>(domain[i]));
+    }
+    return std::string_view(buffer.data(), n);
+}
+
+struct SipDomainHash {
+    using is_transparent = void;
+    [[nodiscard]] size_t operator()(std::string_view domain) const noexcept {
+        return static_cast<size_t>(common::ProcessSipHash24(domain));
+    }
+};
+
+// Thread-local L1 read-only positive DNS cache: bounded per thread, keyed by
+// SipHash-2-4, isolated per DNSWorker instance_id and epoch so tests or
+// positive->negative transitions never serve stale cross-instance records.
+// Negative answers (NXDOMAIN/NODATA) are never stored here so DnsCache negative
+// hit accounting and recovery diagnostics remain 100% authoritative.
+class ThreadLocalPositiveDnsCache final {
+public:
+    ThreadLocalPositiveDnsCache() = default;
+    ThreadLocalPositiveDnsCache(const ThreadLocalPositiveDnsCache&) = delete;
+    ThreadLocalPositiveDnsCache& operator=(const ThreadLocalPositiveDnsCache&) = delete;
+
+    [[nodiscard]] std::optional<DnsResult> Lookup(
+        uint64_t instance_id, uint64_t epoch, std::string_view domain) noexcept {
+        if (epoch == 0 || bound_instance_id_ != instance_id || bound_epoch_ != epoch) {
+            return std::nullopt;
+        }
+        const auto it = entries_.find(domain);
+        if (it == entries_.end()) return std::nullopt;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= it->second.expire_time) {
+            Erase(it);
+            return std::nullopt;
+        }
+        Unlink(it->second);
+        Append(it->second);
+        DnsResult result;
+        try {
+            result.addresses = it->second.addresses;
+        } catch (const std::bad_alloc&) {
+            return std::nullopt;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(
+            it->second.expire_time - now);
+        result.ttl = static_cast<uint32_t>(std::max<int64_t>(remaining.count(), 1));
+        result.from_cache = true;
+        return result;
+    }
+
+    void Store(uint64_t instance_id, uint64_t epoch, size_t capacity,
+               std::string_view domain,
+               const std::vector<net::ip::address>& addresses,
+               std::chrono::steady_clock::time_point expire_time) noexcept {
+        if (capacity == 0 || epoch == 0 || addresses.empty()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= expire_time) return;
+        try {
+            if (bound_instance_id_ != instance_id || bound_epoch_ != epoch) {
+                Clear();
+                bound_instance_id_ = instance_id;
+                bound_epoch_ = epoch;
+            }
+            if (auto existing = entries_.find(domain); existing != entries_.end()) {
+                existing->second.addresses = addresses;
+                existing->second.expire_time = expire_time;
+                Unlink(existing->second);
+                Append(existing->second);
+                return;
+            }
+            while (entries_.size() >= capacity && first_) {
+                Erase(entries_.find(*first_->key));
+            }
+            auto [it, inserted] = entries_.try_emplace(std::string(domain));
+            if (!inserted) return;
+            try {
+                it->second.addresses = addresses;
+            } catch (...) {
+                entries_.erase(it);
+                throw;
+            }
+            it->second.expire_time = expire_time;
+            it->second.key = &it->first;
+            Append(it->second);
+        } catch (const std::bad_alloc&) {
+            // Best-effort L1 fill; never discard an already obtained DNS answer.
+        }
+    }
+
+    void ClearForInstance(uint64_t instance_id) noexcept {
+        if (bound_instance_id_ == instance_id) {
+            Clear();
+        }
+    }
+
+private:
+    struct Entry {
+        std::vector<net::ip::address> addresses;
+        std::chrono::steady_clock::time_point expire_time{};
+        const std::string* key = nullptr;
+        Entry* previous = nullptr;
+        Entry* next = nullptr;
+    };
+    using Map = std::unordered_map<std::string, Entry, SipDomainHash, common::TransparentStringEq>;
+
+    void Append(Entry& entry) noexcept {
+        entry.previous = last_;
+        entry.next = nullptr;
+        if (last_) last_->next = &entry;
+        else first_ = &entry;
+        last_ = &entry;
+    }
+
+    void Unlink(Entry& entry) noexcept {
+        if (entry.previous) entry.previous->next = entry.next;
+        else first_ = entry.next;
+        if (entry.next) entry.next->previous = entry.previous;
+        else last_ = entry.previous;
+        entry.previous = entry.next = nullptr;
+    }
+
+    void Erase(Map::iterator it) noexcept {
+        if (it == entries_.end()) return;
+        Unlink(it->second);
+        entries_.erase(it);
+        common::MaybeShrinkHashContainer(entries_);
+    }
+
+    void Clear() noexcept {
+        first_ = last_ = nullptr;
+        bound_instance_id_ = 0;
+        bound_epoch_ = 0;
+        Map{}.swap(entries_);
+    }
+
+    Map entries_;
+    Entry* first_ = nullptr;
+    Entry* last_ = nullptr;
+    uint64_t bound_instance_id_ = 0;
+    uint64_t bound_epoch_ = 0;
+};
+
+ThreadLocalPositiveDnsCache& LocalDnsL1Cache() noexcept {
+    static thread_local ThreadLocalPositiveDnsCache cache;
+    return cache;
+}
+
+uint64_t NextDnsWorkerInstanceId() noexcept {
+    static std::atomic<uint64_t> next_id{1};
+    return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace
 
 struct DNSWorker::Impl {
-    Impl(net::io_context& io_context, const DnsConfig& config, size_t mailbox_capacity);
+    struct OwnerResolved {
+        DnsResult result;
+        std::optional<std::chrono::steady_clock::time_point> positive_expiry;
+        uint64_t epoch = 0;
+    };
 
-    net::awaitable<DnsResult> ResolveOwned(std::string domain);
+    Impl(net::io_context& io_context, const DnsConfig& config, size_t mailbox_capacity);
+    ~Impl() noexcept {
+        l1_epoch.store(0, std::memory_order_release);
+        LocalDnsL1Cache().ClearForInstance(instance_id);
+    }
+
+    net::awaitable<OwnerResolved> ResolveNormalizedOwned(std::string normalized_domain);
     // Client side of the mailbox; runs on the caller's executor.
-    net::awaitable<DnsResult> PostResolve(std::string domain);
+    net::awaitable<DnsResult> PostResolve(std::string normalized_domain);
+    net::awaitable<DnsResult> ReadyResult(DnsResult result, bool count_fast_hit);
 
     net::awaitable<DnsResult> ResolveUncached(std::string_view domain);
     net::awaitable<DnsResult> DoResolve(std::string_view domain);
@@ -88,6 +260,17 @@ struct DNSWorker::Impl {
 
     net::io_context& io_context;
     const DnsConfig config;
+    const uint64_t instance_id;
+    const size_t l1_capacity;
+    // Atomic proof:
+    // - l1_epoch: published on DNSWorker control thread (release) when positive
+    //   answers are invalidated or service stops (0); read by Worker threads (acquire)
+    //   before serving or populating thread-local L1 entries.
+    // - fast_hits: relaxed monotonic counter of L1 positive cache hits across
+    //   Workers, aggregated into DnsCacheStats::hits on GetCacheStats().
+    std::atomic<uint64_t> l1_epoch{1};
+    std::atomic<uint64_t> fast_hits{0};
+    uint64_t observed_positive_invalidations = 0;
     DnsCache cache;
     InflightResolves inflight_resolves;
     std::vector<std::shared_ptr<UpstreamExchange>> upstreams;
@@ -99,6 +282,8 @@ DNSWorker::Impl::Impl(net::io_context& io_context, const DnsConfig& config,
                       size_t mailbox_capacity)
     : io_context(io_context)
     , config(config)
+    , instance_id(NextDnsWorkerInstanceId())
+    , l1_capacity(std::min<size_t>(config.cache_size, kMaxDnsL1Entries))
     , cache(config.cache_size, config.min_ttl, config.max_ttl,
         [](std::string_view domain, std::string_view reason, uint64_t hits,
            std::string_view event) {
@@ -119,35 +304,35 @@ DNSWorker::Impl::Impl(net::io_context& io_context, const DnsConfig& config,
     }
 }
 
-net::awaitable<DnsResult> DNSWorker::Impl::ResolveOwned(std::string owned_domain) {
+net::awaitable<DNSWorker::Impl::OwnerResolved> DNSWorker::Impl::ResolveNormalizedOwned(
+    std::string owned_domain) {
     // The only lookup entry owns input throughout cache/inflight/upstream I/O.
     std::string_view domain = owned_domain;
     if (stopping) {
-        DnsResult cancelled;
-        cancelled.error = common::ErrorCode::CANCELLED;
+        OwnerResolved cancelled;
+        cancelled.result.error = common::ErrorCode::CANCELLED;
         co_return cancelled;
     }
-    if (const auto address = common::ParseLiteral(domain)) {
-        DnsResult result;
-        result.addresses.reserve(1);
-        result.addresses.push_back(common::NormalizeAddress(*address));
-        co_return result;
-    }
-    if (!common::IsValidDnsHostname(
-            domain, common::TrailingDotPolicy::Allow)) {
-        DnsResult result;
-        result.error = common::ErrorCode::INVALID_ARGUMENT;
-        co_return result;
-    }
 
-    common::NormalizeDnsHostnameInPlace(owned_domain);
-    domain = owned_domain;
     auto cached = cache.GetResult(domain);
     auto result = cached ? std::move(*cached) :
         co_await inflight_resolves.Run(domain, [this](std::string_view query_domain) {
             return ResolveUncached(query_domain);
         });
-    co_return result;
+    const uint64_t invalidations = cache.PositiveInvalidations();
+    if (invalidations != observed_positive_invalidations) {
+        observed_positive_invalidations = invalidations;
+        if (!stopping) {
+            l1_epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+    OwnerResolved out;
+    out.result = std::move(result);
+    if (!stopping && l1_capacity > 0 && out.result.Ok()) {
+        out.positive_expiry = cache.PositiveExpiry(domain);
+        out.epoch = l1_epoch.load(std::memory_order_relaxed);
+    }
+    co_return out;
 }
 
 net::awaitable<DnsResult> DNSWorker::Impl::ResolveUncached(std::string_view domain) {
@@ -510,6 +695,8 @@ DNSWorker::DNSWorker(net::io_context& main_context,
 DNSWorker::~DNSWorker() = default;
 
 void DNSWorker::RequestStop() noexcept {
+    impl_->l1_epoch.store(0, std::memory_order_release);
+    LocalDnsL1Cache().ClearForInstance(impl_->instance_id);
     impl_->mailbox.CloseAdmission();
     impl_->stopping = true;
     impl_->inflight_resolves.RequestStop();
@@ -527,13 +714,89 @@ net::awaitable<void> DNSWorker::AsyncJoin() {
     for (const auto& upstream : impl_->upstreams) co_await upstream->AsyncJoin();
 }
 
-net::awaitable<DnsResult> DNSWorker::Resolve(std::string_view domain) {
-    return impl_->PostResolve(std::string(domain));
+std::optional<DnsResult> DNSWorker::TryResolveSync(std::string_view domain) {
+    if (impl_->mailbox.IsClosed()) {
+        DnsResult cancelled;
+        cancelled.error = common::ErrorCode::CANCELLED;
+        return cancelled;
+    }
+    if (const auto address = common::ParseLiteral(domain)) {
+        DnsResult result;
+        result.addresses.push_back(common::NormalizeAddress(*address));
+        return result;
+    }
+    if (!common::IsValidDnsHostname(domain, common::TrailingDotPolicy::Allow)) {
+        DnsResult result;
+        result.error = common::ErrorCode::INVALID_ARGUMENT;
+        return result;
+    }
+    if (impl_->l1_capacity > 0) {
+        std::array<char, 253> normalized_buf;
+        const std::string_view normalized = NormalizeHostnameToBuffer(domain, normalized_buf);
+        const uint64_t epoch = impl_->l1_epoch.load(std::memory_order_acquire);
+        if (auto cached = LocalDnsL1Cache().Lookup(impl_->instance_id, epoch, normalized)) {
+            impl_->fast_hits.fetch_add(1, std::memory_order_relaxed);
+            return cached;
+        }
+    }
+    return std::nullopt;
 }
 
-net::awaitable<DnsResult> DNSWorker::Impl::PostResolve(std::string domain) {
+net::awaitable<DnsResult> DNSWorker::Resolve(std::string_view domain) {
+    if (impl_->mailbox.IsClosed()) {
+        DnsResult cancelled;
+        cancelled.error = common::ErrorCode::CANCELLED;
+        return impl_->ReadyResult(std::move(cancelled), false);
+    }
+    if (const auto address = common::ParseLiteral(domain)) {
+        DnsResult result;
+        result.addresses.push_back(common::NormalizeAddress(*address));
+        return impl_->ReadyResult(std::move(result), false);
+    }
+    if (!common::IsValidDnsHostname(domain, common::TrailingDotPolicy::Allow)) {
+        DnsResult result;
+        result.error = common::ErrorCode::INVALID_ARGUMENT;
+        return impl_->ReadyResult(std::move(result), false);
+    }
+    std::array<char, 253> normalized_buf;
+    const std::string_view normalized = NormalizeHostnameToBuffer(domain, normalized_buf);
+    if (impl_->l1_capacity > 0) {
+        const uint64_t epoch = impl_->l1_epoch.load(std::memory_order_acquire);
+        if (auto cached = LocalDnsL1Cache().Lookup(impl_->instance_id, epoch, normalized)) {
+            return impl_->ReadyResult(std::move(*cached), true);
+        }
+    }
+    return impl_->PostResolve(std::string(normalized));
+}
+
+net::awaitable<DnsResult> DNSWorker::Impl::ReadyResult(
+    DnsResult result, bool count_fast_hit) {
+    if (mailbox.IsClosed()) {
+        DnsResult cancelled;
+        cancelled.error = common::ErrorCode::CANCELLED;
+        co_return cancelled;
+    }
+    const auto cancellation = co_await net::this_coro::cancellation_state;
+    if (cancellation.cancelled() != net::cancellation_type::none) {
+        DnsResult cancelled;
+        cancelled.error = common::ErrorCode::CANCELLED;
+        co_return cancelled;
+    }
+    if (count_fast_hit) {
+        fast_hits.fetch_add(1, std::memory_order_relaxed);
+    }
+    co_return result;
+}
+
+net::awaitable<DnsResult> DNSWorker::Impl::PostResolve(std::string normalized_domain) {
     try {
-        co_return co_await mailbox.Post(ResolveOwned(std::move(domain)));
+        auto resolved = co_await mailbox.Post(ResolveNormalizedOwned(normalized_domain));
+        if (resolved.positive_expiry && l1_capacity > 0 && resolved.result.Ok()) {
+            LocalDnsL1Cache().Store(
+                instance_id, resolved.epoch, l1_capacity,
+                normalized_domain, resolved.result.addresses, *resolved.positive_expiry);
+        }
+        co_return std::move(resolved.result);
     } catch (const WorkerMailboxFull&) {
         DnsResult rejected;
         rejected.error = common::ErrorCode::RESOURCE_EXHAUSTED;
@@ -547,7 +810,11 @@ net::awaitable<DnsResult> DNSWorker::Impl::PostResolve(std::string domain) {
 }
 
 net::awaitable<DnsCacheStats> DNSWorker::GetCacheStats() {
-    return impl_->mailbox.PostCall([impl = impl_.get()] { return impl->cache.GetStats(); });
+    return impl_->mailbox.PostCall([impl = impl_.get()] {
+        auto stats = impl->cache.GetStats();
+        stats.hits += impl->fast_hits.load(std::memory_order_relaxed);
+        return stats;
+    });
 }
 
 }  // namespace app

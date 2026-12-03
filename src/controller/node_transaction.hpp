@@ -19,11 +19,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 namespace controller {
@@ -75,11 +77,20 @@ struct PendingNodePublication {
     uint8_t quic_families = 0;
 };
 
+class NodeMutationGate;
+
 struct NodeState {
     std::shared_ptr<const NodeSnapshot> committed;
     std::optional<PendingNodePublication> pending;
+    void (*on_cleaned)(void*) noexcept = nullptr;
+    void* on_cleaned_ctx = nullptr;
 
     [[nodiscard]] bool HasPendingCleanup() const noexcept { return pending.has_value(); }
+
+    void ClearPending() noexcept {
+        pending.reset();
+        if (on_cleaned) on_cleaned(on_cleaned_ctx);
+    }
 
     [[nodiscard]] bool ReservesPort(uint16_t port) const noexcept {
         return (committed && committed->config.Port == port)
@@ -172,6 +183,18 @@ public:
             if (gate_.sealed_) {
                 throw std::logic_error("node mutation participants are fixed at startup");
             }
+            state_.on_cleaned_ctx = this;
+            state_.on_cleaned = +[](void* ctx) noexcept {
+                auto* self = static_cast<Participant*>(ctx);
+                self->gate_.NotifyCleaned(*self);
+            };
+        }
+        ~Participant() noexcept {
+            if (state_.on_cleaned_ctx == this) {
+                state_.on_cleaned = nullptr;
+                state_.on_cleaned_ctx = nullptr;
+            }
+            gate_.Abandon(*this);
         }
         Participant(const Participant&) = delete;
         Participant& operator=(const Participant&) = delete;
@@ -209,6 +232,7 @@ public:
 
     void Close() noexcept {
         closed_ = true;
+        recovery_owner_ = nullptr;
         while (head_) {
             auto* participant = head_;
             head_ = participant->next_;
@@ -217,6 +241,26 @@ public:
             Wake(*participant);
         }
         tail_ = nullptr;
+    }
+
+    void NotifyCleaned(Participant& participant) noexcept {
+        if (recovery_owner_ == &participant && !participant.state_.HasPendingCleanup()) {
+            recovery_owner_ = nullptr;
+            GrantNext();
+        }
+    }
+
+    void Abandon(Participant& participant) noexcept {
+        if (participant.queued_) {
+            Unqueue(participant);
+        }
+        if (active_ == &participant) {
+            active_ = nullptr;
+        }
+        if (recovery_owner_ == &participant) {
+            recovery_owner_ = nullptr;
+        }
+        GrantNext();
     }
 
     net::awaitable<Lease> Acquire(Participant& participant) {
@@ -268,6 +312,9 @@ private:
 
     void GrantNext() noexcept {
         if (closed_ || active_ || !head_) return;
+        if (recovery_owner_ && !recovery_owner_->state_.HasPendingCleanup()) {
+            recovery_owner_ = nullptr;
+        }
         auto* participant = recovery_owner_ ? recovery_owner_ : head_;
         if (!participant->queued_) return;
         Unqueue(*participant);
@@ -297,8 +344,50 @@ template <typename Runtime>
 net::awaitable<void> CleanPendingNodeRuntime(Runtime& runtime, NodeState& state) {
     if (!state.pending) co_return;
     co_await runtime.Finish(*state.pending);
-    state.pending.reset();
+    state.ClearPending();
 }
+
+// Node-local staging ledger for destructive per-Worker traffic takes. Partial
+// collection failures preserve already-taken Worker deltas here until the next
+// push attempt; once TakeForReport() hands a batch to HTTP /push, any HTTP
+// failure drops that batch per UniProxy additive push semantics.
+class TrafficLedger {
+public:
+    void MergeWorkerDelta(const app::UserTrafficCounters& taken) {
+        for (const auto& [uid, delta] : taken) {
+            if (delta.upload == 0 && delta.download == 0) continue;
+            auto& total = pending_[uid];
+            total.UID = uid;
+            AddClamped(total.Upload, delta.upload);
+            AddClamped(total.Download, delta.download);
+        }
+    }
+
+    [[nodiscard]] bool Empty() const noexcept { return pending_.empty(); }
+
+    [[nodiscard]] std::vector<api::UserTraffic> TakeForReport() {
+        std::vector<api::UserTraffic> traffic;
+        if (pending_.empty()) return traffic;
+        traffic.reserve(pending_.size());
+        for (const auto& [uid, value] : pending_) {
+            (void)uid;
+            traffic.push_back(value);
+        }
+        std::unordered_map<int64_t, api::UserTraffic>{}.swap(pending_);
+        // The push body lists users in ascending uid, independent of hash order.
+        std::ranges::sort(traffic, {}, &api::UserTraffic::UID);
+        return traffic;
+    }
+
+private:
+    static void AddClamped(int64_t& total, uint64_t delta) noexcept {
+        constexpr auto kMax = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        const auto current = static_cast<uint64_t>(total);
+        total = static_cast<int64_t>(delta > kMax - current ? kMax : current + delta);
+    }
+
+    std::unordered_map<int64_t, api::UserTraffic> pending_;
+};
 
 template <typename Runtime>
 net::awaitable<void> ApplyNodeChange(

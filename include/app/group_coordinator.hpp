@@ -2,6 +2,7 @@
 
 #include "common/asio_types.hpp"
 #include "app/worker_mailbox.hpp"
+#include "transport/xhttp_coordinator.hpp"
 
 #include <atomic>
 #include <concepts>
@@ -41,19 +42,18 @@ template <typename Service>
 
 }  // namespace detail
 
-class GroupCoordinator : public std::enable_shared_from_this<GroupCoordinator> {
+class GroupCoordinator
+    : public std::enable_shared_from_this<GroupCoordinator>
+    , public transport::XHttpSessionCoordinator {
 public:
     explicit GroupCoordinator(net::io_context& io, size_t capacity = 1024);
-    ~GroupCoordinator();
+    ~GroupCoordinator() override;
     void Start();
     // Record fixed Worker count before request admission starts.
     void RegisterWorker() noexcept;
     [[nodiscard]] uint32_t WorkerCount() const noexcept;
 
-    struct ReservedOperation {
-        ReservedOperation* next = nullptr;
-        void (*complete)(ReservedOperation*) noexcept = nullptr;
-    };
+    using ReservedOperation = transport::XHttpSessionCoordinator::ReservedCleanup;
     template <typename Op>
         requires std::derived_from<Op, ReservedOperation>
     void PostReserved(std::unique_ptr<Op> operation) noexcept {
@@ -73,7 +73,11 @@ public:
     }
     [[nodiscard]] net::io_context& Reactor() noexcept { return reactor_; }
     [[nodiscard]] bool AdmissionClosed() const noexcept { return mailbox_.IsClosed(); }
-    [[nodiscard]] bool HasServices() const noexcept { return services_active_; }
+    [[nodiscard]] bool HasServices() const noexcept override { return services_active_; }
+    [[nodiscard]] DirectoryService* FindOrCreateXHttpDirectory(
+        std::unique_ptr<DirectoryService> (*create)()) override;
+    net::awaitable<void> RunOnCoordinator(Operation& op) override;
+    void PostReservedCleanup(ReservedCleanup* node) noexcept override;
 
     // Coordinator-thread only: O(1) indexed access to a typed coordinator-owned service.
     template <typename Service>
@@ -113,6 +117,7 @@ private:
     std::mutex limiter_mutex_;
     std::weak_ptr<ConnectionLimiter> connection_limiter_;
     bool services_active_ = true;
+    std::unique_ptr<DirectoryService> xhttp_directory_;
     std::vector<std::unique_ptr<CoordinatorService>> services_;
 };
 

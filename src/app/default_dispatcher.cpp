@@ -1,6 +1,6 @@
 #include "app/default_dispatcher.hpp"
 #include "app/prepared_inbound.hpp"
-#include "app/udp_flow_dispatcher.hpp"
+#include "udp_flow_dispatcher.hpp"
 #include "app/relay.hpp"
 
 
@@ -156,7 +156,7 @@ net::awaitable<bool> SniffRemainingPayload(
     net::io_context& io_context,
     const routing::SniffConfig& sniffing,
     transport::MultiBufferReader* inbound_reader,
-    transport::AsyncStream* inbound_control,
+    transport::LinkControl* inbound_control,
     SniffStageState stage,
     common::Context& ctx,
     StatsShard& stats,
@@ -181,7 +181,7 @@ net::awaitable<bool> SniffRemainingPayload(
 
     bool read_timed_out = false;
     auto consume_inbound_timeout = [&]() noexcept {
-        return inbound_control && inbound_control->ConsumeIdleTimeout();
+        return ConsumeLinkTimeout(inbound_control);
     };
     try {
         struct ReadResult {
@@ -378,10 +378,7 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
             stats.OnError();
             co_return MakeRelayError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         }
-        if (auto* inbound_control = inbound_link.StreamControl()) {
-            (void)inbound_control->ConsumePhaseDeadline();
-            inbound_control->ClearPhaseDeadline();
-        }
+        ClearLinkPhaseDeadline(inbound_link.control);
         if (!ctx.outbound.target.IsValid()) {
             stats.OnError();
             LOG_CONN_DEBUG(ctx, "rejected outbound request > invalid target");
@@ -467,12 +464,8 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     }
     auto* inbound_reader = inbound_link.reader;
     auto* inbound_writer = inbound_link.writer;
-    auto* inbound_control = inbound_link.StreamControl();
     auto& first_packet = request.first_payload;
-    if (inbound_control) {
-        (void)inbound_control->ConsumePhaseDeadline();
-        inbound_control->ClearPhaseDeadline();
-    }
+    ClearLinkPhaseDeadline(inbound_link.control);
 
     if (!ctx.outbound.target.IsValid()) {
         stats.OnError();
@@ -488,7 +481,7 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
         if (!TryFinishFirstPacketSniff(
                 policy.sniffing, first_packet, sniff_stage, ctx, outbound_first_payload) &&
             !co_await SniffRemainingPayload(
-                io_context, policy.sniffing, inbound_reader, inbound_control,
+                io_context, policy.sniffing, inbound_reader, inbound_link.control,
                 std::move(sniff_stage), ctx, stats, outbound_first_payload,
                 result, cancellation_reason, sniff_cancellation)) {
             co_return;
@@ -544,8 +537,8 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     // The handler's dialer reads the inbound local address from the session
     // (Xray: inbound connection local address); fill it from the control
     // stream when the ingress did not record one.
-    if (!ctx.inbound.local_endpoint && inbound_control) {
-        ctx.inbound.local_endpoint = inbound_control->LocalEndpoint();
+    if (!ctx.inbound.local_endpoint && inbound_link.control) {
+        ctx.inbound.local_endpoint = inbound_link.control->LocalEndpoint();
     }
     const auto relay_idle_timeout = ResolveRelayIdleTimeout(
         timeouts, pressure_idle_timeout);
@@ -558,10 +551,6 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     }
     const auto relay_write_timeout =
         std::min(timeouts.WriteTimeout(), relay_idle_timeout);
-    if (inbound_control) {
-        inbound_control->SetIdleTimeout(relay_idle_timeout);
-        inbound_control->SetWriteTimeout(relay_write_timeout);
-    }
 
     RelayConfig relay_cfg;
     relay_cfg.idle_timeout  = relay_idle_timeout;
@@ -569,6 +558,7 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     relay_cfg.uplink_only   = timeouts.UplinkOnlyTimeout();
     relay_cfg.downlink_only = timeouts.DownlinkOnlyTimeout();
     relay_cfg.speed_limit   = ctx.content.speed_limit;
+    PrepareOutboundLinkControl(inbound_link.control, relay_cfg);
 
     if (outbound_first_payload.empty() && !first_packet.empty()) {
         outbound_first_payload.Push(std::move(first_packet).MoveToMultiBuffer());
@@ -583,7 +573,7 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     ActiveSessionScope relay_scope{ctx, session_tracking_};
     auto outbound_process = co_await outbound_handler->Dispatch(
         ctx,
-        transport::Link{inbound_reader, inbound_writer, inbound_control},
+        transport::Link{inbound_reader, inbound_writer, inbound_link.control},
         timeouts,
         stats,
         relay_cfg,
@@ -709,7 +699,10 @@ net::awaitable<DefaultDispatcher::RouteResult> DefaultDispatcher::RouteAsync(
             return last;
         };
 
-    auto dns_result = co_await dns_service_.Resolve(route_target.host);
+    auto sync_dns = dns_service_.TryResolveSync(route_target.host);
+    auto dns_result = sync_dns
+        ? std::move(*sync_dns)
+        : co_await dns_service_.Resolve(route_target.host);
     // DNS may return a failed result after cancellation. Do not publish that
     // result into the request or continue to route/outbound lookup.
     const auto cancellation = co_await net::this_coro::cancellation_state;

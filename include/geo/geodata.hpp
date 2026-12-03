@@ -4,6 +4,7 @@
 #include "common/hash.hpp"
 #include "common/linear_regex.hpp"
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -25,23 +26,30 @@ public:
 
     // network 为 4（IPv4）或 16（IPv6）字节网络序地址，prefix 不得超过其位宽。
     void Insert(std::span<const uint8_t> network, uint8_t prefix);
+    void Compact();
 
     [[nodiscard]] bool Match(const net::ip::address& ip) const noexcept;
     [[nodiscard]] bool Empty() const noexcept { return v4_.empty() && v6_.empty(); }
+    [[nodiscard]] size_t Ipv4RangeCount() const noexcept { return v4_.size(); }
+    [[nodiscard]] size_t Ipv6RangeCount() const noexcept { return v6_.size(); }
 
 private:
-    struct Node {
-        int32_t children[2]{-1, -1};
-        bool terminal = false;
+    struct Ipv6Value {
+        uint64_t hi = 0;
+        uint64_t lo = 0;
+        auto operator<=>(const Ipv6Value&) const noexcept = default;
     };
-    using Trie = std::vector<Node>;
+    struct Ipv4Range {
+        uint32_t first = 0;
+        uint32_t last = 0;
+    };
+    struct Ipv6Range {
+        Ipv6Value first{};
+        Ipv6Value last{};
+    };
 
-    static void InsertBits(Trie& trie, std::span<const uint8_t> network, uint8_t prefix);
-    [[nodiscard]] static bool MatchBits(const Trie& trie,
-                                        std::span<const uint8_t> address) noexcept;
-
-    Trie v4_;
-    Trie v6_;
+    std::vector<Ipv4Range> v4_;
+    std::vector<Ipv6Range> v6_;
 };
 
 // ============================================================================

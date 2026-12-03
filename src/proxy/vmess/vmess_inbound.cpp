@@ -1,12 +1,11 @@
-#include "proxy/handshake_errors.hpp"
-#include "proxy/mux/mux_server.hpp"
-#include "proxy/inbound_admission.hpp"
-#include "proxy/mux/mux_server.hpp"
+#include "../handshake_errors.hpp"
+#include "../mux/mux_server.hpp"
+#include "../inbound_process.hpp"
 #include "proxy/inbound.hpp"
 #include "transport/async_stream.hpp"
 #include "routing/dispatcher.hpp"
-#include "proxy/vmess/body.hpp"
-#include "proxy/vmess/vmess_crypto.hpp"
+#include "body.hpp"
+#include "vmess_crypto.hpp"
 #include "app/inbound_handler.hpp"
 #include "infra/config_types.hpp"
 #include "infra/log.hpp"
@@ -71,19 +70,21 @@ struct PreparedVmessInboundSession {
 }  // namespace
 namespace proxy {
 struct VmessSession {
-    VmessSession() = default;
+    explicit VmessSession(::proxy::VmessHotUserCache* hot_cache = nullptr) noexcept
+        : hot_cache(hot_cache) {}
     VmessSession(const VmessSession&) = delete;
     VmessSession(VmessSession&&) = delete;
 
+    ::proxy::VmessHotUserCache* hot_cache = nullptr;
     std::variant<std::monostate, ::proxy::ServerSession, PreparedVmessInboundSession> state;
     std::optional<MuxSessionDriver> mux_driver;
 
-    net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
+    net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
     Authenticate(transport::AsyncStream& stream,
-                 proxy::InboundAuthentication authentication,
+                 app::InboundAuthentication authentication,
                  proxy::InboundContext& context) {
         auto& ctx = context.session;
-        auto& vmess_session = state.emplace<::proxy::ServerSession>(ctx.inbound.tag);
+        auto& vmess_session = state.emplace<::proxy::ServerSession>(ctx.inbound.tag, hot_cache);
         auto header = co_await ReadVMessHandshakeHeader(stream, vmess_session, ctx.conn_id);
         if (!header) {
             co_return tl::unexpected(header.error());
@@ -95,7 +96,7 @@ struct VmessSession {
                 co_return tl::unexpected(co_await authentication.RejectCredential(reason));
             }
             auto bound = std::move(authentication).Bind(authenticated->user->profile,
-                proxy::InboundRequestTarget{RequestNetwork(authenticated->command), authenticated->target});
+                app::InboundRequestTarget{RequestNetwork(authenticated->command), authenticated->target});
             co_return tl::unexpected(std::move(bound).Reject(reason, common::ErrorCode::PROTOCOL_DECODE_FAILED));
         }
         auto& request = header->request;
@@ -103,7 +104,7 @@ struct VmessSession {
             co_return tl::unexpected(co_await authentication.RejectCredential("no authenticated user"));
         }
         auto bound = std::move(authentication).Bind(request->user->profile,
-            proxy::InboundRequestTarget{
+            app::InboundRequestTarget{
                 RequestNetwork(request->command),
                 request->target,
                 std::move(request->forwarded)});
@@ -163,10 +164,11 @@ public:
 
     using Session = VmessSession;
     const app::AdmissionEnvironment& Environment() const noexcept { return environment_; }
-    auto SessionArguments() const noexcept { return std::tuple{}; }
+    auto SessionArguments() const noexcept { return std::tuple{&hot_cache_}; }
 
 private:
     const ::app::AdmissionEnvironment& environment_;
+    mutable ::proxy::VmessHotUserCache hot_cache_;
 };
 
 }  // namespace proxy
@@ -200,7 +202,10 @@ BuildPreparedVmessUser(const ::infra::InboundUserSpec& spec) {
     };
 }
 
-const bool kVmessInboundRegistered = [] {
+}  // namespace
+
+namespace proxy {
+void RegisterVmessInbound() {
     ::app::ProxyRegistration reg;
     reg.user_protocol = ::app::UserProtocol::Vmess;
 
@@ -231,6 +236,5 @@ const bool kVmessInboundRegistered = [] {
 
     ::app::RegisterProxy(
         ::common::kVmess, std::move(reg));
-    return true;
-}();
-}  // namespace
+}
+}  // namespace proxy

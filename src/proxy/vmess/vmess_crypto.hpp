@@ -7,7 +7,7 @@
 // ============================================================================
 
 #include "app/user_store.hpp"
-#include "proxy/aead.hpp"
+#include "common/aead.hpp"
 #include "common/hash.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/target_address.hpp"
@@ -183,7 +183,7 @@ private:
     std::array<uint8_t, 16> iv_;
     uint16_t count_ = 0;
 
-    proxy::AeadContext aead_;
+    common::AeadContext aead_;
 };
 
 // ============================================================================

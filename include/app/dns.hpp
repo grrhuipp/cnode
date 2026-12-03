@@ -3,10 +3,12 @@
 #include "common/asio_types.hpp"
 #include "common/defaults.hpp"
 #include "common/error.hpp"
+#include "transport/dns_resolver.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,31 +32,24 @@ struct DnsCacheStats {
     uint64_t capacity = 0;
 };
 
-struct DnsResult : common::ResultStatus {
-    std::vector<net::ip::address> addresses;
-    bool from_cache = false;
-    uint32_t ttl = common::kDnsMinTTL;
-
-    [[nodiscard]] bool Ok() const noexcept {
-        return common::ResultStatus::Ok() && !addresses.empty();
-    }
-};
+using DnsResult = transport::DnsResult;
 
 // The single owner of DNS sockets, cache, inflight queries and timers in
 // production, on the main control Worker's io_context (no additional thread).
 // Clients submit owned names through a bounded mailbox and only receive values;
 // no live DNS state is exposed across threads.
-class DNSWorker final {
+class DNSWorker final : public transport::DnsResolver {
 public:
     DNSWorker(net::io_context& main_context,
               const DnsConfig& config, size_t mailbox_capacity);
-    ~DNSWorker();
+    ~DNSWorker() override;
 
     DNSWorker(const DNSWorker&) = delete;
     DNSWorker& operator=(const DNSWorker&) = delete;
 
     // Copies domain at task creation; the caller's view is not retained.
-    net::awaitable<DnsResult> Resolve(std::string_view domain);
+    net::awaitable<DnsResult> Resolve(std::string_view domain) override;
+    [[nodiscard]] std::optional<DnsResult> TryResolveSync(std::string_view domain) override;
     net::awaitable<DnsCacheStats> GetCacheStats();
 
     // Main/control executor only. Both operations are idempotent. AsyncJoin

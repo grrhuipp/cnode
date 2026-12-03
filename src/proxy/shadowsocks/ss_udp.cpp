@@ -1,7 +1,7 @@
-#include "proxy/shadowsocks/ss_udp.hpp"
+#include "ss_udp.hpp"
 #include "common/scoped_cleanse.hpp"
 #include "common/byte_reader.hpp"
-#include "proxy/shadowsocks/shadowsocks_protocol.hpp"
+#include "shadowsocks_protocol.hpp"
 #include "common/address_codec.hpp"
 #include "common/allocator.hpp"
 
@@ -60,64 +60,62 @@ struct Parsed2022Body {
                target, plaintext.data(), addr_size, common::AddressWireFormat::Socks5, forwarded) == addr_size;
 }
 
-[[nodiscard]] bool Write2022ClientBodyPlaintext(const common::TargetAddress& target,
-                                                size_t addr_size,
-                                                const uint8_t* payload,
-                                                size_t payload_len,
-                                                std::span<uint8_t> plaintext,
-                                                common::ForwardedMetadataView forwarded = {}) noexcept {
-    constexpr size_t kHeaderSize = 1 + 8 + 2;
-    if (addr_size == 0 || plaintext.size() != kHeaderSize + addr_size + payload_len) {
+[[nodiscard]] constexpr size_t Ss2022BodyHeaderSize(bool response) noexcept {
+    return response ? (1 + 8 + 8 + 2) : (1 + 8 + 2);
+}
+
+[[nodiscard]] bool Write2022BodyPlaintext(
+    bool response,
+    const common::TargetAddress& target,
+    size_t addr_size,
+    const uint8_t* payload,
+    size_t payload_len,
+    std::span<const uint8_t, 8> client_session_id,
+    std::span<uint8_t> plaintext,
+    common::ForwardedMetadataView forwarded = {}) noexcept {
+    const size_t header_size = Ss2022BodyHeaderSize(response);
+    if (addr_size == 0 || plaintext.size() != header_size + addr_size + payload_len) {
         return false;
     }
     if (payload_len > 0) {
-        std::memmove(plaintext.data() + kHeaderSize + addr_size, payload, payload_len);
+        std::memmove(plaintext.data() + header_size + addr_size, payload, payload_len);
     }
     size_t pos = 0;
-    plaintext[pos++] = kSs2022ClientPacket;
+    plaintext[pos++] = response ? kSs2022ServerPacket : kSs2022ClientPacket;
     common::StoreU64BE(plaintext.data() + pos, UnixSecondsNow());
     pos += 8;
+    if (response) {
+        std::memcpy(plaintext.data() + pos, client_session_id.data(), client_session_id.size());
+        pos += client_session_id.size();
+    }
     common::StoreU16BE(plaintext.data() + pos, 0);
     pos += 2;
     return common::EncodeAddressTo(
-               target, plaintext.data() + pos, addr_size, common::AddressWireFormat::Socks5, forwarded) == addr_size;
+               target, plaintext.data() + pos, addr_size, common::AddressWireFormat::Socks5,
+               response ? common::ForwardedMetadataView{} : forwarded) == addr_size;
 }
 
-[[nodiscard]] bool Write2022ServerBodyPlaintext(const common::TargetAddress& target,
-                                                size_t addr_size,
-                                                const uint8_t* payload,
-                                                size_t payload_len,
-                                                std::span<const uint8_t, 8> client_session_id,
-                                                std::span<uint8_t> plaintext) noexcept {
-    constexpr size_t kHeaderSize = 1 + 8 + 8 + 2;
-    if (addr_size == 0 || plaintext.size() != kHeaderSize + addr_size + payload_len) {
-        return false;
-    }
-    if (payload_len > 0) {
-        std::memmove(plaintext.data() + kHeaderSize + addr_size, payload, payload_len);
-    }
-    size_t pos = 0;
-    plaintext[pos++] = kSs2022ServerPacket;
-    common::StoreU64BE(plaintext.data() + pos, UnixSecondsNow());
-    pos += 8;
-    std::memcpy(plaintext.data() + pos, client_session_id.data(), client_session_id.size());
-    pos += client_session_id.size();
-    common::StoreU16BE(plaintext.data() + pos, 0);
-    pos += 2;
-    return common::EncodeAddressTo(target, plaintext.data() + pos, addr_size, common::AddressWireFormat::Socks5) == addr_size;
-}
-
-[[nodiscard]] std::optional<Parsed2022Body> Parse2022ClientBodyPlaintext(
-    std::span<const uint8_t> plaintext) {
-    constexpr size_t kMinHeader = 1 + 8 + 2;
-    if (plaintext.size() < kMinHeader || plaintext[0] != kSs2022ClientPacket) {
+[[nodiscard]] std::optional<Parsed2022Body> Parse2022BodyPlaintext(
+    std::span<const uint8_t> plaintext,
+    const std::array<uint8_t, 8>* expected_client_session_id) {
+    const bool response = expected_client_session_id != nullptr;
+    const size_t min_header = Ss2022BodyHeaderSize(response);
+    if (plaintext.size() < min_header ||
+        plaintext[0] != (response ? kSs2022ServerPacket : kSs2022ClientPacket)) {
         return std::nullopt;
     }
     if (!TimestampFresh(common::LoadU64BE(plaintext.data() + 1), UnixSecondsNow())) {
         return std::nullopt;
     }
-    const size_t padding_len = common::LoadU16BE(plaintext.data() + 1 + 8);
-    size_t pos = kMinHeader;
+    if (response &&
+        !std::equal(expected_client_session_id->begin(),
+                    expected_client_session_id->end(),
+                    plaintext.begin() + 1 + 8)) {
+        return std::nullopt;
+    }
+    const size_t padding_len = common::LoadU16BE(
+        plaintext.data() + (response ? (1 + 8 + 8) : (1 + 8)));
+    size_t pos = min_header;
     if (pos + padding_len > plaintext.size()) {
         return std::nullopt;
     }
@@ -126,7 +124,7 @@ struct Parsed2022Body {
     auto addr = common::DecodeAddress(
         std::span<const uint8_t>(plaintext.data() + pos, plaintext.size() - pos),
         common::AddressWireFormat::Socks5,
-        {.require_non_empty_domain = true, .allow_metadata = true});
+        {.require_non_empty_domain = true, .allow_metadata = !response});
     if (addr.status != common::AddressDecodeStatus::Complete || !addr.target.IsValid()) {
         return std::nullopt;
     }
@@ -135,43 +133,6 @@ struct Parsed2022Body {
     Parsed2022Body parsed;
     parsed.target = std::move(addr.target);
     parsed.forwarded = std::move(addr.forwarded);
-    parsed.payload = plaintext.subspan(pos);
-    return parsed;
-}
-
-[[nodiscard]] std::optional<Parsed2022Body> Parse2022ServerBodyPlaintext(
-    std::span<const uint8_t> plaintext,
-    std::span<const uint8_t, 8> expected_client_session_id) {
-    constexpr size_t kMinHeader = 1 + 8 + 8 + 2;
-    if (plaintext.size() < kMinHeader || plaintext[0] != kSs2022ServerPacket) {
-        return std::nullopt;
-    }
-    if (!TimestampFresh(common::LoadU64BE(plaintext.data() + 1), UnixSecondsNow())) {
-        return std::nullopt;
-    }
-    if (!std::equal(expected_client_session_id.begin(),
-                   expected_client_session_id.end(),
-                   plaintext.begin() + 1 + 8)) {
-        return std::nullopt;
-    }
-    const size_t padding_len = common::LoadU16BE(plaintext.data() + 1 + 8 + 8);
-    size_t pos = kMinHeader;
-    if (pos + padding_len > plaintext.size()) {
-        return std::nullopt;
-    }
-    pos += padding_len;
-
-    auto addr = common::DecodeAddress(
-        std::span<const uint8_t>(plaintext.data() + pos, plaintext.size() - pos),
-        common::AddressWireFormat::Socks5,
-        {.require_non_empty_domain = true, .allow_metadata = false});
-    if (addr.status != common::AddressDecodeStatus::Complete || !addr.target.IsValid()) {
-        return std::nullopt;
-    }
-    pos += addr.consumed;
-
-    Parsed2022Body parsed;
-    parsed.target = std::move(addr.target);
     parsed.payload = plaintext.subspan(pos);
     return parsed;
 }
@@ -185,7 +146,7 @@ struct Parsed2022Body {
                                uint8_t* output) {
     if (!algorithm || plaintext.size() >
             std::numeric_limits<size_t>::max() - SsAeadCipher::kTagSize) return false;
-    return proxy::SealOneShotAead(
+    return common::SealOneShotAead(
         algorithm, key, nonce, plaintext, {},
         {output, plaintext.size() + SsAeadCipher::kTagSize});
 }
@@ -198,7 +159,7 @@ struct Parsed2022Body {
     if (!algorithm || ciphertext.size() < SsAeadCipher::kTagSize) return false;
     const size_t capacity = ciphertext.size() - SsAeadCipher::kTagSize;
     size_t written = 0;
-    return proxy::OpenOneShotAead(
+    return common::OpenOneShotAead(
                algorithm, key, nonce, ciphertext, {},
                {output, capacity}, written) &&
            written == capacity;
@@ -228,6 +189,10 @@ struct PlaintextScratch {
         return pooled->Tail().data();
     }
 
+    [[nodiscard]] uint8_t* Data() noexcept {
+        return pooled ? pooled->Tail().data() : nullptr;
+    }
+
     [[nodiscard]] std::span<const uint8_t> Span() const noexcept {
         return pooled
             ? std::span<const uint8_t>(pooled->Tail().data(), len)
@@ -251,6 +216,86 @@ struct PlaintextScratch {
         return true;
     }
 };
+
+// Shared AEAD body decryptors into caller-owned PlaintextScratch: zero extra
+// allocation across multi-user trial decryption, moving the trailing UDP
+// payload slice into MultiBuffer in O(1) on authentication match.
+[[nodiscard]] bool Decrypt2022AesBody(
+    PlaintextScratch& scratch,
+    SsCipherType cipher_type,
+    size_t key_size,
+    std::span<const uint8_t> body_key,
+    std::span<const uint8_t, 16> separate,
+    std::span<const uint8_t> ciphertext) {
+    uint8_t* plain_dst = scratch.Data();
+    if (!plain_dst || ciphertext.size() < SsAeadCipher::kTagSize) {
+        return false;
+    }
+    std::array<uint8_t, 32> subkey{};
+    if (!Derive2022Subkey(body_key.data(), body_key.size(),
+                          separate.data(), kSs2022UdpSessionIdSize,
+                          subkey.data())) {
+        OPENSSL_cleanse(subkey.data(), subkey.size());
+        return false;
+    }
+    std::array<uint8_t, 12> nonce{};
+    std::memcpy(nonce.data(), separate.data() + 4, nonce.size());
+    const bool decrypted = AeadDecrypt(
+        AeadAlgorithm(cipher_type),
+        std::span<const uint8_t>(subkey.data(), key_size),
+        nonce, ciphertext, plain_dst);
+    OPENSSL_cleanse(subkey.data(), subkey.size());
+    return decrypted;
+}
+
+[[nodiscard]] bool DecryptClassicUdpToScratch(
+    PlaintextScratch& scratch,
+    SsCipherType cipher_type,
+    size_t key_size,
+    std::span<const uint8_t> master_key,
+    std::span<const uint8_t> salt,
+    std::span<const uint8_t> ciphertext) {
+    uint8_t* plain_dst = scratch.Data();
+    if (!plain_dst || master_key.size() < key_size) {
+        return false;
+    }
+    std::array<uint8_t, 64> subkey{};
+    if (!DeriveSsSubkey(master_key.data(), key_size,
+                        salt.data(), salt.size(),
+                        subkey.data())) {
+        OPENSSL_cleanse(subkey.data(), subkey.size());
+        return false;
+    }
+    const bool decrypted = AeadDecrypt(
+        AeadAlgorithm(cipher_type),
+        std::span<const uint8_t>(subkey.data(), key_size),
+        kZeroNonce, ciphertext, plain_dst);
+    OPENSSL_cleanse(subkey.data(), subkey.size());
+    return decrypted;
+}
+
+[[nodiscard]] std::optional<SsUdpDecodeResult> FinishClassicUdpDecode(
+    PlaintextScratch& scratch,
+    bool allow_metadata,
+    size_t user_index = 0) {
+    const auto plaintext = scratch.Span();
+    auto addr = common::DecodeAddress(
+        plaintext,
+        common::AddressWireFormat::Socks5,
+        {.require_non_empty_domain = true, .allow_metadata = allow_metadata});
+    if (addr.status != common::AddressDecodeStatus::Complete || !addr.target.IsValid()) {
+        return std::nullopt;
+    }
+    SsUdpDecodeResult result;
+    result.target = std::move(addr.target);
+    result.forwarded = std::move(addr.forwarded);
+    result.user_index = user_index;
+    const size_t payload_offset = std::min(addr.consumed, plaintext.size());
+    if (!scratch.MoveSuffixTo(payload_offset, result.target, result.payload)) {
+        return std::nullopt;
+    }
+    return result;
+}
 
 [[nodiscard]] std::optional<SsUdpDecodeResult> Make2022DecodeResult(
     size_t user_index,
@@ -331,6 +376,10 @@ struct PlaintextScratch {
         if (ciphertext_len < SsAeadCipher::kTagSize) {
             continue;
         }
+        if (candidate < end && !scratch.Prepare(ciphertext_len - SsAeadCipher::kTagSize)) {
+            return std::nullopt;
+        }
+        const auto ciphertext = std::span<const uint8_t>(datagram + body_offset, ciphertext_len);
         for (; candidate < end; ++candidate) {
             const auto& user = users[candidate];
             if (has_identity &&
@@ -339,32 +388,14 @@ struct PlaintextScratch {
                 break;
             }
             // The hash only narrows candidates; every collision must pass AEAD.
-            uint8_t* plain_dst = scratch.Prepare(ciphertext_len - SsAeadCipher::kTagSize);
-            if (!plain_dst) {
-                return std::nullopt;
-            }
-            std::array<uint8_t, 32> subkey{};
-            if (!Derive2022Subkey(user.derived_key.data(), user.derived_key.size,
-                                  separate.data(), kSs2022UdpSessionIdSize,
-                                  subkey.data())) {
-                OPENSSL_cleanse(subkey.data(), subkey.size());
-                continue;
-            }
-            std::array<uint8_t, 12> nonce{};
-            std::memcpy(nonce.data(), separate.data() + 4, nonce.size());
-            const bool decrypted = AeadDecrypt(
-                AeadAlgorithm(cipher_info.type),
-                std::span<const uint8_t>(subkey.data(), cipher_info.key_size),
-                nonce,
-                std::span<const uint8_t>(datagram + body_offset, ciphertext_len),
-                plain_dst);
-            OPENSSL_cleanse(subkey.data(), subkey.size());
-            if (!decrypted) {
+            if (!Decrypt2022AesBody(
+                    scratch, cipher_info.type, cipher_info.key_size,
+                    user.derived_key.span(), separate, ciphertext)) {
                 continue;
             }
             std::array<uint8_t, 8> client_session_id{};
             std::memcpy(client_session_id.data(), separate.data(), client_session_id.size());
-            auto parsed = Parse2022ClientBodyPlaintext(scratch.Span());
+            auto parsed = Parse2022BodyPlaintext(scratch.Span(), nullptr);
             if (!parsed) {
                 return std::nullopt;
             }
@@ -420,7 +451,7 @@ struct PlaintextScratch {
             plaintext.data() + kSs2022UdpSessionIdSize);
         const auto body = plaintext.subspan(
             kSs2022UdpSessionIdSize + kSs2022UdpPacketIdSize);
-        auto parsed = Parse2022ClientBodyPlaintext(body);
+        auto parsed = Parse2022BodyPlaintext(body, nullptr);
         if (!parsed) {
             return std::nullopt;
         }
@@ -505,7 +536,7 @@ struct PlaintextScratch {
     if (addr_size == 0 || body_key->empty() || (payload_len > 0 && !payload)) {
         return 0;
     }
-    const size_t body_header_size = response ? (1 + 8 + 8 + 2) : (1 + 8 + 2);
+    const size_t body_header_size = Ss2022BodyHeaderSize(response);
     const size_t body_plain_size = body_header_size + addr_size + payload_len;
     const size_t identity_count = response || psk_chain.size() < 2
         ? 0
@@ -520,14 +551,10 @@ struct PlaintextScratch {
     }
 
     uint8_t* body_out = output + header_bytes;
-    const bool wrote_body = response
-        ? Write2022ServerBodyPlaintext(
-              target, addr_size, payload, payload_len, state.client_session_id,
-              std::span<uint8_t>(body_out, body_plain_size))
-        : Write2022ClientBodyPlaintext(
-              target, addr_size, payload, payload_len,
-              std::span<uint8_t>(body_out, body_plain_size), forwarded);
-    if (!wrote_body) {
+    if (!Write2022BodyPlaintext(
+            response, target, addr_size, payload, payload_len,
+            state.client_session_id, std::span<uint8_t>(body_out, body_plain_size),
+            forwarded)) {
         return 0;
     }
 
@@ -611,7 +638,7 @@ struct PlaintextScratch {
     if (addr_size == 0 || state.key.size != 32 || (payload_len > 0 && !payload)) {
         return 0;
     }
-    const size_t body_header_size = response ? (1 + 8 + 8 + 2) : (1 + 8 + 2);
+    const size_t body_header_size = Ss2022BodyHeaderSize(response);
     const size_t body_plain_size = body_header_size + addr_size + payload_len;
     const size_t plain_size =
         kSs2022UdpSessionIdSize + kSs2022UdpPacketIdSize + body_plain_size;
@@ -624,14 +651,10 @@ struct PlaintextScratch {
     uint8_t* cipher_out = output + kSs2022UdpNonceSize;
     uint8_t* body_out =
         cipher_out + kSs2022UdpSessionIdSize + kSs2022UdpPacketIdSize;
-    const bool wrote_body = response
-        ? Write2022ServerBodyPlaintext(
-              target, addr_size, payload, payload_len, state.client_session_id,
-              std::span<uint8_t>(body_out, body_plain_size))
-        : Write2022ClientBodyPlaintext(
-              target, addr_size, payload, payload_len,
-              std::span<uint8_t>(body_out, body_plain_size), forwarded);
-    if (!wrote_body) {
+    if (!Write2022BodyPlaintext(
+            response, target, addr_size, payload, payload_len,
+            state.client_session_id, std::span<uint8_t>(body_out, body_plain_size),
+            forwarded)) {
         return 0;
     }
     std::memcpy(cipher_out,
@@ -813,56 +836,19 @@ std::optional<SsUdpDecodeResult> DecodeUdpPacket(
         return std::nullopt;
     }
 
-    const uint8_t* salt = datagram;
-    const uint8_t* cipher = datagram + salt_size;
-    const size_t cipherlen = datagram_len - salt_size;
-    const size_t plaintext_len = cipherlen - SsAeadCipher::kTagSize;
+    const auto salt = std::span<const uint8_t>(datagram, salt_size);
+    const auto ciphertext = std::span<const uint8_t>(datagram + salt_size, datagram_len - salt_size);
     PlaintextScratch scratch;
-    uint8_t* plain_dst = scratch.Prepare(plaintext_len);
-    if (!plain_dst) {
+    if (!scratch.Prepare(ciphertext.size() - SsAeadCipher::kTagSize)) {
         return std::nullopt;
     }
 
     for (size_t i = 0; i < users.size(); ++i) {
-        const auto& user = users[i];
-
-        std::array<uint8_t, 64> subkey{};
-        if (!DeriveSsSubkey(user.derived_key.data(), key_size,
-                          salt, salt_size,
-                          subkey.data())) {
-            OPENSSL_cleanse(subkey.data(), subkey.size());
+        if (!DecryptClassicUdpToScratch(
+                scratch, cipher_type, key_size, users[i].derived_key.span(), salt, ciphertext)) {
             continue;
         }
-
-        const bool decrypted = AeadDecrypt(
-            AeadAlgorithm(cipher_type),
-            std::span<const uint8_t>(subkey.data(), key_size),
-            kZeroNonce,
-            std::span<const uint8_t>(cipher, cipherlen),
-            plain_dst);
-        OPENSSL_cleanse(subkey.data(), subkey.size());
-        if (!decrypted) {
-            continue;
-        }
-        auto addr = common::DecodeAddress(
-            scratch.Span(),
-            common::AddressWireFormat::Socks5,
-            {.require_non_empty_domain = true, .allow_metadata = true});
-        if (addr.status != common::AddressDecodeStatus::Complete || !addr.target.IsValid()) {
-            return std::nullopt;
-        }
-
-        SsUdpDecodeResult result;
-        result.target = std::move(addr.target);
-        result.forwarded = std::move(addr.forwarded);
-        result.user_index = i;
-
-        const size_t payload_offset = std::min(addr.consumed, plaintext_len);
-        if (!scratch.MoveSuffixTo(payload_offset, result.target, result.payload)) {
-            return std::nullopt;
-        }
-
-        return result;
+        return FinishClassicUdpDecode(scratch, true, i);
     }
 
     return std::nullopt;
@@ -914,52 +900,14 @@ std::optional<SsUdpDecodeResult> DecodeUdpPacketWithKey(
         return std::nullopt;
     }
 
-    const uint8_t* salt = datagram;
-    const uint8_t* cipher = datagram + salt_size;
-    const size_t cipherlen = datagram_len - salt_size;
-    const size_t plaintext_len = cipherlen - SsAeadCipher::kTagSize;
-
-    std::array<uint8_t, 64> subkey{};
-    if (!DeriveSsSubkey(master_key.data(), key_size,
-                      salt, salt_size,
-                      subkey.data())) {
-        OPENSSL_cleanse(subkey.data(), subkey.size());
-        return std::nullopt;
-    }
-
+    const auto salt = std::span<const uint8_t>(datagram, salt_size);
+    const auto ciphertext = std::span<const uint8_t>(datagram + salt_size, datagram_len - salt_size);
     PlaintextScratch scratch;
-    uint8_t* plain_dst = scratch.Prepare(plaintext_len);
-    if (!plain_dst) {
-        OPENSSL_cleanse(subkey.data(), subkey.size());
+    if (!scratch.Prepare(ciphertext.size() - SsAeadCipher::kTagSize) ||
+        !DecryptClassicUdpToScratch(scratch, cipher_type, key_size, master_key, salt, ciphertext)) {
         return std::nullopt;
     }
-    const bool decrypted = AeadDecrypt(
-        AeadAlgorithm(cipher_type),
-        std::span<const uint8_t>(subkey.data(), key_size),
-        kZeroNonce,
-        std::span<const uint8_t>(cipher, cipherlen),
-        plain_dst);
-    OPENSSL_cleanse(subkey.data(), subkey.size());
-    if (!decrypted) {
-        return std::nullopt;
-    }
-
-    auto addr = common::DecodeAddress(
-        scratch.Span(),
-        common::AddressWireFormat::Socks5,
-        {.require_non_empty_domain = true, .allow_metadata = false});
-    if (addr.status != common::AddressDecodeStatus::Complete || !addr.target.IsValid()) {
-        return std::nullopt;
-    }
-
-    SsUdpDecodeResult result;
-    result.target = std::move(addr.target);
-
-    const size_t payload_offset = std::min(addr.consumed, plaintext_len);
-    if (!scratch.MoveSuffixTo(payload_offset, result.target, result.payload)) {
-        return std::nullopt;
-    }
-    return result;
+    return FinishClassicUdpDecode(scratch, false);
 }
 
 bool Init2022UdpSessionState(
@@ -1031,28 +979,11 @@ std::optional<SsUdpDecodeResult> Decode2022UdpResponsePacket(
         packet_id = common::LoadU64BE(separate.data() + kSs2022UdpSessionIdSize);
         const size_t body_offset = kSs2022UdpSeparateHeaderSize;
         const size_t ciphertext_len = datagram_len - body_offset;
-        uint8_t* plain_dst = scratch.Prepare(ciphertext_len - SsAeadCipher::kTagSize);
-        if (!plain_dst) {
-            return std::nullopt;
-        }
-
-        std::array<uint8_t, 32> subkey{};
-        if (!Derive2022Subkey(state.key.data(), state.key.size,
-                              separate.data(), kSs2022UdpSessionIdSize,
-                              subkey.data())) {
-            OPENSSL_cleanse(subkey.data(), subkey.size());
-            return std::nullopt;
-        }
-        std::array<uint8_t, 12> nonce{};
-        std::memcpy(nonce.data(), separate.data() + 4, nonce.size());
-        const bool decrypted = AeadDecrypt(
-            AeadAlgorithm(state.cipher_info.type),
-            std::span<const uint8_t>(subkey.data(), state.cipher_info.key_size),
-            nonce,
-            std::span<const uint8_t>(datagram + body_offset, ciphertext_len),
-            plain_dst);
-        OPENSSL_cleanse(subkey.data(), subkey.size());
-        if (!decrypted) {
+        if (!scratch.Prepare(ciphertext_len - SsAeadCipher::kTagSize) ||
+            !Decrypt2022AesBody(
+                scratch, state.cipher_info.type, state.cipher_info.key_size,
+                state.key.span(), separate,
+                std::span<const uint8_t>(datagram + body_offset, ciphertext_len))) {
             return std::nullopt;
         }
         body_span = scratch.Span();
@@ -1088,7 +1019,7 @@ std::optional<SsUdpDecodeResult> Decode2022UdpResponsePacket(
         return std::nullopt;
     }
 
-    auto parsed = Parse2022ServerBodyPlaintext(body_span, state.client_session_id);
+    auto parsed = Parse2022BodyPlaintext(body_span, &state.client_session_id);
     if (!parsed) {
         return std::nullopt;
     }

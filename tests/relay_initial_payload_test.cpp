@@ -46,7 +46,7 @@ common::MultiBuffer Payload(size_t size) {
 struct Endpoint : transport::TimeoutEvent,
                   transport::MultiBufferReader,
                   transport::MultiBufferWriter,
-                  transport::LogicalLinkControl {
+                  transport::LinkControl {
     common::MultiBuffer input;
     net::io_context* io = nullptr;
     bool phase_expired = false;
@@ -150,16 +150,16 @@ struct Endpoint : transport::TimeoutEvent,
     void CloseAbortive() noexcept override {}
     void SetIdleTimeout(std::chrono::seconds) noexcept override {}
     void SetWriteTimeout(std::chrono::seconds) noexcept override {}
-    bool StartPhaseDeadline(std::chrono::seconds timeout) override {
-        if (!io) return false;
+    transport::PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout) override {
+        if (!io || timeout <= std::chrono::seconds::zero()) return {};
         ++phase_generation;
         phase_expired = false;
         phase_flags = 0;
         const auto maximum = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds::max());
         const auto delay = timeout >= maximum ? std::chrono::milliseconds::max()
             : std::chrono::duration_cast<std::chrono::milliseconds>(timeout);
-        if (!transport::TimeoutScheduler::ForIoContext(*io).ScheduleAfter(delay, *this)) return false;
-        return true;
+        if (!transport::TimeoutScheduler::ForIoContext(*io).ScheduleAfter(delay, *this)) return {};
+        return {&phase_flags, 1, &phase_generation, phase_generation};
     }
     void OnTimeout() override {
         phase_expired = true;
@@ -180,7 +180,7 @@ struct Endpoint : transport::TimeoutEvent,
         return expired;
     }
     [[nodiscard]] transport::Link AsLink() noexcept {
-        return {this, this, static_cast<transport::LogicalLinkControl*>(this)};
+        return {this, this, this};
     }
 };
 
@@ -208,7 +208,6 @@ public:
         throw std::logic_error("relay reads MultiBuffer only");
     }
     void ShutdownWrite() override {}
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return true; }
 
 protected:

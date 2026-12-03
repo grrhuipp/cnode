@@ -135,7 +135,6 @@ public:
         return inner_->Cancellation();
     }
     bool IsOpen() const override;
-    int NativeHandle() const override;
 
 private:
     TcpStream* BaseTcpStream() override;

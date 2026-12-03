@@ -8,7 +8,7 @@
 #include <span>
 #include <string_view>
 
-namespace proxy {
+namespace common {
 
 // 两个入口都在返回前擦除 hasher：其内部状态含全部输入（密钥材料）的压缩结果。
 
@@ -37,4 +37,4 @@ inline void Blake3DeriveKey(std::string_view context,
     OPENSSL_cleanse(&hasher, sizeof(hasher));
 }
 
-}  // namespace proxy
+}  // namespace common

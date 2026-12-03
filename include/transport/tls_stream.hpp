@@ -129,7 +129,6 @@ public:
     void Close() override;
     void CloseAbortive() override;
     void Cancel() noexcept override;
-    int NativeHandle() const override;
     bool IsOpen() const override;
 
     // Return decrypted handshake read-ahead before OpenSSL's unread plaintext.

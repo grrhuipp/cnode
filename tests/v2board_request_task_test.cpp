@@ -7,11 +7,13 @@
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/cancellation_signal.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/read.hpp>
 #include <asio/read_until.hpp>
 #include <asio/streambuf.hpp>
 #include <asio/thread_pool.hpp>
 #include <asio/write.hpp>
 #include <algorithm>
+#include <zlib.h>
 
 #include <exception>
 #include <stdexcept>
@@ -314,5 +316,335 @@ INSTANTIATE_TEST_SUITE_P(RealHttp, PanelHttpConsumer, testing::Values(
     "interim-large-legal", "interim-total-over", "chunk-line-legal", "chunk-line-over",
     "trailer-line-legal", "trailer-line-over", "trailer-many-legal",
     "trailer-total-legal", "trailer-total-over", "combined-budget-over"));
+
+std::string GzipCompress(std::string_view input) {
+    z_stream zs{};
+    if (deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        throw std::runtime_error("deflateInit2 failed");
+    }
+    struct Guard {
+        z_stream& s;
+        ~Guard() { deflateEnd(&s); }
+    } guard{zs};
+
+    std::string out;
+    std::array<uint8_t, 16384> chunk{};
+    size_t offset = 0;
+    while (offset < input.size()) {
+        const size_t step = std::min<size_t>(input.size() - offset, 1u << 20);
+        zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(input.data() + offset));
+        zs.avail_in = static_cast<uInt>(step);
+        offset += step;
+        const int flush = offset == input.size() ? Z_FINISH : Z_NO_FLUSH;
+        int rc = Z_OK;
+        do {
+            zs.next_out = chunk.data();
+            zs.avail_out = static_cast<uInt>(chunk.size());
+            rc = deflate(&zs, flush);
+            if (rc == Z_STREAM_ERROR) throw std::runtime_error("deflate failed");
+            out.append(reinterpret_cast<const char*>(chunk.data()), chunk.size() - zs.avail_out);
+        } while (zs.avail_out == 0);
+    }
+    if (input.empty()) {
+        zs.next_in = nullptr;
+        zs.avail_in = 0;
+        int rc = Z_OK;
+        do {
+            zs.next_out = chunk.data();
+            zs.avail_out = static_cast<uInt>(chunk.size());
+            rc = deflate(&zs, Z_FINISH);
+            out.append(reinterpret_cast<const char*>(chunk.data()), chunk.size() - zs.avail_out);
+        } while (rc != Z_STREAM_END);
+    }
+    return out;
+}
+
+net::awaitable<std::pair<std::string, std::string>> ReadSingleHttpRequest(
+    tcp::socket& socket, net::streambuf& buffer) {
+    co_await net::async_read_until(socket, buffer, "\r\n\r\n", net::use_awaitable);
+    const auto raw = buffer.data();
+    const std::string_view all(static_cast<const char*>(raw.data()), raw.size());
+    const size_t head_end = all.find("\r\n\r\n") + 4;
+    std::string head(all.substr(0, head_end));
+    buffer.consume(head_end);
+
+    size_t content_length = 0;
+    size_t pos = 0;
+    while (pos < head.size()) {
+        const size_t eol = head.find("\r\n", pos);
+        if (eol == std::string::npos || eol == pos) break;
+        std::string_view line(head.data() + pos, eol - pos);
+        if (line.starts_with("Content-Length: ")) {
+            content_length = std::stoull(std::string(line.substr(16)));
+        }
+        pos = eol + 2;
+    }
+    if (buffer.size() < content_length) {
+        co_await net::async_read(
+            socket, buffer, net::transfer_exactly(content_length - buffer.size()), net::use_awaitable);
+    }
+    std::string body(content_length, '\0');
+    std::istream is(&buffer);
+    is.read(body.data(), static_cast<std::streamsize>(content_length));
+    co_return std::pair{std::move(head), std::move(body)};
+}
+
+TEST(PanelKeepAlivePool, SharesSingleTcpConnectionAcrossMultipleNodesOfSamePanel) {
+    net::io_context io;
+    net::thread_pool decoder(1);
+    ::app::DnsConfig dns_config{.servers = {{net::ip::address_v4::loopback(), 53}}};
+    ::app::DNSWorker resolver(io, dns_config, 16);
+    tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+    const std::string host = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
+
+    auto make_node = [&](int node_id) {
+        ::api::Config cfg;
+        cfg.Name = "shared-panel";
+        cfg.Key = "shared-secret";
+        cfg.NodeID = node_id;
+        cfg.NodeType = "vless";
+        cfg.APIHost = host;
+        cfg.RequestTimeout = 2s;
+        return ::api::CreatePanelClient(io, std::move(cfg), resolver);
+    };
+    auto node1 = make_node(1);
+    auto node2 = make_node(2);
+
+    size_t accepted_connections = 0;
+    size_t requests_served = 0;
+    std::exception_ptr failure;
+
+    auto serve = [&]() -> net::awaitable<void> {
+        auto socket = co_await acceptor.async_accept(net::use_awaitable);
+        ++accepted_connections;
+        net::streambuf buf;
+        for (int i = 0; i < 4; ++i) {
+            auto [head, req_body] = co_await ReadSingleHttpRequest(socket, buf);
+            EXPECT_NE(head.find("Connection: keep-alive\r\n"), std::string::npos);
+            EXPECT_NE(head.find("Accept-Encoding: gzip\r\n"), std::string::npos);
+            EXPECT_NE(head.find("token=shared-secret"), std::string::npos);
+            ++requests_served;
+            std::string body = R"({"users":[]})";
+            if (head.find("/config?") != std::string::npos) {
+                const bool first = head.find("node_id=1&") != std::string::npos;
+                body = first ? R"({"server_port":10001,"network":"tcp","tls":0})"
+                             : R"({"server_port":10002,"network":"tcp","tls":0})";
+            } else if (head.starts_with("POST ")) {
+                EXPECT_EQ(req_body, R"({"7":[100,200]})");
+                body = R"({"data":"ok"})";
+            }
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body;
+            co_await net::async_write(socket, net::buffer(resp), net::use_awaitable);
+        }
+    };
+
+    auto client_flow = [&]() -> net::awaitable<void> {
+        const auto info1 = co_await node1->GetNodeInfo({});
+        EXPECT_TRUE(info1.Ok());
+        EXPECT_EQ(info1.node_info->Port, 10001);
+
+        const auto info2 = co_await node2->GetNodeInfo({});
+        EXPECT_TRUE(info2.Ok());
+        EXPECT_EQ(info2.node_info->Port, 10002);
+
+        const auto users1 = co_await node1->GetUserList({}, decoder.get_executor());
+        EXPECT_TRUE(users1.Ok());
+
+        const bool pushed = co_await node2->ReportUserTraffic(
+            {::api::UserTraffic{.UID = 7, .Upload = 100, .Download = 200}});
+        EXPECT_TRUE(pushed);
+
+        co_await resolver.AsyncJoin();
+    };
+
+    net::co_spawn(io, serve(), [&](std::exception_ptr e) { if (e) failure = e; });
+    net::co_spawn(io, client_flow(), [&](std::exception_ptr e) { if (e) failure = e; });
+    io.run();
+    if (failure) std::rethrow_exception(failure);
+    EXPECT_EQ(accepted_connections, 1u);
+    EXPECT_EQ(requests_served, 4u);
+}
+
+TEST(PanelKeepAlivePool, EvictsConnectionCloseAndPeerClosedIdleSocketsAndNeverRetriesStartedPush) {
+    net::io_context io;
+    net::thread_pool decoder(1);
+    ::app::DnsConfig dns_config{.servers = {{net::ip::address_v4::loopback(), 53}}};
+    ::app::DNSWorker resolver(io, dns_config, 16);
+    tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+
+    ::api::Config cfg;
+    cfg.Name = "evict-panel";
+    cfg.Key = "evict-secret";
+    cfg.NodeID = 1;
+    cfg.NodeType = "vless";
+    cfg.APIHost = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
+    cfg.RequestTimeout = 2s;
+    auto client = ::api::CreatePanelClient(io, std::move(cfg), resolver);
+
+    size_t accepted_connections = 0;
+    size_t push_attempts = 0;
+    std::exception_ptr failure;
+
+    auto serve = [&]() -> net::awaitable<void> {
+        // Conn 1: responds with explicit Connection: close -> client must not pool it.
+        {
+            auto s1 = co_await acceptor.async_accept(net::use_awaitable);
+            ++accepted_connections;
+            net::streambuf b1;
+            (void)co_await ReadSingleHttpRequest(s1, b1);
+            const std::string body = R"({"users":[]})";
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\nETag: \"e1\"\r\nConnection: close\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body;
+            co_await net::async_write(s1, net::buffer(resp), net::use_awaitable);
+        }
+        // Conn 2: responds keep-alive, then server closes idle socket before next request.
+        {
+            auto s2 = co_await acceptor.async_accept(net::use_awaitable);
+            ++accepted_connections;
+            net::streambuf b2;
+            (void)co_await ReadSingleHttpRequest(s2, b2);
+            const std::string body = R"({"users":[]})";
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\nETag: \"e2\"\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body;
+            co_await net::async_write(s2, net::buffer(resp), net::use_awaitable);
+            s2.close();
+        }
+        // Conn 3: client detected s2 FIN via MSG_PEEK, reconnected on s3, then /push
+        // starts on s3 (reused) and server drops mid-response -> client MUST NOT retry /push!
+        {
+            auto s3 = co_await acceptor.async_accept(net::use_awaitable);
+            ++accepted_connections;
+            net::streambuf b3;
+            (void)co_await ReadSingleHttpRequest(s3, b3);
+            const std::string body = R"({"users":[]})";
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\nETag: \"e3\"\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body;
+            co_await net::async_write(s3, net::buffer(resp), net::use_awaitable);
+
+            // Second request on s3 is POST /push: read full request, then drop without response!
+            (void)co_await ReadSingleHttpRequest(s3, b3);
+            ++push_attempts;
+            s3.close();
+        }
+    };
+
+    auto client_flow = [&]() -> net::awaitable<void> {
+        const auto r1 = co_await client->GetUserList({}, decoder.get_executor());
+        EXPECT_TRUE(r1.Ok());
+        EXPECT_EQ(r1.etag, "e1");
+
+        const auto r2 = co_await client->GetUserList({}, decoder.get_executor());
+        EXPECT_TRUE(r2.Ok());
+        EXPECT_EQ(r2.etag, "e2");
+
+        // Let kernel deliver s2's FIN on loopback before next checkout.
+        net::steady_timer pause(io, 10ms);
+        co_await pause.async_wait(net::use_awaitable);
+
+        const auto r3 = co_await client->GetUserList({}, decoder.get_executor());
+        EXPECT_TRUE(r3.Ok());
+        EXPECT_EQ(r3.etag, "e3");
+
+        const bool pushed = co_await client->ReportUserTraffic(
+            {::api::UserTraffic{.UID = 1, .Upload = 10, .Download = 20}});
+        EXPECT_FALSE(pushed);
+
+        co_await resolver.AsyncJoin();
+    };
+
+    net::co_spawn(io, serve(), [&](std::exception_ptr e) { if (e) failure = e; });
+    net::co_spawn(io, client_flow(), [&](std::exception_ptr e) { if (e) failure = e; });
+    io.run();
+    if (failure) std::rethrow_exception(failure);
+    EXPECT_EQ(accepted_connections, 3u);
+    EXPECT_EQ(push_attempts, 1u);
+}
+
+TEST(PanelKeepAlivePool, DecompressesGzipResponsesAndRejectsOversizedGzipBomb) {
+    net::io_context io;
+    net::thread_pool decoder(1);
+    ::app::DnsConfig dns_config{.servers = {{net::ip::address_v4::loopback(), 53}}};
+    ::app::DNSWorker resolver(io, dns_config, 16);
+    tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+
+    ::api::Config cfg;
+    cfg.Name = "gzip-panel";
+    cfg.Key = "gzip-secret";
+    cfg.NodeID = 1;
+    cfg.NodeType = "vless";
+    cfg.APIHost = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
+    cfg.RequestTimeout = 5s;
+    auto client = ::api::CreatePanelClient(io, std::move(cfg), resolver);
+
+    const std::string compressed_ok = GzipCompress(
+        R"({"users":[{"id":9,"uuid":"00112233-4455-6677-8899-aabbccddeeff","speed_limit":0,"device_limit":0}]})");
+    // 64 MiB + 1 KiB of zeros compresses to ~286 KiB on the wire, testing the 64 MiB decoded cap!
+    const std::string bomb_plain(64 * 1024 * 1024 + 1024, '0');
+    const std::string compressed_bomb = GzipCompress(bomb_plain);
+    ASSERT_LT(compressed_bomb.size(), 512 * 1024u);
+
+    size_t accepted_connections = 0;
+    std::exception_ptr failure;
+
+    auto serve = [&]() -> net::awaitable<void> {
+        auto socket = co_await acceptor.async_accept(net::use_awaitable);
+        ++accepted_connections;
+        net::streambuf buf;
+
+        // Exchange 1: valid gzip 200 OK over keep-alive.
+        (void)co_await ReadSingleHttpRequest(socket, buf);
+        const std::string r1 =
+            "HTTP/1.1 200 OK\r\nETag: \"gz-1\"\r\nContent-Encoding: gzip\r\nContent-Length: " +
+            std::to_string(compressed_ok.size()) + "\r\n\r\n" + compressed_ok;
+        co_await net::async_write(socket, net::buffer(r1), net::use_awaitable);
+
+        // Exchange 2 (same socket!): 304 Not Modified carrying Content-Encoding: gzip metadata.
+        (void)co_await ReadSingleHttpRequest(socket, buf);
+        const std::string r2 =
+            "HTTP/1.1 304 Not Modified\r\nETag: \"gz-1\"\r\nContent-Encoding: gzip\r\n\r\n";
+        co_await net::async_write(socket, net::buffer(r2), net::use_awaitable);
+
+        // Exchange 3 (same socket!): gzip bomb (> 64 MiB decoded).
+        (void)co_await ReadSingleHttpRequest(socket, buf);
+        const std::string r3 =
+            "HTTP/1.1 200 OK\r\nETag: \"gz-bomb\"\r\nContent-Encoding: gzip\r\nContent-Length: " +
+            std::to_string(compressed_bomb.size()) + "\r\n\r\n" + compressed_bomb;
+        IoErrorCode ignored;
+        co_await net::async_write(socket, net::buffer(r3),
+            net::redirect_error(net::use_awaitable, ignored));
+    };
+
+    auto client_flow = [&]() -> net::awaitable<void> {
+        const auto ok_res = co_await client->GetUserList({}, decoder.get_executor());
+        EXPECT_TRUE(ok_res.Ok());
+        EXPECT_EQ(ok_res.users.size(), 1u);
+        if (ok_res.users.size() == 1u) {
+            EXPECT_EQ(ok_res.users[0].UID, 9);
+        }
+        EXPECT_EQ(ok_res.etag, "gz-1");
+
+        const auto nm_res = co_await client->GetUserList("gz-1", decoder.get_executor());
+        EXPECT_TRUE(nm_res.Ok());
+        EXPECT_TRUE(nm_res.not_modified);
+
+        const auto bomb_res = co_await client->GetUserList("gz-1", decoder.get_executor());
+        EXPECT_FALSE(bomb_res.Ok());
+        EXPECT_NE(bomb_res.error_msg.find("HTTP body too large"), std::string::npos)
+            << "actual: " << bomb_res.error_msg;
+
+        co_await resolver.AsyncJoin();
+    };
+
+    net::co_spawn(io, serve(), [&](std::exception_ptr e) { if (e) failure = e; });
+    net::co_spawn(io, client_flow(), [&](std::exception_ptr e) { if (e) failure = e; });
+    io.run();
+    if (failure) std::rethrow_exception(failure);
+    EXPECT_EQ(accepted_connections, 1u);
+}
 }  // namespace
 

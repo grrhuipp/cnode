@@ -1,5 +1,5 @@
-#include "proxy/vless/vless_encryption.hpp"
-#include "proxy/blake3.hpp"
+#include "vless_encryption.hpp"
+#include "common/blake3.hpp"
 #include "common/byte_reader.hpp"
 #include "common/scoped_cleanse.hpp"
 #include "infra/log.hpp"
@@ -304,7 +304,7 @@ BuildVlessEncryptionClientNfsHello(
             return std::nullopt;
         }
 
-        Blake3Digest(config.client_keys[i + 1].public_key, relays.first(kHashSize));
+        common::Blake3Digest(config.client_keys[i + 1].public_key, relays.first(kHashSize));
         last_ctr = VlessEncryptionCtr::Create(hello.nfs_key.bytes,
                                               IvSpan(hello.iv));
         if (!last_ctr ||
@@ -387,7 +387,7 @@ OpenVlessEncryptionClientNfsHello(
             return std::nullopt;
         }
         std::array<uint8_t, kHashSize> expected_hash;
-        Blake3Digest(config.server_keys[i + 1].public_key, expected_hash);
+        common::Blake3Digest(config.server_keys[i + 1].public_key, expected_hash);
         if (CRYPTO_memcmp(expected_hash.data(), relays.data(), kHashSize) != 0) {
             return std::nullopt;
         }
@@ -730,7 +730,7 @@ OpenEncryptedClientPfsPublic(
     return client_public;
 }
 
-net::awaitable<tl::expected<void, VlessEncryptionHandshakeFailure>> ReadAndOpenPadding(proxy::BufferedStreamReader& reader,
+net::awaitable<tl::expected<void, VlessEncryptionHandshakeFailure>> ReadAndOpenPadding(transport::BufferedStreamReader& reader,
                                         VlessEncryptionAead& aead) {
     std::array<uint8_t, kVlessEncryptionEncryptedLengthSize>
         encrypted_length{};
@@ -918,7 +918,7 @@ net::awaitable<tl::expected<void, VlessEncryptionHandshakeFailure>> ReadAndOpenP
 }  // namespace
 net::awaitable<VlessEncryptionHandshakeResult>
 RunVlessEncryptionClientHandshake(
-    proxy::BufferedStreamReader& raw_reader,
+    transport::BufferedStreamReader& raw_reader,
     transport::MultiBufferWriter& raw_writer,
     const VlessEncryptionConfig& config,
     VlessEncryptionClientTicketCache* ticket_cache,
@@ -1042,7 +1042,7 @@ RunVlessEncryptionClientHandshake(
 namespace {
 net::awaitable<VlessEncryptionHandshakeResult> ResumeServerTicket(
     app::GroupCoordinator& coordinator,
-    proxy::BufferedStreamReader& raw_reader, transport::MultiBufferWriter& raw_writer,
+    transport::BufferedStreamReader& raw_reader, transport::MultiBufferWriter& raw_writer,
     const std::shared_ptr<const VlessEncryptionConfig>& namespace_config,
     std::string_view inbound_tag, uint32_t worker_id, const VlessEncryptionServerNfsOpenResult& nfs,
     VlessEncryptionAead& nfs_aead, VlessEncryptionAeadCipher cipher) {
@@ -1093,7 +1093,7 @@ net::awaitable<VlessEncryptionHandshakeResult> ResumeServerTicket(
 }
 
 net::awaitable<VlessEncryptionHandshakeResult> CompleteServerPfs(
-    proxy::BufferedStreamReader& raw_reader, transport::MultiBufferWriter& raw_writer,
+    transport::BufferedStreamReader& raw_reader, transport::MultiBufferWriter& raw_writer,
     const VlessEncryptionConfig& config, const VlessEncryptionServerNfsOpenResult& nfs,
     VlessEncryptionAead& nfs_aead, VlessEncryptionAeadCipher cipher) {
     auto encrypted_client_public = std::make_unique_for_overwrite<
@@ -1171,7 +1171,7 @@ net::awaitable<VlessEncryptionHandshakeResult> CompleteServerPfs(
 net::awaitable<VlessEncryptionHandshakeResult>
 RunVlessEncryptionServerHandshake(
     app::GroupCoordinator& coordinator,
-    proxy::BufferedStreamReader& raw_reader,
+    transport::BufferedStreamReader& raw_reader,
     transport::MultiBufferWriter& raw_writer,
     const std::shared_ptr<const VlessEncryptionConfig>& namespace_config,
     std::string_view inbound_tag, uint32_t worker_id) {

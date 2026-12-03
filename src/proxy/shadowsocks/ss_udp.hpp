@@ -3,9 +3,9 @@
 #include "app/user_store.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/target_address.hpp"
-#include "proxy/expiring_keyed_map.hpp"
+#include "common/expiring_keyed_map.hpp"
 #include "proxy/packet_inbound.hpp"
-#include "proxy/shadowsocks/shadowsocks_protocol.hpp"
+#include "shadowsocks_protocol.hpp"
 #include "transport/link.hpp"
 
 #include <algorithm>
@@ -71,7 +71,7 @@ public:
 
 private:
     static constexpr size_t kKeyBytes = 1 + KeyBytes::kMaxSize + 8;
-    using Map = ExpiringKeyedMap<kKeyBytes, Ss2022UdpReplayWindow,
+    using Map = common::ExpiringKeyedMap<kKeyBytes, Ss2022UdpReplayWindow,
                                  std::chrono::steady_clock::time_point>;
 
     std::unique_ptr<Map> sessions_;

@@ -1,5 +1,5 @@
-#include "proxy/vless/vless_encryption.hpp"
-#include "proxy/blake3.hpp"
+#include "vless_encryption.hpp"
+#include "common/blake3.hpp"
 #include "common/byte_reader.hpp"
 #include "common/scoped_cleanse.hpp"
 
@@ -234,7 +234,7 @@ std::optional<VlessEncryptionAead> VlessEncryptionAead::Create(
 
     VlessEncryptionAead aead;
     std::array<uint8_t, kVlessEncryptionAeadKeySize> derived;
-    Blake3DeriveKey(
+    common::Blake3DeriveKey(
         std::string_view(reinterpret_cast<const char*>(context.data()), context.size()),
         {key},
         derived);
@@ -346,7 +346,7 @@ std::optional<VlessEncryptionCtr> VlessEncryptionCtr::Create(
     std::span<const uint8_t, kVlessEncryptionCtrIvSize> iv) noexcept {
     VlessEncryptionCtr ctr;
     std::array<uint8_t, kVlessEncryptionCtrKeySize> derived;
-    Blake3DeriveKey(kVlessCtrContext, {key}, derived);
+    common::Blake3DeriveKey(kVlessCtrContext, {key}, derived);
     const int rc = AES_set_encrypt_key(derived.data(), 256, &ctr.key_);
     OPENSSL_cleanse(derived.data(), derived.size());
     if (rc != 0) {

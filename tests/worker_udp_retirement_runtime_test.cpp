@@ -179,7 +179,7 @@ class DelayedOutbound final : public ::proxy::Outbound {
 public:
     class Endpoint final : public transport::MultiBufferReader,
                            public transport::MultiBufferWriter,
-                           public transport::LogicalLinkControl {
+                           public transport::LinkControl {
     public:
         Endpoint(common::Context& ctx, const std::string& tag, FixtureState& state)
             : ctx_(ctx), tag_(tag), state_(state) {}
@@ -254,7 +254,7 @@ public:
         }
         void Close() noexcept override { Cancel(); }
         [[nodiscard]] transport::Link AsLink() noexcept {
-            return {this, this, static_cast<transport::LogicalLinkControl*>(this)};
+            return {this, this, this};
         }
     private:
         common::Context& ctx_;

@@ -1,12 +1,12 @@
 #pragma once
-#include "proxy/handshake_errors.hpp"
+#include "../handshake_errors.hpp"
 #include "proxy/ss_cipher.hpp"
 #include "app/user_store.hpp"
 #include "common/length_prefixed_packet_buffer.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/asio_types.hpp"
 #include "common/byte_reader.hpp"
-#include "proxy/aead.hpp"
+#include "common/aead.hpp"
 #include "transport/async_stream.hpp"
 #include "transport/link.hpp"
 
@@ -96,7 +96,7 @@ public:
 
 private:
     SsCipherType type_;
-    proxy::AeadContext context_;
+    common::AeadContext context_;
 };
 
 static constexpr size_t kMaxChunkPayload = 0x3FFF;

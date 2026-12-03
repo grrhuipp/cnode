@@ -1,54 +1,43 @@
 #pragma once
 
 #include "transport/quic_listener.hpp"
-#include "app/inbound_handler.hpp"
-#include "app/rate_limiter.hpp"
 #include "common/allocator.hpp"
-#include "common/multi_buffer.hpp"
-#include "common/hash.hpp"
-#include "common/session.hpp"
-#include "app/user_online_tracker.hpp"
 #include "common/asio_types.hpp"
-
+#include "common/hash.hpp"
+#include "common/multi_buffer.hpp"
+#include "common/session.hpp"
 #include "common/target_address.hpp"
 #include "transport/async_stream.hpp"
+#include "transport/connection_timeouts.hpp"
 #include "transport/hysteria_wire.hpp"
+
 #include <asio/steady_timer.hpp>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <cstddef>
 #include <unordered_map>
 
 namespace common {
-
 class AwaitableTaskGroup;
-
 }  // namespace common
+
 struct ngtcp2_cid;
-namespace app { struct ReceiverSettings; }
 
 namespace transport {
 
 class InboundTransportStreamHandler;
 class SslContext;
 
-void PrepareHysteriaServerSecurity(HysteriaVersion version, StreamSettings& stream_settings);
-
-[[nodiscard]] inline const HysteriaSettings* GetSettings(
-    const app::BuildRequest& request) noexcept {
-    return request.settings ? std::get_if<HysteriaSettings>(request.settings.get()) : nullptr;
-}
 inline constexpr size_t kServerConnectionIdLength = 18;
 // A routing prefix leaves the remainder of the server CID unpredictable.
 void EncodeWorkerServerCid(ngtcp2_cid& cid, size_t length, uint32_t worker_id) noexcept;
@@ -92,14 +81,6 @@ struct ConnectionIdHash {
 
 class HysteriaConnection;
 struct HysteriaSocketState;
-struct HysteriaAdmission {
-    explicit HysteriaAdmission(app::DatagramSessionEnvironment value);
-    app::DatagramSessionEnvironment environment;
-    const HysteriaSettings* settings;
-    const SslContext* ssl_context;
-};
-
-
 
 class QuicStreamState final {
 public:
@@ -189,7 +170,6 @@ public:
     void Cancel() noexcept override;
     void Close() override;
     void CloseAbortive() override;
-    [[nodiscard]] int NativeHandle() const override { return -1; }
     [[nodiscard]] bool IsOpen() const override;
 
 protected:
@@ -242,14 +222,22 @@ public:
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer packet) override;
     [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& packet) noexcept override;
     common::CancellationSource& Cancellation() noexcept override { return cancellation_; }
+    void SetIdleTimeout(std::chrono::seconds timeout) noexcept override;
+    void SetWriteTimeout(std::chrono::seconds timeout) noexcept override;
+    [[nodiscard]] PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout) override;
+    void ClearPhaseDeadline() noexcept override;
+    [[nodiscard]] bool ConsumeTimeout() noexcept override;
     void Cancel() noexcept override;
     void Close() noexcept override;
 
 private:
+    friend class ConnectionTimeouts<UdpSessionStream>;
+    void OnTimeout(common::ErrorCode reason) noexcept;
     void WakeReader() noexcept;
 
     uint32_t session_id_;
     std::weak_ptr<HysteriaConnection> owner_;
+    ConnectionTimeouts<UdpSessionStream> timeouts_;
     common::SignalChannel signal_;
     common::SignalChannel room_signal_;
     common::RingDeque<common::MultiBuffer> input_;
@@ -258,6 +246,7 @@ private:
     bool cancelled_ = false;
     bool closed_ = false;
 };
+
 // Worker-local sockets, receive staging and native send ownership; connection
 // expiry rides the Worker's TimeoutScheduler. Each accepted QUIC connection
 // stays on its accepting Worker, shared by all its TCP streams and UDP
@@ -265,9 +254,11 @@ private:
 // sockets.
 class HysteriaIngress final : public QuicListener {
 public:
-    HysteriaIngress(uint32_t worker_id, uint32_t worker_count, net::io_context& io_context,
-                   app::DatagramSessionEnvironment environment);
-    ~HysteriaIngress() noexcept;
+    HysteriaIngress(uint32_t worker_id,
+                    uint32_t worker_count,
+                    net::io_context& io_context,
+                    std::shared_ptr<const QuicCarrierHost> host);
+    ~HysteriaIngress() noexcept override;
 
     HysteriaIngress(const HysteriaIngress&) = delete;
     HysteriaIngress& operator=(const HysteriaIngress&) = delete;
@@ -275,9 +266,10 @@ public:
     [[nodiscard]] SocketPtr MakeSocket() override;
     [[nodiscard]] SocketPtr AttachSocket(
         std::string_view socket_key, SocketPtr socket) override;
-    void StageAdmission(const app::Publication& publication, bool before_commit,
+    void StageAdmission(const QuicPublicationGate& publication,
+                        bool before_commit,
                         bool after_commit,
-                        const app::DatagramSessionEnvironment* replacement) override;
+                        std::shared_ptr<const QuicCarrierHost> replacement) override;
     void FinishAdmission(bool commit) noexcept override;
 
     void Start() override;
@@ -317,9 +309,9 @@ private:
                        std::span<const uint8_t> packet, uint64_t now_ns, bool defer_flush);
     net::awaitable<void> SendLoop(std::shared_ptr<HysteriaSocketState> socket);
 
-    std::shared_ptr<const HysteriaAdmission> admission;
-    std::shared_ptr<const HysteriaAdmission> staged_admission;
-    const app::Publication* publication = nullptr;
+    std::shared_ptr<const QuicCarrierHost> host;
+    std::shared_ptr<const QuicCarrierHost> staged_host;
+    const QuicPublicationGate* publication = nullptr;
     bool accepting = true;
     bool staged_accepting = false;
     std::optional<std::chrono::steady_clock::time_point> retirement_deadline;
@@ -342,6 +334,5 @@ private:
     bool stopping = false;
     bool started = false;
 };
-
 
 }  // namespace transport

@@ -58,14 +58,14 @@ public:
     // @param pressure_idle_timeout Worker 当前压力模式的空闲超时秒数；0 表示未启用
     // @return        dispatcher/relay 结果；协议解析失败在进入 dispatcher 前返回错误
     // -----------------------------------------------------------------------
-    virtual net::awaitable<common::RelayResult> Process(
+    net::awaitable<common::RelayResult> Process(
         std::unique_ptr<transport::AsyncStream> stream,
         routing::Dispatcher& dispatcher,
         InboundSettings settings,
         net::io_context& io_context,
         common::Context& ctx,
         const infra::TimeoutsConfig& timeouts,
-        uint32_t pressure_idle_timeout) final {
+        uint32_t pressure_idle_timeout) {
         return process_(*this, std::move(stream), dispatcher, settings,
                         io_context, ctx, timeouts, pressure_idle_timeout);
     }

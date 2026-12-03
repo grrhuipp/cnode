@@ -1,5 +1,5 @@
-#include "transport/h2_frame.hpp"
-#include "transport/http2_session.hpp"
+#include "h2_frame.hpp"
+#include "http2_session.hpp"
 
 namespace transport {
 std::optional<H2Frame> H2FrameReader::TryNext() {

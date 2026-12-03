@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
-#include <limits>
 
 namespace {
 using namespace ss_identity_test;
@@ -51,11 +50,14 @@ TEST(ShadowsocksIdentityBenchmark, AuthenticationMatrix) {
                 }
                 for (const char* hint_mode : {"hit", "miss", "absent"}) {
                     if (count == 1 && std::string_view(hint_mode) == "miss") continue;
-                    const size_t hint_value = std::string_view(hint_mode) == "hit" ? actual_hint
-                        : std::string_view(hint_mode) == "miss" ? wrong_hint
-                        : std::numeric_limits<size_t>::max();
+                    const proxy::SsMatchedUserHint hint_value =
+                        std::string_view(hint_mode) == "hit"
+                            ? proxy::SsMatchedUserHint{view.users.get(), actual_hint}
+                        : std::string_view(hint_mode) == "miss"
+                            ? proxy::SsMatchedUserHint{view.users.get(), wrong_hint}
+                            : proxy::SsMatchedUserHint{};
                     for (size_t i = 0; i < 32; ++i) {
-                        size_t hint = hint_value;
+                        proxy::SsMatchedUserHint hint = hint_value;
                         Require(bool(Authenticate(io, wire, cipher, hint)));
                     }
                     std::vector<double> latencies(iterations);
@@ -63,7 +65,7 @@ TEST(ShadowsocksIdentityBenchmark, AuthenticationMatrix) {
                     benchmark::AllocationCounts counts;
                     uint64_t cpu_ns = 0;
                     for (size_t i = 0; i < iterations; ++i) {
-                        size_t hint = hint_value;
+                        proxy::SsMatchedUserHint hint = hint_value;
                         benchmark::AllocationCountScope allocation_scope(counts);
                         const auto cpu_start = CpuNs();
                         const auto start = std::chrono::steady_clock::now();

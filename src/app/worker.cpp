@@ -15,7 +15,7 @@
 #include "common/hash.hpp"
 #include "infra/log.hpp"
 #include "app/user_store.hpp"
-#include "app/udp_ingress.hpp"
+#include "udp_ingress.hpp"
 #include "app/dns.hpp"
 #include "transport/datagram_socket.hpp"
 #include "transport/tcp_stream.hpp"
@@ -463,12 +463,14 @@ struct app::Worker::RuntimeState {
               app::UserStore::CaptureSnapshot()))
         , stats(stats_ref)
         , request_load(runtime_config.pressure_threshold,
-                       runtime_config.pressure_idle_timeout)
+                       runtime_config.pressure_idle_timeout,
+                       &stats_ref.active_load_connections)
         , dns(dns_worker)
         , listener_state(std::make_unique<ListenerState>(io_context))
         {}
 
     ~RuntimeState() {
+        transport::DatagramSocket::UnbindActiveCountMirror(&stats.udp_sockets);
         if (udp_association_reclaimer) udp_association_reclaimer->Stop();
     }
 
@@ -549,6 +551,11 @@ Worker::Worker(uint32_t id, net::io_context& io_context,
     if (!group_coordinator_)
         throw std::invalid_argument("Worker requires a group coordinator");
     group_coordinator_->RegisterWorker();
+    runtime_->connection_limiter = ConnectionLimiter::Acquire(RateLimitConfig{
+        .max_connections = runtime_config.limits.max_connections,
+        .max_conn_per_ip = runtime_config.limits.max_connections_per_ip,
+        .ip_ban = runtime_config.limits.ip_ban,
+    }, group_coordinator_);
 }
 
 Worker::~Worker() = default;
@@ -556,6 +563,7 @@ Worker::~Worker() = default;
 void Worker::StartRuntime() {
     if (stop_requested_.load(std::memory_order_acquire))
         throw IoSystemError(net::error::operation_aborted);
+    transport::DatagramSocket::BindActiveCountMirror(&runtime_->stats.udp_sockets);
     runtime_->Start(*this);
     if (runtime_->initial_user_view) {
         UserStore::InstallWorkerView(
@@ -1053,10 +1061,10 @@ net::awaitable<void> Worker::ListenerState::ProcessReceivedConnection(
         ctx.inbound.tags.reserve(route_tags->size());
         for (const auto& tag : *route_tags) ctx.inbound.tags.emplace_back(tag);
     }
-    const auto local_ep = tcp_stream->LocalEndpoint();
-    if (!local_ep.address().is_unspecified()) {
-        const auto local_addr = common::NormalizeAddress(local_ep.address());
-        ctx.inbound.local_endpoint = tcp::endpoint(local_addr, local_ep.port());
+    if (const auto local_ep = tcp_stream->LocalEndpoint();
+        local_ep && !local_ep->address().is_unspecified()) {
+        const auto local_addr = common::NormalizeAddress(local_ep->address());
+        ctx.inbound.local_endpoint = tcp::endpoint(local_addr, local_ep->port());
     }
     const auto normalized_remote = common::NormalizeAddress(remote_ep.address());
     ctx.inbound.source_addr = normalized_remote;
@@ -1154,7 +1162,7 @@ InboundInstallFailure Worker::PrepareInboundPublication(
 
     if (prepared.had_quic) {
         slot->quic.active->StageAdmission(publication, true, quic,
-            quic ? &slot->staged_environment : nullptr);
+            quic ? MakeQuicCarrierHost(slot->staged_environment) : nullptr);
     }
     if (tcp && !prepared.had_tcp && !listeners.StartListening(*this, binding, slot))
         return InboundInstallFailure::TcpListen;

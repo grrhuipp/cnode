@@ -115,6 +115,9 @@ public:
         if (result.Ok() && result.ttl == 0) {
             if (existing != entries_.end()) {
                 const auto node = existing->second;
+                if (std::holds_alternative<std::vector<net::ip::address>>(node->entry.answer)) {
+                    ++positive_invalidations_;
+                }
                 Report(*node, "recovered");
                 if (node->entry.expired_negative) --expired_negatives_;
                 entries_.erase(existing);
@@ -137,6 +140,10 @@ public:
 
         if (existing != entries_.end()) {
             const auto node = existing->second;
+            if (!result.Ok() &&
+                std::holds_alternative<std::vector<net::ip::address>>(node->entry.answer)) {
+                ++positive_invalidations_;
+            }
             if (result.Ok() || !node->entry.expired_negative) {
                 Report(*node, result.Ok() ? "recovered" : "refreshed");
             }
@@ -178,6 +185,21 @@ public:
             .capacity = capacity_,
         };
     }
+
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+    PositiveExpiry(std::string_view domain) const noexcept {
+        const auto found = entries_.find(domain);
+        if (found == entries_.end()) return std::nullopt;
+        const auto& entry = found->second->entry;
+        if (!std::holds_alternative<std::vector<net::ip::address>>(entry.answer)) {
+            return std::nullopt;
+        }
+        return entry.expire_time;
+    }
+
+    [[nodiscard]] uint64_t PositiveInvalidations() const noexcept {
+        return positive_invalidations_;
+    }
 private:
     struct DnsCacheEntry {
         DnsCacheEntry() = default;
@@ -216,6 +238,7 @@ private:
     size_t expired_negatives_ = 0;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
+    uint64_t positive_invalidations_ = 0;
 };
 
 // RFC 6891 requester UDP payload size. 1232 follows DNS Flag Day 2020 / RFC 9715

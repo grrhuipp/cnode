@@ -1,27 +1,83 @@
 #pragma once
 
-#include "transport/hysteria_ingress.hpp"
+#include "hysteria_ingress.hpp"
+#include "common/allocator.hpp"
 #include "transport/timeout_scheduler.hpp"
 #include "transport/transport_stack.hpp"
+
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <openssl/ssl.h>
+
 #include <bitset>
+#include <chrono>
+#include <limits>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "common/allocator.hpp"
 
 namespace transport {
 
+inline constexpr size_t kHysteriaMaxStreamHeaderBytes = 8192;
+inline constexpr size_t kHysteriaMaxUdpSessions = 256;
+inline constexpr size_t kHysteriaMaxPendingFragments = 64;
+// 丢片无法补齐原包，必须限制孤片在长连接中的滞留，而非等待连接关闭。
+inline constexpr ngtcp2_duration kHysteriaUdpFragmentIdleTimeout = 5 * NGTCP2_SECONDS;
+inline constexpr ngtcp2_duration kHysteriaUdpFragmentLifetime = 15 * NGTCP2_SECONDS;
+inline constexpr size_t kHysteriaMaxQueuedDatagrams = 1024;
+// 完整 HY 报文预算为 1100B，给最小 1200B QUIC 路径保留封包开销。
+inline constexpr size_t kHysteriaMaxUdpMessageSize = 1100;
+inline constexpr size_t kHysteriaUdpDatagramFrameOverhead = 3; // type + 至多两字节 LEN。
+inline constexpr size_t kHysteriaMaxStreamOutputBytes = 512 * 1024;
+inline constexpr size_t kHysteriaMaxConnectionOutputBytes = 4 * 1024 * 1024;
+static_assert(kHysteriaMaxStreamOutputBytes <= UINT32_MAX);
+inline constexpr size_t kHysteriaImmediateFlushThresholdBytes = 48 * 1024;
+inline constexpr size_t kHysteriaMaxQuicRxPacketBytes = 2048;
+inline constexpr size_t kHysteriaMaxTxUdpPayloadSize = NGTCP2_MAX_PMTUD_UDP_PAYLOAD_SIZE;
+inline constexpr uint64_t kHysteriaMaxConnectionData = 8 * 1024 * 1024;
+inline constexpr uint64_t kHysteriaMaxStreamData = QuicStreamState::kMaxQueuedInputBytes;
+inline constexpr uint64_t kHysteriaMaxStreams = 1024;
+
+[[nodiscard]] inline std::chrono::steady_clock::time_point HysteriaTimePointFromTimestamp(
+    ngtcp2_tstamp ts) noexcept {
+    constexpr auto max_ns = static_cast<ngtcp2_tstamp>(
+        std::chrono::nanoseconds::max().count());
+    if (ts >= max_ns) return std::chrono::steady_clock::time_point::max();
+    return std::chrono::steady_clock::time_point(
+        std::chrono::nanoseconds(static_cast<int64_t>(ts)));
+}
+
+[[nodiscard]] inline ngtcp2_tstamp HysteriaTimestamp() noexcept {
+    return static_cast<ngtcp2_tstamp>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+[[nodiscard]] inline ngtcp2_tstamp HysteriaUdpFragmentDeadline(
+    ngtcp2_tstamp now, ngtcp2_duration delay) noexcept {
+    const auto maximum = std::numeric_limits<ngtcp2_tstamp>::max();
+    return maximum - now < delay ? maximum : now + delay;
+}
+
+[[nodiscard]] inline common::MultiBuffer CopyHysteriaPacket(std::span<const uint8_t> bytes) {
+    common::MultiBuffer output;
+    if (!output.AppendSpan(bytes)) throw std::bad_alloc();
+    return output;
+}
+
 // 连接与内嵌超时事件地址固定；监听器和在途协程持有连接，交付的逻辑流只弱引用它。
-class HysteriaConnection final : public std::enable_shared_from_this<HysteriaConnection>, private TimeoutEvent {
+class HysteriaConnection final
+    : public std::enable_shared_from_this<HysteriaConnection>
+    , private TimeoutEvent {
 public:
     static std::shared_ptr<HysteriaConnection> Create(
-        HysteriaIngress& listener, HysteriaSocketState& socket,
-        const udp::endpoint& remote, const ngtcp2_pkt_hd& header,
-        const std::shared_ptr<const HysteriaAdmission>& admission);
+        HysteriaIngress& listener,
+        HysteriaSocketState& socket,
+        const udp::endpoint& remote,
+        const ngtcp2_pkt_hd& header,
+        const std::shared_ptr<const QuicCarrierHost>& host);
     ~HysteriaConnection() noexcept { Close(); }
     HysteriaConnection(const HysteriaConnection&) = delete;
     HysteriaConnection& operator=(const HysteriaConnection&) = delete;
@@ -42,12 +98,14 @@ public:
     void ShutdownStreamWrite(int64_t stream_id) noexcept;
     void CancelStream(int64_t stream_id) noexcept;
     void WakeConnectionOutputWaiters() noexcept;
-    [[nodiscard]] HysteriaUdpSend SendUdpMessage(uint32_t session_id, const common::TargetAddress& target,
+    [[nodiscard]] HysteriaUdpSend SendUdpMessage(uint32_t session_id,
+                                                 const common::TargetAddress& target,
                                                  std::span<const uint8_t> payload);
     // `session` waits for the datagram queue to drain; woken once it does.
     void AwaitDatagramRoom(UdpSessionStream& session);
     void ForgetDatagramWaiter(UdpSessionStream& session) noexcept;
     void CloseUdpSession(uint32_t session_id) noexcept;
+
 private:
     friend class HysteriaIngress;
     struct H3Request {
@@ -69,6 +127,7 @@ private:
         StreamRecord* output_previous = nullptr;
         StreamRecord* output_next = nullptr;
         uint32_t pending_output_bytes = 0;
+        uint32_t v1_udp_session_id = 0;
         bool fin_pending = false;
         bool flow_blocked = false;
         bool raw = false;
@@ -121,9 +180,10 @@ private:
     };
     enum class PhysicalAdmission : uint8_t { Pending, Admitted, Rejected };
     enum class AdmitResult : uint8_t { Admitted, AuthFailed, Limited, DeviceLimited };
-    HysteriaConnection(HysteriaIngress& listener, HysteriaSocketState& socket,
+    HysteriaConnection(HysteriaIngress& listener,
+                       HysteriaSocketState& socket,
                        const udp::endpoint& remote,
-                       const std::shared_ptr<const HysteriaAdmission>& admission);
+                       const std::shared_ptr<const QuicCarrierHost>& host);
     static ngtcp2_conn* GetConn(ngtcp2_crypto_conn_ref* ref) {
         return static_cast<HysteriaConnection*>(ref->user_data)->core_->quic;
     }
@@ -153,9 +213,9 @@ private:
     void StartRawStream(int64_t stream_id, StreamRecord& stream);
     void OpenV1UdpSession(int64_t stream_id, StreamRecord& stream, size_t header_bytes);
     net::awaitable<void> DeliverStream(std::unique_ptr<AsyncStream> stream,
-                                      InboundTransportMetadata metadata);
+                                       InboundTransportMetadata metadata);
     net::awaitable<void> DeliverMessageChannel(std::unique_ptr<InboundMessageChannel> channel,
-                                              InboundTransportMetadata metadata);
+                                               InboundTransportMetadata metadata);
     net::awaitable<AdmitResult> AdmitConnection(std::string_view credential);
     net::awaitable<void> RunV1Control(int64_t stream_id);
     net::awaitable<void> AuthenticateV2(int64_t stream_id);
@@ -215,16 +275,17 @@ private:
     static int ReceiveDatagram(ngtcp2_conn*, uint32_t, const uint8_t*, size_t, void*);
     static int PathValidated(ngtcp2_conn*, uint32_t, const ngtcp2_path*, const ngtcp2_path*,
         ngtcp2_path_validation_result, void*);
+
     HysteriaIngress* listener_;
-    std::shared_ptr<const HysteriaAdmission> admission_;
+    std::shared_ptr<const QuicCarrierHost> host_;
     std::vector<ConnectionId> connection_ids_;
     common::AwaitableTaskGroup* tasks_ = nullptr;
     common::SignalChannel closed_signal_;
     std::optional<Core> core_;
     std::shared_ptr<common::Context> base_context_;
     std::unique_ptr<common::SignalChannel> physical_ready_;
-    app::ConnectionLimiter::Reservation physical_reservation_;
-    std::optional<app::UserOnlineSessionGuard> online_session_;
+    std::unique_ptr<QuicCarrierLease> carrier_lease_;
+    std::unique_ptr<QuicAuthenticatedSessionLease> session_lease_;
     std::shared_ptr<InboundTransportStreamHandler> stream_sink_;
     std::unordered_map<uint64_t, PendingFragments> fragments_;
     ngtcp2_tstamp fragment_expiry_ = std::numeric_limits<ngtcp2_tstamp>::max();

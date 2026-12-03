@@ -70,7 +70,6 @@ public:
     void ShutdownWrite() override {}
     void Cancel() noexcept override { NotifyCancellation(); }
     void Close() override { NotifyClosed(); }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return true; }
 };
 
@@ -132,7 +131,7 @@ inline void Prepare(net::io_context& io, Wire& wire, const PreparedShadowsocksUs
 }
 
 inline auto Authenticate(net::io_context& io, Wire& wire, const proxy::SsCipherInfo& cipher,
-                         size_t& hint) {
+                         proxy::SsMatchedUserHint& hint) {
     wire.offset = 0;
     io.restart();
     auto done = net::co_spawn(io, proxy::ReadTCPSession(wire, cipher, kTag, hint), net::use_future);

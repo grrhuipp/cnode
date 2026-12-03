@@ -68,5 +68,32 @@ TEST(RuntimeSampling, CreationFinishAndShutdownPreserveEveryTail) {
     EXPECT_EQ(fixture.totals.Snapshot().connections_total, 8u);
     EXPECT_EQ(fixture.totals.Snapshot().bytes_out, 8u * 998);
     EXPECT_EQ(fixture.totals.Snapshot().bytes_in, 8u * 510);
+    EXPECT_EQ(fixture.totals.RuntimeSnapshot().active_connections, 0u);
+    EXPECT_EQ(fixture.totals.RuntimeSnapshot().udp_sockets, 0u);
+}
+
+TEST(RuntimeSampling,ShardRelaxedMirrorsTrackLoadAndUdpSocketsWithoutWorkerPost) {
+    runtime_sampling::Fixture fixture;
+    fixture.Run([&]() -> net::awaitable<void> {
+        co_await fixture.Open();
+        const auto live = fixture.totals.RuntimeSnapshot(0);
+        EXPECT_EQ(live.active_connections, 1u);
+        EXPECT_EQ(live.stats.connections_active, 1u);
+        EXPECT_EQ(live.stats.connections_total, 1u);
+        {
+            transport::DatagramSocket udp_sock(fixture.io, net::ip::address_v4::loopback());
+            EXPECT_EQ(fixture.totals.RuntimeSnapshot(0).udp_sockets, 1u);
+        }
+        EXPECT_EQ(fixture.totals.RuntimeSnapshot(0).udp_sockets, 0u);
+        co_await fixture.Transfer(0, 1200, 2400);
+        fixture.clients[0].close();
+        fixture.peers[0].close();
+        (void)co_await fixture.WaitActive(0);
+        const auto idle = fixture.totals.RuntimeSnapshot(0);
+        EXPECT_EQ(idle.active_connections, 0u);
+        EXPECT_EQ(idle.stats.connections_active, 0u);
+        EXPECT_EQ(idle.stats.bytes_out, 1201u);
+        EXPECT_EQ(idle.stats.bytes_in, 2401u);
+    });
 }
 } // namespace

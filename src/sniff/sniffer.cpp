@@ -1,11 +1,12 @@
 #include "sniff/sniffer.hpp"
+#include "common/aead.hpp"
 #include "common/byte_reader.hpp"
 #include "common/domain_name.hpp"
+#include "common/http_headers.hpp"
 #include "common/ip_address.hpp"
 #include "common/target_address.hpp"
+#include "common/tls_server_name.hpp"
 #include "common/constants.hpp"
-#include "transport/http_headers.hpp"
-#include "transport/tls_server_name.hpp"
 #include <openssl/aead.h>
 #include <openssl/aes.h>
 #include <openssl/evp.h>
@@ -81,7 +82,7 @@ constexpr size_t kMaxTlsSniffHandshakeBytes =
         // RFC 8446 §4.2: duplicate extensions of one type are ambiguous.
         if (server_name) return std::nullopt;
         auto parsed =
-            transport::ParseTlsServerNameExtension(extension);
+            common::ParseTlsServerNameExtension(extension);
         if (!parsed ||
             !common::IsValidDnsHostname(
                 *parsed, common::TrailingDotPolicy::Forbid) ||
@@ -223,16 +224,16 @@ static constexpr std::array<std::string_view, 9> kHttpMethods{
 
     if (prefix.find(':') == std::string_view::npos) {
         if (trailing_cr) return false;
-        return transport::IsValidHttpHeaderName(prefix);
+        return common::IsValidHttpHeaderName(prefix);
     }
     std::string_view name;
     std::string_view value;
-    return transport::SplitAndValidateHttpHeaderLine(prefix, name, value);
+    return common::SplitAndValidateHttpHeaderLine(prefix, name, value);
 }
 
 [[nodiscard]] std::optional<HostPortView> ParseHostValue(
     std::string_view value) {
-    if (value.empty() || !transport::IsValidHttpAuthority(value)) {
+    if (value.empty() || !common::IsValidHttpAuthority(value)) {
         return std::nullopt;
     }
 
@@ -370,7 +371,7 @@ void Grow(std::vector<uint8_t>& bytes, size_t size) {
     bytes.resize(size);
 }
 
-bool AesGcmDecrypt(bssl::ScopedEVP_AEAD_CTX& aead_ctx,
+bool AesGcmDecrypt(common::ScopedAeadCtx& aead_ctx,
                    bool& aead_ready,
                    std::span<const uint8_t, 16> key,
                    std::span<const uint8_t, 12> nonce,
@@ -392,9 +393,7 @@ bool AesGcmDecrypt(bssl::ScopedEVP_AEAD_CTX& aead_ctx,
     }
 
     if (!aead_ready) {
-        if (EVP_AEAD_CTX_init(
-                aead_ctx.get(), EVP_aead_aes_128_gcm(),
-                key.data(), key.size(), 16, nullptr) != 1) {
+        if (!aead_ctx.Init(EVP_aead_aes_128_gcm(), key, 16)) {
             heap_buf.clear();
             plaintext = {};
             return false;
@@ -417,11 +416,12 @@ bool AesGcmDecrypt(bssl::ScopedEVP_AEAD_CTX& aead_ctx,
     std::memcpy(aad_ptr + 1 + aad_middle.size(), unmasked_pn.data(), unmasked_pn.size());
 
     size_t plain_size = 0;
-    if (EVP_AEAD_CTX_open(
-            aead_ctx.get(), out_ptr, &plain_size, max_plain_size,
-            nonce.data(), nonce.size(),
-            ciphertext.data(), ciphertext.size(),
-            aad_ptr, aad_size) != 1) {
+    if (!aead_ctx.Open(
+            nonce,
+            ciphertext,
+            {aad_ptr, aad_size},
+            {out_ptr, max_plain_size},
+            plain_size)) {
         heap_buf.clear();
         plaintext = {};
         return false;
@@ -620,7 +620,7 @@ SniffResult SniffHttp(std::span<const uint8_t> data) {
 
         std::string_view name;
         std::string_view value;
-        if (!transport::SplitAndValidateHttpHeaderLine(line, name, value)) {
+        if (!common::SplitAndValidateHttpHeaderLine(line, name, value)) {
             return result;
         }
         if (!common::EqualsAsciiCI(name, "host")) continue;
@@ -676,7 +676,7 @@ SniffResult QuicSniffer::Sniff(std::span<const uint8_t> data) {
 
     // Released on return: no plaintext is held while waiting for the next datagram.
     std::array<uint8_t, 1536> stack_decrypted;
-    bssl::ScopedEVP_AEAD_CTX aead_ctx;
+    common::ScopedAeadCtx aead_ctx;
     bool aead_ready = false;
     std::vector<uint8_t> heap_decrypted;
     std::span<const uint8_t> decrypted;

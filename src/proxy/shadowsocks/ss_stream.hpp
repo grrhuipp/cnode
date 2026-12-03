@@ -1,6 +1,6 @@
 #pragma once
 
-#include "proxy/shadowsocks/shadowsocks_protocol.hpp"
+#include "shadowsocks_protocol.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/target_address.hpp"
 

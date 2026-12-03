@@ -145,10 +145,15 @@ public:
                 throw IoSystemError(error);
         }
         if (state_.closed) co_return 0;
-        const size_t count = std::min(output.size(), state_.input.size() - state_.offset);
+        size_t limit = state_.input.size() - state_.offset;
+        if (state_.stall_payload && state_.offset < 51 &&
+            state_.input.size() > 51 && state_.input[51] == 2) {
+            limit = 51 - state_.offset;
+        }
+        const size_t count = std::min(output.size(), limit);
         std::memcpy(output.data(), state_.input.data() + state_.offset, count);
         state_.offset += count;
-        if (state_.stall_payload && count == 7 && static_cast<const uint8_t*>(output.data())[0] == 2) {
+        if (state_.stall_payload && count >= 7 && static_cast<const uint8_t*>(output.data())[0] == 2) {
             state_.stall_payload = false;
             std::this_thread::sleep_for(1100ms); // Ready I/O and an overdue timer now compete on one Worker.
         }
@@ -211,7 +216,6 @@ public:
     void Close() override {
         state_.closed = true; NotifyClosed(); state_.wake.cancel(); state_.write_wake.cancel();
     }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return !state_.closed; }
 private:
     StreamState& state_;

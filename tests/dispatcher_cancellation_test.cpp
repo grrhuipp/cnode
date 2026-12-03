@@ -94,7 +94,6 @@ public:
         state_.closed = true;
         NotifyClosed();
     }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return !state_.closed; }
 protected:
     transport::StreamPhaseDeadline* LogicalPhaseDeadline() noexcept override { return &deadline_; }

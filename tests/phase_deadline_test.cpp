@@ -32,11 +32,14 @@ public:
         NotifyCancellation();
     }
     void Close() override {
-        ClearPhaseDeadline();
+        deadline_.Clear();
         open_ = false;
         NotifyClosed();
     }
-    int NativeHandle() const override { return physical_.NativeHandle(); }
+    void TouchActivity() noexcept { deadline_.TouchActivity(); }
+    ::transport::LogicalWriteTimeoutScope WriteScope() noexcept {
+        return ::transport::LogicalWriteTimeoutScope(deadline_);
+    }
     bool IsOpen() const override { return open_; }
 
 protected:
@@ -187,6 +190,75 @@ TEST(PhaseDeadline, DestructionCancelsOnlyOwnedEvent) {
     EXPECT_EQ(destroyed_cancellations, 0);
     EXPECT_EQ(survivor_cancellations, 1);
     EXPECT_EQ(scheduler.GetResourceStats().active_events, 0u);
+}
+
+TEST(PhaseDeadline, LogicalIdleAndWriteTimeoutsIsolateSharedPhysicalStream) {
+    ::net::io_context io;
+    ::transport::TcpStream physical(::tcp::socket(io, ::tcp::v4()));
+    int first_cancelled = 0, second_cancelled = 0;
+    LogicalStream first(io, physical, first_cancelled);
+    LogicalStream second(io, physical, second_cancelled);
+    ::transport::AsyncStream& first_control = first;
+    ::transport::AsyncStream& second_control = second;
+    int physical_notifications = 0;
+    CancellationObserver physical_observer(physical_notifications);
+    physical_observer.Resubscribe(physical.Cancellation());
+
+    physical.SetIdleTimeout(1h);
+    physical.SetWriteTimeout(1h);
+
+    first_control.SetIdleTimeout(1s);
+    first.TouchActivity();
+    ASSERT_TRUE(first_control.StartPhaseDeadline(1s));
+    first_control.ClearPhaseDeadline();
+
+    second_control.SetIdleTimeout(1h);
+    second_control.SetWriteTimeout(1s);
+    auto write_scope = second.WriteScope();
+    ASSERT_TRUE(second_control.StartPhaseDeadline(1s));
+    second_control.ClearPhaseDeadline();
+
+    io.run_for(1200ms);
+    EXPECT_EQ(first_cancelled, 1);
+    EXPECT_EQ(second_cancelled, 1);
+    EXPECT_TRUE(first_control.ConsumeIdleTimeout());
+    EXPECT_FALSE(first_control.ConsumeIdleTimeout());
+    EXPECT_FALSE(first_control.ConsumeWriteTimeout());
+    EXPECT_FALSE(first_control.ConsumePhaseDeadline());
+    EXPECT_TRUE(second_control.ConsumeWriteTimeout());
+    EXPECT_FALSE(second_control.ConsumeWriteTimeout());
+    EXPECT_FALSE(second_control.ConsumeIdleTimeout());
+    EXPECT_FALSE(second_control.ConsumePhaseDeadline());
+    EXPECT_EQ(physical_notifications, 0);
+    EXPECT_TRUE(physical.IsOpen());
+    EXPECT_FALSE(physical.ConsumeIdleTimeout());
+    EXPECT_FALSE(physical.ConsumeWriteTimeout());
+}
+
+TEST(PhaseDeadline, LogicalActivityExtendsIdleDeadlineWithoutTouchingPhysicalStream) {
+    ::net::io_context io;
+    ::transport::TcpStream physical(::tcp::socket(io, ::tcp::v4()));
+    int cancellations = 0;
+    LogicalStream stream(io, physical, cancellations);
+    ::transport::AsyncStream& control = stream;
+
+    control.SetIdleTimeout(1s);
+    stream.TouchActivity();
+    io.run_for(600ms);
+    EXPECT_EQ(cancellations, 0);
+    EXPECT_FALSE(control.ConsumeIdleTimeout());
+
+    stream.TouchActivity();
+    io.restart();
+    io.run_for(600ms);
+    EXPECT_EQ(cancellations, 0);
+    EXPECT_FALSE(control.ConsumeIdleTimeout());
+
+    io.restart();
+    io.run_for(600ms);
+    EXPECT_EQ(cancellations, 1);
+    EXPECT_TRUE(control.ConsumeIdleTimeout());
+    EXPECT_TRUE(physical.IsOpen());
 }
 }  // namespace
 

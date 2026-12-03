@@ -1,8 +1,6 @@
-#include "transport/xhttp_session.hpp"
-#include "app/worker_extension.hpp"
+#include "xhttp_session.hpp"
 
 #include "transport/http1_handshake.hpp"
-#include "app/group_coordinator.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "common/const_buffer_span.hpp"
 #include "infra/log.hpp"
@@ -97,9 +95,12 @@ public:
 
     net::awaitable<size_t> AsyncRead(net::mutable_buffer buffer) override {
         const size_t n = co_await session_->AsyncRead(buffer);
-        if (n != 0 && downlink_) {
-            if (auto* tcp = BaseTcpStreamOf(*downlink_)) {
-                tcp->TouchActivity();
+        if (n != 0) {
+            deadline_.TouchActivity();
+            if (downlink_) {
+                if (auto* tcp = BaseTcpStreamOf(*downlink_)) {
+                    tcp->TouchActivity();
+                }
             }
         }
         co_return n;
@@ -107,9 +108,12 @@ public:
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
         auto mb = co_await session_->ReadMultiBuffer();
-        if (!mb.empty() && downlink_) {
-            if (auto* tcp = BaseTcpStreamOf(*downlink_)) {
-                tcp->TouchActivity();
+        if (!mb.empty()) {
+            deadline_.TouchActivity();
+            if (downlink_) {
+                if (auto* tcp = BaseTcpStreamOf(*downlink_)) {
+                    tcp->TouchActivity();
+                }
             }
         }
         co_return mb;
@@ -120,7 +124,9 @@ public:
             mb.clear();
             throw IoSystemError(io_error::operation_aborted, "xhttp downlink closed");
         }
-        return downlink_->WriteMultiBuffer(std::move(mb));
+        LogicalWriteTimeoutScope write_scope(deadline_);
+        co_await downlink_->WriteMultiBuffer(std::move(mb));
+        deadline_.TouchActivity();
     }
 
     net::awaitable<void> WriteBuffers(
@@ -128,7 +134,9 @@ public:
         if (!downlink_) {
             throw IoSystemError(io_error::operation_aborted, "xhttp downlink closed");
         }
-        return downlink_->WriteBuffers(buffers);
+        LogicalWriteTimeoutScope write_scope(deadline_);
+        co_await downlink_->WriteBuffers(buffers);
+        deadline_.TouchActivity();
     }
 
     void ShutdownRead() override {
@@ -145,10 +153,11 @@ public:
     }
 
     net::awaitable<void> AsyncShutdownWrite() override {
-        if (downlink_) {
-            return downlink_->AsyncShutdownWrite();
+        if (!downlink_) {
+            co_return;
         }
-        return []() -> net::awaitable<void> { co_return; }();
+        LogicalWriteTimeoutScope write_scope(deadline_);
+        co_await downlink_->AsyncShutdownWrite();
     }
 
     void Cancel() noexcept override {
@@ -193,10 +202,6 @@ public:
         if (downlink_) {
             downlink_->CloseAbortive();
         }
-    }
-
-    int NativeHandle() const override {
-        return downlink_ ? downlink_->NativeHandle() : -1;
     }
 
     bool IsOpen() const override {
@@ -245,8 +250,15 @@ public:
         }
     }
 
+    ~XHttpClientTaskOwner() override {
+        common::ExecutionServiceCache<XHttpClientTaskOwner>::Invalidate();
+    }
+
 private:
-    void shutdown() override { tasks_.reset(); }
+    void shutdown() override {
+        common::ExecutionServiceCache<XHttpClientTaskOwner>::Invalidate();
+        tasks_.reset();
+    }
     std::optional<common::ResidentTaskGroup> tasks_;
     bool joining_ = false;
 };
@@ -261,7 +273,7 @@ public:
                            net::execution_context& services,
                            std::unique_ptr<AsyncStream> stream)
         : state_(std::make_shared<SharedState>(std::move(stream))) {
-        net::use_service<XHttpClientTaskOwner>(services).Spawn(
+        common::ExecutionServiceCache<XHttpClientTaskOwner>::Use(services).Spawn(
             std::move(executor), DrainOwned(state_), drain_cancellation_);
     }
     ~XHttpUploadClientStream() noexcept override { Close(); }
@@ -291,7 +303,6 @@ public:
         drain_cancellation_.Stop();
         state_->stream->CloseAbortive();
     }
-    int NativeHandle() const override { return state_->stream->NativeHandle(); }
     bool IsOpen() const override { return state_->stream->IsOpen(); }
     common::CancellationSource& Cancellation() noexcept override {
         return state_->stream->Cancellation();
@@ -606,7 +617,7 @@ net::awaitable<common::ErrorCode> SendXHttp1ClientRequest(
 
 // Coordinator-owned metadata only. Each admitted record reserves its own
 // retirement node: noexcept close cannot lose an event to mailbox exhaustion.
-class XHttpSessionDirectory final : public app::CoordinatorService {
+class XHttpSessionDirectory final : public XHttpSessionCoordinator::DirectoryService {
     using Key = XHttpPacketSessionKey;
 
 public:
@@ -874,6 +885,9 @@ public:
     static net::execution_context::id id;
     explicit XHttpSessionTable(net::execution_context& context)
         : net::execution_context::service(context) {}
+    ~XHttpSessionTable() override {
+        common::ExecutionServiceCache<XHttpSessionTable>::Invalidate();
+    }
 
     std::shared_ptr<XHttpPacketUpSession> Get(
         net::io_context& io, std::string_view session_namespace,
@@ -943,6 +957,7 @@ public:
 
 private:
     void shutdown() override {
+        common::ExecutionServiceCache<XHttpSessionTable>::Invalidate();
         for (auto& [key, entry] : sessions_) {
             if (entry.live) {
                 entry.live->table_entry_ = nullptr;
@@ -1416,31 +1431,73 @@ XHttpRequestMeta ParseXHttpRequestMeta(std::string_view base_path,
 
 namespace {
 
-XHttpSessionDirectory& SessionDirectory(app::GroupCoordinator& coordinator) {
-    return coordinator.ServiceOf<XHttpSessionDirectory>();
+XHttpSessionDirectory& SessionDirectory(XHttpSessionCoordinator& coordinator) {
+    auto* dir = coordinator.FindOrCreateXHttpDirectory(+[]()
+        -> std::unique_ptr<XHttpSessionCoordinator::DirectoryService> {
+        return std::make_unique<XHttpSessionDirectory>();
+    });
+    if (!dir) throw IoSystemError(io_error::operation_aborted, "XHTTP coordinator closed");
+    return static_cast<XHttpSessionDirectory&>(*dir);
 }
 
 // Removes a waiter that left; runs on the coordinator without allocating.
-struct AbandonOwnerWait final : app::GroupCoordinator::ReservedOperation {
-    app::GroupCoordinator* coordinator = nullptr;
+struct AbandonOwnerWait final : XHttpSessionCoordinator::ReservedCleanup {
+    XHttpSessionCoordinator* coordinator = nullptr;
     std::shared_ptr<XHttpSessionDirectory::Record> record;
     std::shared_ptr<XHttpSessionDirectory::OwnerWaiter> waiter;
     void Invoke() noexcept {
         if (!coordinator || !coordinator->HasServices()) return;
-        SessionDirectory(*coordinator).Abandon(*record, waiter);
+        try {
+            SessionDirectory(*coordinator).Abandon(*record, waiter);
+        } catch (...) {}
+    }
+};
+
+struct AcquireSessionOp final : XHttpSessionCoordinator::Operation {
+    XHttpSessionCoordinator& coordinator;
+    std::string_view session_namespace;
+    std::string_view session_id;
+    XHttpSessionAccess access;
+    net::io_context& current;
+    bool bind_owner;
+    uint64_t token;
+    std::optional<XHttpSessionDirectory::Claim> result;
+
+    AcquireSessionOp(XHttpSessionCoordinator& coord,
+                     std::string_view ns,
+                     std::string_view id,
+                     XHttpSessionAccess mode,
+                     net::io_context& io,
+                     bool bind,
+                     uint64_t tok) noexcept
+        : coordinator(coord)
+        , session_namespace(ns)
+        , session_id(id)
+        , access(mode)
+        , current(io)
+        , bind_owner(bind)
+        , token(tok) {}
+
+    void Execute() override {
+        result.emplace(SessionDirectory(coordinator).Acquire(
+            session_namespace, session_id, access, current, bind_owner, token));
     }
 };
 
 // Waits for the downlink of `claim` to bind its session. False when
 // `cancellation` (the upload's request) or this coroutine is cancelled first.
 net::awaitable<bool> AwaitXHttpSessionOwner(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     XHttpSessionDirectory::Claim claim,
     common::CancellationSource& cancellation) {
     auto abandon = std::make_unique<AbandonOwnerWait>();
     abandon->coordinator = &coordinator;
     abandon->record = claim.record;
     abandon->waiter = claim.wait_owner;
+    abandon->complete = +[](XHttpSessionCoordinator::ReservedCleanup* base) noexcept {
+        std::unique_ptr<AbandonOwnerWait> owned(static_cast<AbandonOwnerWait*>(base));
+        owned->Invoke();
+    };
     struct CancelWait final : common::CancellationSubscription {
         explicit CancelWait(XHttpSessionDirectory::OwnerWaiter& waiter) noexcept
             : waiter(waiter) {}
@@ -1463,7 +1520,7 @@ net::awaitable<bool> AwaitXHttpSessionOwner(
     if (cancel_wait.cancelled ||
         (co_await net::this_coro::cancellation_state).cancelled() !=
             net::cancellation_type::none) {
-        coordinator.PostReserved(std::move(abandon));
+        coordinator.PostReservedCleanup(abandon.release());
         co_return false;
     }
     co_return true;
@@ -1472,11 +1529,11 @@ net::awaitable<bool> AwaitXHttpSessionOwner(
 }  // namespace
 
 net::awaitable<std::shared_ptr<XHttpPacketUpSession>> OpenXHttpDownlinkSession(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::string_view session_namespace,
     std::string_view session_id) {
-    auto& table = net::use_service<XHttpSessionTable>(io_context);
+    auto& table = common::ExecutionServiceCache<XHttpSessionTable>::Use(io_context);
     auto* relay = common::FindWorkerMesh<XHttpUploadRelay>(io_context);
     for (;;) {
         // Reserved before the directory publishes it: an upload on another
@@ -1488,12 +1545,11 @@ net::awaitable<std::shared_ptr<XHttpPacketUpSession>> OpenXHttpDownlinkSession(
                 if (value) relay->ReleaseSessionToken(value);
             }
         } token{relay, relay ? relay->ReserveSessionToken() : 0};
-        auto claim = co_await coordinator.PostCall(
-            [&coordinator, session_namespace, session_id, &io_context, value = token.value] {
-                return SessionDirectory(coordinator).Acquire(
-                    session_namespace, session_id, XHttpSessionAccess::Open, io_context,
-                    true, value);
-            });
+        AcquireSessionOp op{
+            coordinator, session_namespace, session_id,
+            XHttpSessionAccess::Open, io_context, true, token.value};
+        co_await coordinator.RunOnCoordinator(op);
+        auto claim = std::move(*op.result);
         if (claim.retry) continue;
         if (claim.owner != &io_context) co_return nullptr;
         if (claim.record->Retired()) continue;
@@ -1514,24 +1570,24 @@ XHttpUploadTarget FindLocalXHttpUploadTarget(
     std::string_view session_id,
     XHttpSessionAccess access) {
     if (access == XHttpSessionAccess::Open) return {};
-    return XHttpUploadTarget{.session = net::use_service<XHttpSessionTable>(io_context).Get(
+    return XHttpUploadTarget{.session = common::ExecutionServiceCache<XHttpSessionTable>::Use(io_context).Get(
         io_context, session_namespace, session_id, XHttpSessionAccess::Join)};
 }
 
 net::awaitable<XHttpUploadTarget> ResolveXHttpUploadTarget(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::string_view session_namespace,
     std::string_view session_id,
     XHttpSessionAccess access,
     common::CancellationSource& cancellation) {
-    auto& table = net::use_service<XHttpSessionTable>(io_context);
+    auto& table = common::ExecutionServiceCache<XHttpSessionTable>::Use(io_context);
     for (;;) {
-        auto claim = co_await coordinator.PostCall(
-            [&coordinator, session_namespace, session_id, access, &io_context] {
-                return SessionDirectory(coordinator).Acquire(
-                    session_namespace, session_id, access, io_context, false, 0);
-            });
+        AcquireSessionOp op{
+            coordinator, session_namespace, session_id,
+            access, io_context, false, 0};
+        co_await coordinator.RunOnCoordinator(op);
+        auto claim = std::move(*op.result);
         if (claim.retry) continue;
         if (claim.owner == &io_context) {
             if (claim.record->Retired()) continue;
@@ -1829,7 +1885,7 @@ XHttpSessionAccess XHttpRequestAccess(XHttpRequestMeta::Kind kind) noexcept {
 }  // namespace
 
 net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> stream,
     const XHttpConfig& xhttp_cfg,
@@ -2042,15 +2098,8 @@ net::awaitable<TransportBuildResult> DoXHttp1ClientRequest(
         std::move(stream), response.framing, false, response.head.TakeReadAheadMultiBuffer());
 }
 
-namespace {
-const bool kXHttpClientTasksExtensionRegistered = [] {
-    app::RegisterWorkerExtension(app::WorkerExtension{
-        .join_tasks = [](net::io_context& io) -> net::awaitable<void> {
-            return JoinXHttpClientTasks(io);
-        },
-    });
-    return true;
-}();
-}  // namespace
+net::awaitable<void> JoinXHttpWorkerTasks(net::io_context& io_context) {
+    return JoinXHttpClientTasks(io_context);
+}
 
 }  // namespace transport

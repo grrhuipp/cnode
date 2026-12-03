@@ -614,5 +614,85 @@ INSTANTIATE_TEST_SUITE_P(RecoveryCompletion, NodeRecoveryOwnership, ::testing::B
         return info.param ? "Shutdown" : "Cleanup";
     });
 
+TEST(NodeTransaction, OutOfBandCleanupOrAbandonUnblocksWaitingCompanions) {
+    for (const bool abandon : {false, true}) {
+        SCOPED_TRACE(abandon);
+        net::io_context io;
+        NodeMutationGate gate;
+        NodeState owner, companion;
+        NodeMutationGate::Participant one(gate, io.get_executor(), owner);
+        NodeMutationGate::Participant two(gate, io.get_executor(), companion);
+        gate.Seal();
+        Runtime runtime;
+        Seed(runtime, owner, Snapshot(1000));
+        runtime.faults = {{"inbound", 1, true}, {"rollback"}};
+        std::vector<int> committed;
+        net::steady_timer hold(io, net::steady_timer::time_point::max());
+        auto failed = net::co_spawn(io,
+            GatedChange(gate, one, runtime, owner, Snapshot(2000, 2), committed, 1, &hold),
+            net::use_future);
+        io.poll();
+        auto waiting = net::co_spawn(io,
+            GatedChange(gate, two, runtime, companion, Snapshot(3000), committed, 2),
+            net::use_future);
+        io.poll();
+        hold.cancel();
+        io.poll();
+        ASSERT_EQ(failed.wait_for(std::chrono::seconds::zero()), std::future_status::ready);
+        EXPECT_THROW(failed.get(), MutationFailure);
+        EXPECT_TRUE(owner.HasPendingCleanup());
+        EXPECT_FALSE(companion.committed);
+
+        runtime.faults.clear();
+        if (abandon) {
+            gate.Abandon(one);
+        } else {
+            auto cleaned = net::co_spawn(io, CleanPendingNodeRuntime(runtime, owner), net::use_future);
+            io.restart();
+            io.poll();
+            EXPECT_NO_THROW(cleaned.get());
+            EXPECT_FALSE(owner.HasPendingCleanup());
+        }
+        JoinGatedChanges(io, gate);
+        EXPECT_NO_THROW(waiting.get());
+        ASSERT_TRUE(companion.committed);
+        ExpectMatches(runtime, *companion.committed);
+        EXPECT_EQ(committed, std::vector<int>({2}));
+    }
+}
+
+TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
+    TrafficLedger ledger;
+    EXPECT_TRUE(ledger.Empty());
+
+    app::UserTrafficCounters worker0_partial;
+    worker0_partial.users.emplace(10, app::UserTraffic{100, 200});
+    worker0_partial.users.emplace(20, app::UserTraffic{50, 0});
+    worker0_partial.users.emplace(30, app::UserTraffic{0, 0});
+    ledger.MergeWorkerDelta(worker0_partial);
+    EXPECT_FALSE(ledger.Empty());
+
+    // Simulate a subsequent cycle after an interrupted multi-worker collection:
+    // previously harvested deltas remain intact and accumulate with new deltas.
+    app::UserTrafficCounters worker0_retry;
+    worker0_retry.users.emplace(10, app::UserTraffic{10, 20});
+    app::UserTrafficCounters worker1_retry;
+    worker1_retry.users.emplace(10, app::UserTraffic{30, 40});
+    worker1_retry.users.emplace(20, app::UserTraffic{5, 15});
+    ledger.MergeWorkerDelta(worker0_retry);
+    ledger.MergeWorkerDelta(worker1_retry);
+
+    const auto batch = ledger.TakeForReport();
+    EXPECT_TRUE(ledger.Empty());
+    EXPECT_TRUE(ledger.TakeForReport().empty());
+    ASSERT_EQ(batch.size(), 2u);
+    EXPECT_EQ(batch[0].UID, 10);
+    EXPECT_EQ(batch[0].Upload, 140);
+    EXPECT_EQ(batch[0].Download, 260);
+    EXPECT_EQ(batch[1].UID, 20);
+    EXPECT_EQ(batch[1].Upload, 55);
+    EXPECT_EQ(batch[1].Download, 15);
+}
+
 }  // namespace
 

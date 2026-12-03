@@ -11,7 +11,7 @@
 #include <optional>
 #include <span>
 
-namespace proxy {
+namespace common {
 
 // The key schedule is prepared once; records use BoringSSL's atomic AEAD API.
 // One context serves either direction: Seal for outgoing records, Open for
@@ -81,17 +81,38 @@ private:
     bool ready_ = false;
 };
 
-// Stack-owned single-operation AEAD context. EVP_AEAD_CTX_init accepts
-// uninitialized storage (and zeroes it even on failure), while the destructor
-// guarantees cleanup and cleanse after each one-shot operation.
+// Stack-owned AEAD context: zero-initialized on construction so early exit
+// before Init() is always safe to clean up, and cleansed on destruction.
 struct ScopedAeadCtx {
     EVP_AEAD_CTX ctx;
-    ScopedAeadCtx() noexcept = default;
+    ScopedAeadCtx() noexcept { EVP_AEAD_CTX_zero(&ctx); }
     ScopedAeadCtx(const ScopedAeadCtx&) = delete;
     ScopedAeadCtx& operator=(const ScopedAeadCtx&) = delete;
     ~ScopedAeadCtx() noexcept {
         EVP_AEAD_CTX_cleanup(&ctx);
         OPENSSL_cleanse(&ctx, sizeof(ctx));
+    }
+
+    [[nodiscard]] bool Init(const EVP_AEAD* cipher,
+                            std::span<const uint8_t> key,
+                            size_t tag_size = AeadContext::kTagSize) noexcept {
+        EVP_AEAD_CTX_cleanup(&ctx);
+        EVP_AEAD_CTX_zero(&ctx);
+        return cipher != nullptr &&
+               EVP_AEAD_CTX_init(&ctx, cipher, key.data(), key.size(),
+                                 tag_size, nullptr) == 1;
+    }
+
+    [[nodiscard]] bool Open(std::span<const uint8_t> nonce,
+                            std::span<const uint8_t> ciphertext,
+                            std::span<const uint8_t> aad,
+                            std::span<uint8_t> output,
+                            size_t& out_len) noexcept {
+        out_len = 0;
+        return EVP_AEAD_CTX_open(&ctx, output.data(), &out_len, output.size(),
+                                 nonce.data(), nonce.size(),
+                                 ciphertext.data(), ciphertext.size(),
+                                 aad.data(), aad.size()) == 1;
     }
 };
 
@@ -109,8 +130,7 @@ struct ScopedAeadCtx {
     ScopedAeadCtx aead;
     size_t written = 0;
     const size_t expected = plaintext.size() + tag_size;
-    return EVP_AEAD_CTX_init(&aead.ctx, cipher, key.data(), key.size(),
-                             tag_size, nullptr) == 1 &&
+    return aead.Init(cipher, key, tag_size) &&
            EVP_AEAD_CTX_seal(&aead.ctx, output.data(), &written, output.size(),
                              nonce.data(), nonce.size(),
                              plaintext.data(), plaintext.size(),
@@ -131,8 +151,7 @@ struct ScopedAeadCtx {
     }
     ScopedAeadCtx aead;
     size_t tag_len = 0;
-    return EVP_AEAD_CTX_init(&aead.ctx, cipher, key.data(), key.size(),
-                             tag.size(), nullptr) == 1 &&
+    return aead.Init(cipher, key, tag.size()) &&
            EVP_AEAD_CTX_seal_scatter(&aead.ctx, ciphertext,
                                      tag.data(), &tag_len, tag.size(),
                                      nonce.data(), nonce.size(),
@@ -157,17 +176,8 @@ struct ScopedAeadCtx {
         return false;
     }
     ScopedAeadCtx aead;
-    size_t written = 0;
-    if (EVP_AEAD_CTX_init(&aead.ctx, cipher, key.data(), key.size(),
-                          tag_size, nullptr) != 1 ||
-        EVP_AEAD_CTX_open(&aead.ctx, output.data(), &written, output.size(),
-                          nonce.data(), nonce.size(),
-                          ciphertext.data(), ciphertext.size(),
-                          aad.data(), aad.size()) != 1) {
-        return false;
-    }
-    out_len = written;
-    return true;
+    return aead.Init(cipher, key, tag_size) &&
+           aead.Open(nonce, ciphertext, aad, output, out_len);
 }
 
-} // namespace proxy
+}  // namespace common

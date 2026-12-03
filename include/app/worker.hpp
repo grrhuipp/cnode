@@ -80,9 +80,17 @@ public:
     net::awaitable<T> PostTask(net::awaitable<T> task) {
         return mailbox_->Post(std::move(task));
     }
+    template <typename T>
+    net::awaitable<T> PostControlTask(net::awaitable<T> task) {
+        return mailbox_->PostControl(std::move(task));
+    }
     template <typename Fn>
     auto PostCall(Fn fn) {
         return mailbox_->PostCall(std::move(fn));
+    }
+    template <typename Fn>
+    auto PostControlCall(Fn fn) {
+        return mailbox_->PostControlCall(std::move(fn));
     }
 
     // Static startup transaction. Must run on this Worker's executor before

@@ -3,7 +3,7 @@
 #include "common/target_address.hpp"
 #include "common/constants.hpp"
 #include "infra/log.hpp"
-#include "proxy/freedom/freedom_udp.hpp"
+#include "freedom_udp.hpp"
 #include "infra/outbound_types.hpp"
 #include "proxy/outbound.hpp"
 #include "transport/outbound_target_builder.hpp"
@@ -115,25 +115,22 @@ MakeFreedomPreparedOutboundCreator(infra::FreedomSettings settings) {
         }>(std::move(settings));
 }
 }  // namespace
-}  // namespace proxy
+void RegisterFreedomOutbound() {
+    ::app::RegisterProxy(
+        ::common::kFreedom,
+        [](const ::infra::OutboundSourceConfig& cfg)
+            -> std::optional<::app::PreparedOutboundProxy> {
+            const auto* settings = std::get_if<::infra::FreedomSettings>(&cfg.settings);
+            if (!settings) return std::nullopt;
+            ::transport::OutboundSenderSettings sender{
+                .stream_settings = {},
+                .send_through = ::transport::OutboundBind::Auto(),
+            };
+            return ::app::PreparedOutboundProxy{
+                .create = ::proxy::MakeFreedomPreparedOutboundCreator(*settings),
+                .sender = std::move(sender),
+            };
+        });
+}
 
-// ============================================================================
-// 自注册（静态初始化，Xray init() 设计）
-// ============================================================================
-namespace {
-const bool kFreedomRegistered = (::app::RegisterProxy(
-    ::common::kFreedom,
-    [](const ::infra::OutboundSourceConfig& cfg)
-        -> std::optional<::app::PreparedOutboundProxy> {
-        const auto* settings = std::get_if<::infra::FreedomSettings>(&cfg.settings);
-        if (!settings) return std::nullopt;
-        ::transport::OutboundSenderSettings sender{
-            .stream_settings = {},
-            .send_through = ::transport::OutboundBind::Auto(),
-        };
-        return ::app::PreparedOutboundProxy{
-            .create = ::proxy::MakeFreedomPreparedOutboundCreator(*settings),
-            .sender = std::move(sender),
-        };
-    }), true);
-}  // namespace
+}  // namespace proxy

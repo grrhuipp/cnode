@@ -105,4 +105,7 @@ private:
     common::WorkerMeshEndpoint<UdpSessionRelay, UdpRelayMessage, 256> endpoint_;
 };
 
+void InstallUdpSessionRelayMesh(std::span<net::io_context*> contexts);
+void StopUdpSessionRelayMesh(net::io_context& io_context) noexcept;
+
 }  // namespace app

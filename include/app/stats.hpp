@@ -3,10 +3,12 @@
 #include "common/hash.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -19,7 +21,8 @@
  * 连接统计系统
  *
  * 设计要点：
- * 1. 每个 Worker 独占一个分片，只在所属 Worker 线程读写，无原子与锁
+ * 1. 每个 Worker 独占一个分片，仅所属 Worker 线程以单写者 relaxed store 更新（零 lock 前缀），
+ *    监控循环无锁 relaxed load 直读分片，不跨核投递唤醒空闲 Worker
  * 2. 转发经本地累加器批量提交
  * 3. Cache line 对齐只隔离相邻 Worker 的分片，避免伪共享
  */
@@ -69,31 +72,61 @@ struct WorkerRuntimeStatsSnapshot {
 
 // ============================================================================
 // 统计分片：一个 Worker 一片，占一个缓存行
+//
+// 原子证明（单写者计数器与计量镜像）：
+// - 每个分片只由所属数据 Worker 线程通过 store(load(relaxed) +/- delta, relaxed)
+//   更新，不存在并发写者，x86-64 下不生成 lock RMW 指令。
+// - 主控线程监控循环以 load(relaxed) 无锁采样速率与静默边沿，不建立跨对象同步。
 // ============================================================================
 struct alignas(64) StatsShard {
-    uint64_t bytes_in = 0;
-    uint64_t bytes_out = 0;
-    uint64_t connections_total = 0;
-    uint64_t connections_active = 0;
-    uint64_t errors = 0;
+    std::atomic<uint64_t> bytes_in{0};
+    std::atomic<uint64_t> bytes_out{0};
+    std::atomic<uint64_t> connections_total{0};
+    std::atomic<uint64_t> connections_active{0};
+    std::atomic<uint64_t> errors{0};
+    std::atomic<uint64_t> active_load_connections{0};
+    std::atomic<uint64_t> udp_sockets{0};
 
-    void OnConnectionAccepted() {
-        ++connections_total;
-        ++connections_active;
+    static void AddRelaxed(std::atomic<uint64_t>& counter, uint64_t delta) noexcept {
+        counter.store(counter.load(std::memory_order_relaxed) + delta,
+                      std::memory_order_relaxed);
     }
-    void OnConnectionClosed() { --connections_active; }
-    void OnError() { ++errors; }
+    static void SubRelaxed(std::atomic<uint64_t>& counter, uint64_t delta) noexcept {
+        counter.store(counter.load(std::memory_order_relaxed) - delta,
+                      std::memory_order_relaxed);
+    }
 
-    [[nodiscard]] StatsSnapshot Snapshot() const {
+    void AddBytesIn(uint64_t delta) noexcept { AddRelaxed(bytes_in, delta); }
+    void AddBytesOut(uint64_t delta) noexcept { AddRelaxed(bytes_out, delta); }
+    void OnConnectionAccepted() noexcept {
+        AddRelaxed(connections_total, 1);
+        AddRelaxed(connections_active, 1);
+    }
+    void OnConnectionClosed() noexcept { SubRelaxed(connections_active, 1); }
+    void OnError() noexcept { AddRelaxed(errors, 1); }
+
+    [[nodiscard]] StatsSnapshot Snapshot() const noexcept {
         StatsSnapshot snapshot;
-        snapshot.connections_total = connections_total;
-        snapshot.connections_active = connections_active;
-        snapshot.bytes_in = bytes_in;
-        snapshot.bytes_out = bytes_out;
-        snapshot.errors = errors;
+        snapshot.connections_total = connections_total.load(std::memory_order_relaxed);
+        snapshot.connections_active = connections_active.load(std::memory_order_relaxed);
+        snapshot.bytes_in = bytes_in.load(std::memory_order_relaxed);
+        snapshot.bytes_out = bytes_out.load(std::memory_order_relaxed);
+        snapshot.errors = errors.load(std::memory_order_relaxed);
+        return snapshot;
+    }
+
+    [[nodiscard]] WorkerRuntimeStatsSnapshot RuntimeSnapshot(uint32_t worker_id = 0) const noexcept {
+        WorkerRuntimeStatsSnapshot snapshot;
+        snapshot.udp_sockets = static_cast<size_t>(udp_sockets.load(std::memory_order_relaxed));
+        snapshot.stats = Snapshot();
+        snapshot.worker_id = worker_id;
+        snapshot.active_connections = static_cast<uint32_t>(
+            active_load_connections.load(std::memory_order_relaxed));
         return snapshot;
     }
 };
+
+static_assert(sizeof(StatsShard) == 64);
 
 // The single accepted/closed accounting of one connection or logical
 // substream: accepted on construction, closed once on destruction. Moving
@@ -128,17 +161,30 @@ class ShardedStats {
 public:
     // Requires at least one Worker; each Worker owns exactly one shard.
     explicit ShardedStats(uint32_t num_workers)
-        : shards_(num_workers)
+        : num_workers_(num_workers)
+        , shards_(num_workers > 0 ? std::make_unique<StatsShard[]>(num_workers) : nullptr)
         , last_sample_time_(std::chrono::steady_clock::now()) {
-        if (shards_.empty()) {
+        if (num_workers_ == 0) {
             throw std::invalid_argument("stats require at least one worker shard");
         }
     }
 
+    [[nodiscard]] uint32_t ShardCount() const noexcept { return num_workers_; }
+
     // A Worker id outside the configured range has no owner shard; sharing
     // another Worker's executor-exclusive shard would race, so it throws.
     StatsShard& GetShard(uint32_t worker_id) {
-        return shards_.at(worker_id);
+        if (worker_id >= num_workers_) {
+            throw std::out_of_range("stats worker_id out of range");
+        }
+        return shards_[worker_id];
+    }
+
+    const StatsShard& GetShard(uint32_t worker_id) const {
+        if (worker_id >= num_workers_) {
+            throw std::out_of_range("stats worker_id out of range");
+        }
+        return shards_[worker_id];
     }
 
     [[nodiscard]] StatsSnapshot WithCurrentRate(StatsSnapshot snapshot) const {
@@ -195,7 +241,8 @@ public:
     }
 
 private:
-    std::vector<StatsShard> shards_;
+    uint32_t num_workers_ = 0;
+    std::unique_ptr<StatsShard[]> shards_;
 
     // 速率计算（10 秒滑动平均窗口）
     static constexpr size_t kWindowSize = 10;

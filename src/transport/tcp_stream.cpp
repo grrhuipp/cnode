@@ -890,13 +890,16 @@ std::size_t TcpStream::WriteAvailable(
     return static_cast<std::size_t>(sent);
 }
 
-tcp::endpoint TcpStream::LocalEndpoint() const {
+std::optional<tcp::endpoint> TcpStream::LocalEndpoint() const {
     if (!impl_->socket.is_open()) {
-        return tcp::endpoint();
+        return std::nullopt;
     }
     IoErrorCode ec;
     auto ep = impl_->socket.local_endpoint(ec);
-    return ec ? tcp::endpoint() : ep;
+    if (ec) {
+        return std::nullopt;
+    }
+    return ep;
 }
 
 tcp::endpoint TcpStream::RemoteEndpoint() const {
@@ -991,7 +994,7 @@ PhaseDeadlineToken TcpStream::StartPhaseDeadline(std::chrono::seconds timeout) {
     return impl_->timeouts.StartPhaseDeadline(timeout);
 }
 
-void TcpStream::ClearPhaseDeadline() {
+void TcpStream::ClearPhaseDeadline() noexcept {
     impl_->timeouts.ClearPhaseDeadline();
 }
 

@@ -214,9 +214,18 @@ public:
     WorkerMeshEndpoint(const WorkerMeshEndpoint&) = delete;
     WorkerMeshEndpoint& operator=(const WorkerMeshEndpoint&) = delete;
 
+    static constexpr size_t kMaxBacklog = 65536 + 1024;
+
     [[nodiscard]] size_t Index() const noexcept { return index_; }
     [[nodiscard]] size_t Size() const noexcept { return mesh_->Size(); }
     [[nodiscard]] net::io_context& Context() const noexcept { return io_; }
+    [[nodiscard]] bool IsStopping() const noexcept { return stopping_; }
+    [[nodiscard]] bool IsPeerClosed(size_t to) const noexcept {
+        return stopping_ || mesh_->doors[to].closed.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] size_t BacklogSize(size_t to) const noexcept requires Buffered {
+        return backlogs_[to].size();
+    }
     [[nodiscard]] std::optional<size_t> IndexOf(const net::io_context& worker) const noexcept {
         return mesh_->IndexOf(worker);
     }
@@ -251,8 +260,9 @@ public:
         return DirectPostResult::Posted;
     }
 
-    // Sends `message` to Worker `to`; a full ring keeps it, in order, until
-    // the consumer makes room. Toward a stopped Worker it is released.
+    // Sends `message` to Worker `to`; a full ring keeps it, in order, up to
+    // `kMaxBacklog` until the consumer makes room. Toward a stopped Worker it
+    // is released; overflow throws no_buffer_space after releasing `message`.
     void Post(size_t to, Message message) requires Buffered {
         if (stopping_ || mesh_->doors[to].closed.load(std::memory_order_acquire)) {
             ReleaseWorkerMessage(message);
@@ -262,6 +272,10 @@ public:
         if (backlog.empty() && mesh_->Between(index_, to)->ring.TryPush(message)) {
             mesh_->Ring(to);
             return;
+        }
+        if (backlog.size() >= kMaxBacklog) {
+            ReleaseWorkerMessage(message);
+            throw IoSystemError(io_error::no_buffer_space, "worker mesh backlog exhausted");
         }
         try {
             backlog.push_back(message);
@@ -294,9 +308,14 @@ public:
         if (stopping_) return;
         stopping_ = true;
         mesh_->doors[index_].closed.store(true, std::memory_order_release);
-        if constexpr (kNotifyPeerClosed) {
+        if constexpr (kNotifyPeerClosed || kNotifyBacklogDrained) {
             for (size_t peer = 0; peer < Size(); ++peer) {
                 if (peer != index_) mesh_->Ring(peer);
+            }
+        }
+        if constexpr (kNotifyBacklogDrained) {
+            for (size_t peer = 0; peer < Size(); ++peer) {
+                receiver_.OnBacklogDrained(peer);
             }
         }
         IoErrorCode error;
@@ -324,6 +343,9 @@ private:
     static constexpr size_t kDrainBatch = 512;
     static constexpr bool kNotifyPeerClosed = requires(Receiver& receiver, size_t from) {
         { receiver.ReceivePeerClosed(from) } noexcept;
+    };
+    static constexpr bool kNotifyBacklogDrained = requires(Receiver& receiver, size_t to) {
+        { receiver.OnBacklogDrained(to) } noexcept;
     };
 
     void Arm() {
@@ -365,7 +387,11 @@ private:
 
     [[nodiscard]] bool AnyFlushable() noexcept {
         for (size_t to = 0; to < backlogs_.size(); ++to) {
-            if (!backlogs_[to].empty() && mesh_->Between(index_, to)->ring.HasRoom()) return true;
+            if (!backlogs_[to].empty() &&
+                (mesh_->doors[to].closed.load(std::memory_order_acquire) ||
+                 mesh_->Between(index_, to)->ring.HasRoom())) {
+                return true;
+            }
         }
         return false;
     }
@@ -431,6 +457,19 @@ private:
 
     void Flush(size_t to) noexcept {
         auto& backlog = backlogs_[to];
+        if (mesh_->doors[to].closed.load(std::memory_order_acquire)) {
+            const bool had_pending = !backlog.empty();
+            while (!backlog.empty()) {
+                ReleaseWorkerMessage(backlog.front());
+                backlog.pop_front();
+            }
+            if (had_pending) {
+                if constexpr (kNotifyBacklogDrained) {
+                    receiver_.OnBacklogDrained(to);
+                }
+            }
+            return;
+        }
         auto& lane = *mesh_->Between(index_, to);
         bool pushed = false;
         for (;;) {
@@ -443,7 +482,12 @@ private:
             std::atomic_thread_fence(std::memory_order_seq_cst);
             if (!lane.ring.HasRoom()) break;
         }
-        if (pushed) mesh_->Ring(to);
+        if (pushed) {
+            mesh_->Ring(to);
+            if constexpr (kNotifyBacklogDrained) {
+                receiver_.OnBacklogDrained(to);
+            }
+        }
     }
 
     Receiver& receiver_;
@@ -471,14 +515,22 @@ public:
     static inline net::execution_context::id id;
     // Required by lookup through use_service, which follows has_service.
     explicit WorkerMeshHost(net::execution_context& context)
-        : net::execution_context::service(context) {}
+        : net::execution_context::service(context) {
+        ExecutionServiceCache<WorkerMeshHost<Subsystem>>::Invalidate();
+    }
     WorkerMeshHost(net::execution_context& context, std::unique_ptr<Subsystem> subsystem)
-        : net::execution_context::service(context), subsystem(std::move(subsystem)) {}
+        : net::execution_context::service(context), subsystem(std::move(subsystem)) {
+        ExecutionServiceCache<WorkerMeshHost<Subsystem>>::Invalidate();
+    }
+    ~WorkerMeshHost() override {
+        ExecutionServiceCache<WorkerMeshHost<Subsystem>>::Invalidate();
+    }
 
     std::unique_ptr<Subsystem> subsystem;
 
 private:
     void shutdown() override {
+        ExecutionServiceCache<WorkerMeshHost<Subsystem>>::Invalidate();
         if (subsystem) subsystem->Shutdown();
     }
 };
@@ -498,8 +550,8 @@ void InstallWorkerMesh(std::span<net::io_context* const> workers) {
 // The subsystem instance of `io_context`, or null when none is installed.
 template <class Subsystem>
 [[nodiscard]] Subsystem* FindWorkerMesh(net::io_context& io_context) noexcept {
-    if (!net::has_service<WorkerMeshHost<Subsystem>>(io_context)) return nullptr;
-    return net::use_service<WorkerMeshHost<Subsystem>>(io_context).subsystem.get();
+    auto* host = ExecutionServiceCache<WorkerMeshHost<Subsystem>>::FindOptional(io_context);
+    return host ? host->subsystem.get() : nullptr;
 }
 
 // Stops the subsystem instance of `io_context`, if any, on its own thread.

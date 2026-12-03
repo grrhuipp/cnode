@@ -1,5 +1,5 @@
-#include "transport/h2_frame.hpp"
-#include "transport/h2_inbound_payload.hpp"
+#include "h2_frame.hpp"
+#include "h2_inbound_payload.hpp"
 #include "transport/async_write_gate.hpp"
 #include "transport/tcp_stream.hpp"
 #include "infra/log.hpp"
@@ -130,10 +130,6 @@ public:
         received_.clear();
         frame_reader_.Clear();
         inner_->CloseAbortive();
-    }
-
-    int NativeHandle() const override {
-        return inner_->NativeHandle();
     }
 
     bool IsOpen() const override {

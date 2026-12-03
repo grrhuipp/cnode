@@ -32,7 +32,7 @@
       "outboundTag": "proxy-vmess"
     },
     {
-      "port": "0-1023",
+      "port": "1-1023",
       "network": "udp",
       "outboundTag": "blackhole"
     },

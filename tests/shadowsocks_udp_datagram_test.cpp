@@ -413,7 +413,6 @@ public:
     void ShutdownWrite() override { write_closed = true; }
     void Cancel() noexcept override { NotifyCancellation(); }
     void Close() override { Cancel(); open = false; NotifyClosed(); }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return open; }
 
     WriteFault fault = WriteFault::None;

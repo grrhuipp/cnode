@@ -1,4 +1,4 @@
-#include "transport/http2_server.hpp"
+#include "http2_server.hpp"
 
 #include <limits>
 
@@ -439,15 +439,6 @@ common::MultiBuffer Http2ServerSubStreamState::ConsumeRawMultiBuffer() noexcept 
     return common::MultiBuffer{std::move(buffer)};
 }
 
-int Http2ServerSubStream::NativeHandle() const {
-    if (closed_) {
-        return -1;
-    }
-    auto session = state_->LockSession();
-    const auto* inner = session ? session->InnerStream() : nullptr;
-    return inner ? inner->NativeHandle() : -1;
-}
-
 bool Http2ServerSubStream::IsOpen() const {
     if (closed_) {
         return false;
@@ -477,7 +468,7 @@ const TcpStream* Http2ServerSubStream::BaseTcpStream() const {
 
 
 Http2ServerSession::Http2ServerSession(
-    app::GroupCoordinator& coordinator, net::io_context& io_context,
+    XHttpSessionCoordinator* xhttp_coordinator, net::io_context& io_context,
     std::unique_ptr<AsyncStream> stream,
     std::shared_ptr<InboundTransportStreamHandler> stream_handler,
     H2PayloadCodec payload_codec,
@@ -487,7 +478,7 @@ Http2ServerSession::Http2ServerSession(
     const GrpcConfig* grpc_config,
     uint32_t initial_receive_window,
     std::chrono::seconds request_handshake_timeout)
-    : coordinator_(coordinator)
+    : xhttp_coordinator_(xhttp_coordinator)
     , io_context_(io_context)
     , stream_(std::move(stream))
     , stream_handler_(std::move(stream_handler))
@@ -643,13 +634,32 @@ net::awaitable<bool> Http2ServerSession::WriteDataSerialized(
     std::span<const net::const_buffer> buffers) {
     H2DataCursor cursor(buffers);
     const auto cancellation = co_await net::this_coro::cancellation_state;
+    const auto initial_it = streams_.find(stream_id);
+    if (initial_it == streams_.end()) co_return false;
+    const auto pinned_sub = initial_it->second;
+    const uint64_t write_epoch = pinned_sub->WriteAbortEpoch();
     while (cursor.Remaining() != 0) {
-        if (cancellation.cancelled() != net::cancellation_type::none) {
+        if (pinned_sub->WriteAbortEpoch() != write_epoch ||
+            cancellation.cancelled() != net::cancellation_type::none) {
             throw IoSystemError(io_error::operation_aborted);
         }
         auto write_lease = write_gate_.TryAcquire();
-        if (!write_lease) write_lease = co_await write_gate_.Acquire();
-        if (cancellation.cancelled() != net::cancellation_type::none) {
+        if (!write_lease) {
+            struct StreamCancel final : common::CancellationSubscription {
+                net::cancellation_signal signal;
+                bool cancelled = false;
+                void OnCancellation(common::Cancellation) noexcept override {
+                    cancelled = true;
+                    signal.emit(net::cancellation_type::all);
+                }
+            } stream_cancel;
+            stream_cancel.Resubscribe(pinned_sub->Cancellation());
+            if (!stream_cancel.cancelled && pinned_sub->WriteAbortEpoch() == write_epoch) {
+                write_lease = co_await write_gate_.Acquire(false, stream_cancel.signal.slot());
+            }
+        }
+        if (pinned_sub->WriteAbortEpoch() != write_epoch ||
+            cancellation.cancelled() != net::cancellation_type::none) {
             throw IoSystemError(io_error::operation_aborted);
         }
         const auto it = streams_.find(stream_id);
@@ -854,8 +864,8 @@ net::awaitable<void> Http2ServerSession::RunUpload(
             ? XHttpSessionAccess::Upload : XHttpSessionAccess::Open;
         target = FindLocalXHttpUploadTarget(
             io_context_, xhttp_config_->session_namespace, session_id, access);
-        if (!target) {
-            target = co_await ResolveXHttpUploadTarget(coordinator_, io_context_,
+        if (!target && xhttp_coordinator_) {
+            target = co_await ResolveXHttpUploadTarget(*xhttp_coordinator_, io_context_,
                 xhttp_config_->session_namespace, session_id, access, sub->Cancellation());
         }
     } catch (const IoSystemError&) {
@@ -1270,8 +1280,8 @@ net::awaitable<bool> Http2ServerSession::RouteXHttpRequest(
     if (!XHttpKindAllowed(meta.kind, *xhttp_config_))
         co_return co_await ResetStream(stream_id, H2Error::Protocol);
     std::shared_ptr<XHttpPacketUpSession> downlink_session;
-    if (meta.kind == XHttpRequestMeta::Kind::PacketDown) {
-        downlink_session = co_await OpenXHttpDownlinkSession(coordinator_, io_context_,
+    if (meta.kind == XHttpRequestMeta::Kind::PacketDown && xhttp_coordinator_) {
+        downlink_session = co_await OpenXHttpDownlinkSession(*xhttp_coordinator_, io_context_,
             xhttp_config_->session_namespace, meta.session_id);
     }
     switch (meta.kind) {
@@ -1409,7 +1419,7 @@ net::awaitable<void> WriteHttp2ServerPreface(AsyncStream& stream, uint32_t initi
 }
 
 net::awaitable<TransportBuildResult> StartHttp2ServerSession(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator* xhttp_coordinator,
     std::unique_ptr<AsyncStream> stream,
     uint32_t initial_window,
     H2PayloadCodec payload_codec,
@@ -1444,7 +1454,7 @@ net::awaitable<TransportBuildResult> StartHttp2ServerSession(
     initial_window = std::min<uint32_t>(initial_window, kHttp2MaxQueuedStreamBytes);
     co_await WriteHttp2ServerPreface(*stream, initial_window);
     auto session = std::make_shared<Http2ServerSession>(
-        coordinator, io_context, std::move(stream), std::move(stream_handler), payload_codec,
+        xhttp_coordinator, io_context, std::move(stream), std::move(stream_handler), payload_codec,
         conn_id, http_config, xhttp_config, grpc_config, initial_window,
         request_handshake_timeout);
     co_await session->Run();
@@ -1454,13 +1464,12 @@ net::awaitable<TransportBuildResult> StartHttp2ServerSession(
 }  // namespace
 
 net::awaitable<TransportBuildResult> DoGrpcServerHandshake(
-    app::GroupCoordinator& coordinator,
     std::unique_ptr<AsyncStream> stream,
     const GrpcConfig& cfg,
     net::io_context& io_context,
     std::shared_ptr<InboundTransportStreamHandler> stream_handler,
     uint64_t conn_id) {
-    return StartHttp2ServerSession(coordinator,
+    return StartHttp2ServerSession(nullptr,
         std::move(stream),
         cfg.initial_window_size.value_or(kDefaultInitialWindow),
         H2PayloadCodec::GrpcHunk,
@@ -1475,7 +1484,7 @@ net::awaitable<TransportBuildResult> DoGrpcServerHandshake(
 }
 
 net::awaitable<TransportBuildResult> RunHttp2ServerSession(
-    app::GroupCoordinator& coordinator,
+    XHttpSessionCoordinator* xhttp_coordinator,
     std::unique_ptr<AsyncStream> stream,
     const HttpConfig* cfg,
     const XHttpConfig* xhttp_cfg,
@@ -1485,7 +1494,7 @@ net::awaitable<TransportBuildResult> RunHttp2ServerSession(
     std::chrono::seconds request_handshake_timeout) {
     const uint32_t initial_window = (cfg && cfg->initial_window_size)
         ? *cfg->initial_window_size : kDefaultInitialWindow;
-    return StartHttp2ServerSession(coordinator,
+    return StartHttp2ServerSession(xhttp_coordinator,
         std::move(stream),
         initial_window,
         H2PayloadCodec::RawData,

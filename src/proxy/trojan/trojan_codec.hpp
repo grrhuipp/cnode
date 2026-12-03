@@ -6,7 +6,7 @@
 // 职责：协议常量、请求结构体、握手结果、编解码逻辑（TCP + UDP）
 // ============================================================================
 
-#include "proxy/outbound_endpoint_base.hpp"
+#include "../outbound_endpoint_base.hpp"
 #include "common/address_codec.hpp"
 #include "common/binary_text_codec.hpp"
 #include "common/asio_types.hpp"

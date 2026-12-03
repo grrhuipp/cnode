@@ -1,7 +1,7 @@
 #pragma once
-#include "transport/h2_frame.hpp"
-#include "transport/h2_inbound_payload.hpp"
-#include "transport/xhttp_session.hpp"
+#include "h2_frame.hpp"
+#include "h2_inbound_payload.hpp"
+#include "xhttp_session.hpp"
 #include "transport/async_write_gate.hpp"
 #include "transport/tcp_stream.hpp"
 #include "common/awaitable_task_group.hpp"
@@ -56,6 +56,7 @@ public:
 
     // RFC 9113 6.9 send window of this stream; only the session adjusts it.
     [[nodiscard]] H2SendWindow& SendWindow() noexcept { return send_window_; }
+    [[nodiscard]] uint64_t WriteAbortEpoch() const noexcept { return write_abort_epoch_; }
     [[nodiscard]] int64_t& ReceiveWindow() noexcept { return receive_window_; }
     [[nodiscard]] uint32_t& ConsumedCredit() noexcept { return consumed_credit_; }
     [[nodiscard]] bool AcceptsData() const noexcept {
@@ -165,11 +166,15 @@ public:
     }
 
     net::awaitable<size_t> AsyncRead(net::mutable_buffer buffer) override {
-        return state_->AsyncRead(buffer);
+        const size_t n = co_await state_->AsyncRead(buffer);
+        if (n != 0) deadline_.TouchActivity();
+        co_return n;
     }
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-        return state_->ReadMultiBuffer();
+        auto mb = co_await state_->ReadMultiBuffer();
+        if (!mb.empty()) deadline_.TouchActivity();
+        co_return mb;
     }
 
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
@@ -179,9 +184,12 @@ public:
         }
         // Nothing to frame: the base class releases an empty buffer.
         if (mb.byte_size() == 0) {
-            return AsyncStream::WriteMultiBuffer(std::move(mb));
+            co_await AsyncStream::WriteMultiBuffer(std::move(mb));
+            co_return;
         }
-        return state_->WriteBuffers({}, std::move(mb));
+        LogicalWriteTimeoutScope write_scope(deadline_);
+        co_await state_->WriteBuffers({}, std::move(mb));
+        deadline_.TouchActivity();
     }
 
     net::awaitable<void> WriteBuffers(
@@ -189,7 +197,9 @@ public:
         if (closed_) {
             throw IoSystemError(io_error::connection_reset, "gRPC WriteBuffers on closed stream");
         }
-        return state_->WriteBuffers(buffers);
+        LogicalWriteTimeoutScope write_scope(deadline_);
+        co_await state_->WriteBuffers(buffers);
+        deadline_.TouchActivity();
     }
 
     void ShutdownRead() override {
@@ -205,7 +215,8 @@ public:
     }
 
     net::awaitable<void> AsyncShutdownWrite() override {
-        return state_->AsyncShutdownWrite();
+        LogicalWriteTimeoutScope write_scope(deadline_);
+        co_await state_->AsyncShutdownWrite();
     }
 
     void Cancel() noexcept override {
@@ -230,7 +241,6 @@ public:
         state_->AbortLocal();
     }
 
-    int NativeHandle() const override;
     bool IsOpen() const override;
 
 protected:
@@ -258,7 +268,7 @@ public:
     // from the handshake caller, which awaits Run() to completion.
     // `request_handshake_timeout` bounds each XHTTP upload until its session
     // takes it; zero leaves it unbounded.
-    Http2ServerSession(app::GroupCoordinator& coordinator, net::io_context& io_context,
+    Http2ServerSession(XHttpSessionCoordinator* xhttp_coordinator, net::io_context& io_context,
                        std::unique_ptr<AsyncStream> stream,
                        std::shared_ptr<InboundTransportStreamHandler> stream_handler,
                        H2PayloadCodec payload_codec,
@@ -398,7 +408,7 @@ private:
         CancelAll();
     }
 
-    app::GroupCoordinator& coordinator_;
+    XHttpSessionCoordinator* xhttp_coordinator_ = nullptr;
     net::io_context& io_context_;
     std::unique_ptr<AsyncStream> stream_;
     // Bytes read from stream_ ahead of the frame the read loop is handling.

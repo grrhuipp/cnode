@@ -1,10 +1,10 @@
-#include "proxy/trojan/trojan_codec.hpp"
+#include "trojan_codec.hpp"
 #include "common/address_codec.hpp"
 #include "common/binary_text_codec.hpp"
 #include "common/length_prefixed_packet_buffer.hpp"
 #include "common/asio_types.hpp"
 #include "common/byte_reader.hpp"
-#include "proxy/udp_datagram_frame.hpp"
+#include "../udp_datagram_frame.hpp"
 
 #include <algorithm>
 #include <array>
@@ -229,20 +229,19 @@ void TrojanUdpFramer::Fail() noexcept {
 net::awaitable<common::MultiBuffer> ReadUdpDatagram(
     transport::AsyncStream& stream,
     TrojanUdpFramer& framer) {
-    if (framer.Finished()) co_return common::MultiBuffer{};
-    while (true) {
-        TrojanFramedUdpPacket packet;
-        if (framer.Next(packet)) {
-            co_return std::move(packet.payload);
-        }
-        common::MultiBuffer raw = co_await stream.ReadMultiBuffer();
-        if (raw.byte_size() == 0) {
-            common::ThrowIfCancelledOnEof(co_await net::this_coro::cancellation_state);
-            framer.Finish();
-            co_return common::MultiBuffer{};
-        }
-        framer.Feed(std::move(raw));
-    }
+    return ReadFramedUdpDatagram(
+        stream,
+        [&framer]() noexcept { return framer.Finished(); },
+        [&framer](common::MultiBuffer& out) {
+            TrojanFramedUdpPacket packet;
+            if (!framer.Next(packet)) {
+                return false;
+            }
+            out = std::move(packet.payload);
+            return true;
+        },
+        [&framer](common::MultiBuffer raw) { framer.Feed(std::move(raw)); },
+        [&framer]() { framer.Finish(); });
 }
 
 // 报头编码只会因目标地址失败：长度已由 RequireUdp* 限制在 uint16 内。
@@ -261,28 +260,25 @@ static size_t EncodeRequiredUdpPacketHeader(
 net::awaitable<void> WriteTrojanUdpDatagram(
     transport::MultiBufferWriter& writer,
     common::MultiBuffer payload) {
-    const auto datagram = proxy::RequireUdpDatagram(payload, nullptr);
-    if (!datagram) {
-        co_return;
-    }
-    std::array<uint8_t, kMaxUdpPacketHeaderSize> header;
-    const size_t header_size =
-        EncodeRequiredUdpPacketHeader(*datagram->target, datagram->payload_size, header);
-    const auto framed = proxy::BuildFramedDatagram(
-        std::span<const uint8_t>(header.data(), header_size), payload);
-    co_await writer.WriteBuffers(framed.Span());
+    return WriteFramedUdpDatagram<kMaxUdpPacketHeaderSize>(
+        writer,
+        std::move(payload),
+        nullptr,
+        [](const common::TargetAddress& target, size_t payload_size, auto& header) {
+            return EncodeRequiredUdpPacketHeader(target, payload_size, header);
+        });
 }
 
 net::awaitable<void> WriteTrojanUdpDatagram(
     transport::MultiBufferWriter& writer,
     const common::TargetAddress& target,
     std::span<const net::const_buffer> payload) {
-    const size_t payload_size = proxy::RequireUdpPayloadSize(payload);
-    std::array<uint8_t, kMaxUdpPacketHeaderSize> header;
-    const size_t header_size = EncodeRequiredUdpPacketHeader(target, payload_size, header);
-    const auto framed = proxy::BuildFramedDatagram(
-        std::span<const uint8_t>(header.data(), header_size), payload);
-    co_await writer.WriteBuffers(framed.Span());
+    return WriteFramedUdpDatagram<kMaxUdpPacketHeaderSize>(
+        writer,
+        payload,
+        [&target](size_t payload_size, auto& header) {
+            return EncodeRequiredUdpPacketHeader(target, payload_size, header);
+        });
 }
 
 }  // namespace proxy

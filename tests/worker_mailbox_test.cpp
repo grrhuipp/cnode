@@ -156,4 +156,64 @@ TEST_F(WorkerMailboxTest, CloseAtCapacityRejectsNewWorkAndJoinsAcceptedIo) {
     auto joined_again = ::net::co_spawn(worker_io_, mailbox_.AsyncJoinAccepted(), ::net::use_future);
     joined_again.get();
 }
+
+TEST_F(WorkerMailboxTest, ControlAdmissionsBypassCapacityLimitAndAreJoinedBeforeShutdown) {
+    ::net::steady_timer blocker(worker_io_);
+    blocker.expires_after(1h);
+    auto held = Start(mailbox_.Post(WaitTimer(blocker)));
+    EXPECT_EQ(mailbox_.Outstanding(), 1u);
+
+    auto ordinary_rejected = Start(mailbox_.Post(PostedThread()));
+    EXPECT_EQ(ordinary_rejected.wait_for(0s), std::future_status::ready);
+    EXPECT_THROW(ordinary_rejected.get(), ::app::WorkerMailboxFull);
+
+    auto await_while_held = [this](auto task) {
+        auto future = Start(std::move(task));
+        while (future.wait_for(0s) != std::future_status::ready) {
+            if (caller_io_.stopped()) caller_io_.restart();
+            caller_io_.run_one();
+        }
+        return future.get();
+    };
+
+    EXPECT_EQ(await_while_held(mailbox_.PostControl(PostedThread())), worker_thread_.get_id());
+    EXPECT_EQ(await_while_held(mailbox_.PostControlCall([] { return std::this_thread::get_id(); })),
+              worker_thread_.get_id());
+    EXPECT_EQ(mailbox_.Outstanding(), 1u);
+
+    ::net::steady_timer control_blocker(worker_io_);
+    control_blocker.expires_after(1h);
+    auto control_held = Start(mailbox_.PostControl(WaitTimer(control_blocker)));
+    EXPECT_EQ(mailbox_.Outstanding(), 2u);
+
+    mailbox_.CloseAdmission();
+    auto closed_control = Start(mailbox_.PostControl(PostedThread()));
+    auto closed_call = Start(mailbox_.PostControlCall([] { return std::this_thread::get_id(); }));
+    EXPECT_EQ(closed_control.wait_for(0s), std::future_status::ready);
+    EXPECT_EQ(closed_call.wait_for(0s), std::future_status::ready);
+
+    auto joined = ::net::co_spawn(worker_io_, mailbox_.AsyncJoinAccepted(), ::net::use_future);
+    EXPECT_EQ(joined.wait_for(20ms), std::future_status::timeout);
+
+    ::net::post(worker_io_, [&] { blocker.cancel(); });
+    caller_io_.poll();
+    EXPECT_EQ(joined.wait_for(20ms), std::future_status::timeout);
+
+    ::net::post(worker_io_, [&] { control_blocker.cancel(); });
+    caller_io_.run();
+    caller_io_.restart();
+    held.get();
+    control_held.get();
+    joined.get();
+    EXPECT_EQ(mailbox_.Outstanding(), 0u);
+
+    for (auto* rejected : {&closed_control, &closed_call}) {
+        try {
+            (void)rejected->get();
+            ADD_FAILURE() << "closed mailbox accepted control work";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code(), ::net::error::operation_aborted);
+        }
+    }
+}
 }  // namespace

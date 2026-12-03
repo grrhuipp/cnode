@@ -186,4 +186,61 @@ TEST(Geodata, RejectsUnreadableRequestedGeositeFile) {
     EXPECT_THROW((GeoDatabase(geoip, std::vector<std::string>{"cn"}, dir.Path("absent.dat"),
                               std::vector<std::string>{"cn"})), std::runtime_error);
 }
+
+TEST(Geodata, CidrSetMergesAdjacentOverlappingAndBoundaryRanges) {
+    ::geo::CidrSet set;
+    EXPECT_TRUE(set.Empty());
+
+    auto insert_v4 = [&](std::string_view text, uint8_t prefix) {
+        const auto bytes = asio::ip::make_address_v4(text).to_bytes();
+        set.Insert(bytes, prefix);
+    };
+    auto insert_v6 = [&](std::string_view text, uint8_t prefix) {
+        const auto bytes = asio::ip::make_address_v6(text).to_bytes();
+        set.Insert(bytes, prefix);
+    };
+
+    // Out-of-order adjacent /25s + subset /32 + adjacent /24 collapse into one [10.0.0.0, 10.0.1.255].
+    insert_v4("10.0.1.0", 24);
+    insert_v4("10.0.0.0", 25);
+    insert_v4("10.0.0.42", 32);
+    insert_v4("10.0.0.128", 25);
+    insert_v4("255.255.255.255", 32);
+    insert_v4("0.0.0.0", 32);
+    EXPECT_FALSE(set.Empty());
+    EXPECT_EQ(set.Ipv4RangeCount(), 3u);
+    EXPECT_TRUE(set.Match(asio::ip::make_address("0.0.0.0")));
+    EXPECT_FALSE(set.Match(asio::ip::make_address("0.0.0.1")));
+    EXPECT_FALSE(set.Match(asio::ip::make_address("9.255.255.255")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("10.0.0.0")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("10.0.0.127")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("10.0.0.128")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("10.0.1.255")));
+    EXPECT_FALSE(set.Match(asio::ip::make_address("10.0.2.0")));
+    EXPECT_FALSE(set.Match(asio::ip::make_address("255.255.255.254")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("255.255.255.255")));
+
+    // IPv6 64-bit carry adjacency: [2001:db8::, 2001:db8::ffff:ffff:ffff:ffff]
+    // + [2001:db8:0:1::, 2001:db8:0:1:ffff:ffff:ffff:ffff] collapse into one /63.
+    insert_v6("2001:db8:0:1::", 64);
+    insert_v6("2001:db8::", 64);
+    insert_v6("2001:db8::1", 128);
+    insert_v6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 128);
+    EXPECT_EQ(set.Ipv6RangeCount(), 2u);
+    EXPECT_FALSE(set.Match(asio::ip::make_address("2001:db7:ffff:ffff:ffff:ffff:ffff:ffff")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("2001:db8::")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("2001:db8:0:1:ffff:ffff:ffff:ffff")));
+    EXPECT_FALSE(set.Match(asio::ip::make_address("2001:db8:0:2::")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+
+    // Full-space /0 absorbs all existing ranges into a single range.
+    insert_v4("192.0.2.1", 0);
+    insert_v6("2001:db8::1", 0);
+    EXPECT_EQ(set.Ipv4RangeCount(), 1u);
+    EXPECT_EQ(set.Ipv6RangeCount(), 1u);
+    EXPECT_TRUE(set.Match(asio::ip::make_address("0.0.0.1")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("8.8.8.8")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("::")));
+    EXPECT_TRUE(set.Match(asio::ip::make_address("2001:db9::1")));
+}
 }  // namespace

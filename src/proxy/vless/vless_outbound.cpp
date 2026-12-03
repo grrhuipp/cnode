@@ -1,17 +1,17 @@
-#include "proxy/outbound_endpoint_base.hpp"
+#include "../outbound_endpoint_base.hpp"
 #include <openssl/mem.h>
 #include "proxy/outbound.hpp"
-#include "proxy/vless/vless_codec.hpp"
-#include "proxy/vless/vless_encryption.hpp"
-#include "proxy/handshake_errors.hpp"
-#include "proxy/outbound_stream_endpoint.hpp"
+#include "vless_codec.hpp"
+#include "vless_encryption.hpp"
+#include "../handshake_errors.hpp"
+#include "../outbound_stream_endpoint.hpp"
 #include "app/outbound_handler.hpp"
 #include "common/asio_types.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/length_prefixed_packet_buffer.hpp"
 #include "common/error.hpp"
 #include "common/mux_codec.hpp"
-#include "proxy/udp_datagram_frame.hpp"
+#include "../udp_datagram_frame.hpp"
 #include "common/session.hpp"
 #include "common/constants.hpp"
 #include "infra/log.hpp"
@@ -72,312 +72,117 @@ private:
 };
 
 namespace {
-// Version, addons length, then addons this client ignores. Progress lives in
-// the endpoint so a cancelled read resumes at the same stream offset.
-struct VlessResponseHeaderState {
-    std::array<uint8_t, 2> fixed{};
-    size_t fixed_read = 0;
-    size_t addons_read = 0;
-    bool complete = false;
-};
-
-net::awaitable<void> ReadVlessResponseHeader(proxy::BufferedStreamReader& reader,
-                                             VlessResponseHeaderState& state,
-                                             const char* failure) {
-    if (!co_await reader.ReadExact(
-            state.fixed.data(), state.fixed.size(), &state.fixed_read) ||
-        state.fixed[0] != proxy::kVlessVersion) {
-        throw IoSystemError(io_error::connection_reset, failure);
-    }
-    if (state.fixed[1] != 0 &&
-        !co_await reader.DiscardExact(state.fixed[1], &state.addons_read)) {
-        throw IoSystemError(io_error::connection_reset, failure);
-    }
-    state.complete = true;
-}
-
-class VlessTcpOutboundEndpoint final : public proxy::OutboundStreamEndpointBase {
+// Composable reader that strips the deferred 2-byte VLESS response header +
+// optional addons on the first read, then forwards directly to `src_` with
+// zero extra coroutine frame in steady state. Progress stays in this object
+// so a cancelled read resumes at the exact stream offset.
+class VlessResponseReader final : public transport::MultiBufferReader {
 public:
-    VlessTcpOutboundEndpoint(transport::AsyncStream& control,
-                             proxy::BufferedStreamReader& reader,
-                             transport::MultiBufferWriter& writer) noexcept
-        : OutboundStreamEndpointBase(control)
-        , reader_(reader)
-        , writer_(writer) {}
+    explicit VlessResponseReader(transport::BufferedStreamReader& src) noexcept
+        : src_(src) {}
 
-    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-        if (response_header_.complete) {
-            return reader_.ReadMultiBuffer();
-        }
-        return ReadInitialMultiBuffer();
+    common::CancellationSource& Cancellation() noexcept override {
+        return src_.Cancellation();
+    }
+    transport::EofAction ReadEofAction() const noexcept override {
+        return src_.ReadEofAction();
+    }
+    [[nodiscard]] bool EnableRawRead() noexcept override {
+        return src_.EnableRawRead();
     }
 
     [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
-        return response_header_.complete && reader_.TryReadMultiBuffer(out);
+        return complete_ && src_.TryReadMultiBuffer(out);
     }
-
-    net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
-        return writer_.WriteMultiBuffer(std::move(mb));
-    }
-
-    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept override {
-        return writer_.TryWriteMultiBuffer(mb);
-    }
-
-    net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
-        return writer_.WriteBuffers(buffers);
-    }
-
-    net::awaitable<void> AsyncShutdownWrite() override {
-        return writer_.AsyncShutdownWrite();
-    }
-
-    transport::EofAction ReadEofAction() const noexcept override {
-        return reader_.ReadEofAction();
-    }
-
-private:
-    net::awaitable<common::MultiBuffer> ReadInitialMultiBuffer() {
-        co_await ReadVlessResponseHeader(
-            reader_, response_header_, "VLESS response header read failed");
-        co_return co_await reader_.ReadMultiBuffer();
-    }
-
-    proxy::BufferedStreamReader& reader_;
-    transport::MultiBufferWriter& writer_;
-    VlessResponseHeaderState response_header_;
-};
-
-class VlessUdpOutboundEndpoint final : public proxy::OutboundStreamEndpointBase {
-public:
-    VlessUdpOutboundEndpoint(transport::AsyncStream& control,
-                             proxy::BufferedStreamReader& reader,
-                             transport::MultiBufferWriter& writer,
-                             const common::TargetAddress& udp_target,
-                             bool packet_addr) noexcept
-        : OutboundStreamEndpointBase(control)
-        , reader_(reader)
-        , writer_(writer)
-        , udp_target_(udp_target)
-        , framer_(packet_addr)
-        , packet_addr_(packet_addr) {}
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-        if (response_header_.complete) {
-            return framer_.ReadDatagram(reader_, udp_target_);
+        if (complete_) {
+            return src_.ReadMultiBuffer();
         }
         return ReadInitialMultiBuffer();
     }
 
-    net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
-        return ::proxy::WriteVlessUdpDatagram(
-            writer_, std::move(mb), packet_addr_,
-            packet_addr_ ? nullptr : &udp_target_);
-    }
-
-    net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
-        return ::proxy::WriteVlessUdpDatagram(
-            writer_, udp_target_, packet_addr_, buffers);
-    }
-
-    net::awaitable<void> AsyncShutdownWrite() override {
-        return writer_.AsyncShutdownWrite();
-    }
-
-    transport::EofAction ReadEofAction() const noexcept override {
-        return transport::EofAction::WaitForPeer;
-    }
-
 private:
     net::awaitable<common::MultiBuffer> ReadInitialMultiBuffer() {
-        co_await ReadVlessResponseHeader(
-            reader_, response_header_, "VLESS response header read failed");
-        co_return co_await framer_.ReadDatagram(reader_, udp_target_);
-    }
-
-    proxy::BufferedStreamReader& reader_;
-    transport::MultiBufferWriter& writer_;
-    const common::TargetAddress& udp_target_;
-    VlessResponseHeaderState response_header_;
-    ::proxy::VlessUdpFramer framer_;
-    bool packet_addr_ = false;
-};
-
-class VlessVisionOutboundEndpoint final : public proxy::OutboundStreamEndpointBase {
-public:
-    VlessVisionOutboundEndpoint(transport::AsyncStream& control,
-                                proxy::BufferedStreamReader& reader,
-                                transport::MultiBufferWriter& writer,
-                                std::array<uint8_t, 16> user_uuid)
-        : OutboundStreamEndpointBase(control)
-        , reader_(reader)
-        , vision_reader_(reader, user_uuid, traffic_)
-        , vision_writer_(writer, user_uuid, traffic_) {
-        OPENSSL_cleanse(user_uuid.data(), user_uuid.size());
-    }
-
-    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-        if (response_header_.complete) {
-            return vision_reader_.ReadMultiBuffer();
+        if (!co_await src_.ReadExact(fixed_.data(), fixed_.size(), &fixed_read_) ||
+            fixed_[0] != proxy::kVlessVersion) {
+            throw IoSystemError(io_error::connection_reset, "VLESS response header read failed");
         }
-        return ReadInitialMultiBuffer();
+        if (fixed_[1] != 0 &&
+            !co_await src_.DiscardExact(fixed_[1], &addons_read_)) {
+            throw IoSystemError(io_error::connection_reset, "VLESS response header read failed");
+        }
+        complete_ = true;
+        co_return co_await src_.ReadMultiBuffer();
     }
 
-    net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
-        return vision_writer_.WriteMultiBuffer(std::move(mb));
-    }
-
-    net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
-        return vision_writer_.WriteBuffers(buffers);
-    }
-
-    net::awaitable<void> AsyncShutdownWrite() override {
-        return vision_writer_.AsyncShutdownWrite();
-    }
-
-    transport::EofAction ReadEofAction() const noexcept override {
-        return reader_.ReadEofAction();
-    }
-
-private:
-    net::awaitable<common::MultiBuffer> ReadInitialMultiBuffer() {
-        co_await ReadVlessResponseHeader(
-            reader_, response_header_, "VLESS response header read failed");
-        co_return co_await vision_reader_.ReadMultiBuffer();
-    }
-
-    proxy::BufferedStreamReader& reader_;
-    VlessResponseHeaderState response_header_;
-    ::proxy::VisionTrafficState traffic_;
-    ::proxy::VisionReader vision_reader_;
-    ::proxy::VisionWriter vision_writer_;
+    transport::BufferedStreamReader& src_;
+    std::array<uint8_t, 2> fixed_{};
+    size_t fixed_read_ = 0;
+    size_t addons_read_ = 0;
+    bool complete_ = false;
 };
-
 
 class VlessMuxUdpEndpoint final : public proxy::OutboundStreamEndpointBase {
 public:
-    // `header_reader` owns the VLESS response header; `body_reader` yields the
-    // Mux.Cool stream after it (the same reader, or Vision layered on top).
     VlessMuxUdpEndpoint(transport::AsyncStream& control,
-                        proxy::BufferedStreamReader& header_reader,
                         transport::MultiBufferReader& body_reader,
                         transport::MultiBufferWriter& writer,
                         const common::TargetAddress& udp_target,
                         common::ForwardedMetadataView forwarded) noexcept
         : OutboundStreamEndpointBase(control)
-        , header_reader_(header_reader)
         , body_reader_(body_reader)
         , writer_(writer)
         , udp_target_(udp_target)
         , forwarded_(forwarded) {}
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-        if (read_failed_) {
-            throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-        }
-        if (peer_ended_) {
-            co_return common::MultiBuffer{};
-        }
-        if (!response_header_.complete) {
-            co_await ReadVlessResponseHeader(
-                header_reader_, response_header_, "VLESS mux response header read failed");
-        }
-
-        while (true) {
-            auto header = common::DecodeFrame(pending_);
-            if (header) {
-                if (header->frame_size == 0) {
+        return proxy::ReadFramedUdpDatagram(
+            body_reader_,
+            [this]() {
+                if (read_failed_) {
                     throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
                 }
-                if (header->status == common::SessionStatus::KEEPALIVE) {
-                    (void)pending_.DropPrefixBytes(header->frame_size);
-                    pending_.ReleaseIfIdle();
-                    continue;
-                }
-                if (header->status == common::SessionStatus::NEW) {
-                    throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-                }
-                if (header->session_id != session_id_) {
-                    throw IoSystemError(
-                        io_error::connection_reset,
-                        "VLESS mux response session id mismatch");
-                }
-                if ((header->option & common::kOptionError) != 0) {
-                    throw IoSystemError(
-                        io_error::connection_reset,
-                        "VLESS mux response error frame");
-                }
-                if (header->has_target && header->network != common::NetworkType::UDP) {
-                    throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-                }
-                common::MultiBuffer payload;
-                if (header->data_len == 0) {
-                    (void)pending_.DropPrefixBytes(header->frame_size);
-                } else {
-                    (void)pending_.DropPrefixBytes(header->frame_size - header->data_len);
-                    if (!pending_.MovePrefixTo(payload, header->data_len)) {
-                        throw std::bad_alloc();
+                return peer_ended_;
+            },
+            [this](common::MultiBuffer& out) { return TryPopMuxDatagram(out); },
+            [this](common::MultiBuffer raw) {
+                try {
+                    if (!common::AppendPacketStreamInput(pending_, std::move(raw))) {
+                        throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
                     }
-                }
-                pending_.ReleaseIfIdle();
-                if (header->status == common::SessionStatus::END) {
-                    peer_ended_ = true;
+                } catch (...) {
                     pending_.clear();
-                    if (!header->has_data) {
-                        co_return common::MultiBuffer{};
-                    }
+                    read_failed_ = true;
+                    throw;
                 }
-                if (!header->has_data) continue;
-                const common::TargetAddress& src = header->has_target
-                    ? header->target
-                    : udp_target_;
-                if (!common::SetUdpTarget(payload, src)) {
-                    throw std::bad_alloc();
-                }
-                co_return payload;
-            }
-
-            common::MultiBuffer raw = co_await body_reader_.ReadMultiBuffer();
-            if (raw.byte_size() == 0) {
-                common::ThrowIfCancelledOnEof(co_await net::this_coro::cancellation_state);
+            },
+            [this]() {
                 if (pending_.byte_size() != 0) {
                     throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
                 }
-                co_return common::MultiBuffer{};
-            }
-            try {
-                if (!common::AppendPacketStreamInput(pending_, std::move(raw))) {
-                    throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-                }
-            } catch (...) {
-                pending_.clear();
-                read_failed_ = true;
-                throw;
-            }
-        }
+            });
     }
 
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
-        const auto datagram = proxy::RequireUdpDatagram(mb, &udp_target_);
-        if (!datagram) co_return;
-        std::array<uint8_t, common::kMaxFrameHeaderBytes> write_frame{};
-        const size_t header_len = EncodeDatagramHeader(
-            *datagram->target, datagram->payload_size, write_frame);
-        const auto framed = proxy::BuildFramedDatagram(
-            std::span(write_frame).first(header_len), mb);
-        co_await writer_.WriteBuffers(framed.Span());
+        co_await proxy::WriteFramedUdpDatagram<common::kMaxFrameHeaderBytes>(
+            writer_,
+            std::move(mb),
+            &udp_target_,
+            [this](const common::TargetAddress& target, size_t payload_size, auto& frame) {
+                return EncodeDatagramHeader(target, payload_size, frame);
+            });
         session_started_ = true;
         forwarded_ = {};
     }
 
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
-        const auto payload_size = proxy::RequireUdpPayloadSize(buffers);
-        std::array<uint8_t, common::kMaxFrameHeaderBytes> write_frame{};
-        const size_t header_len = EncodeDatagramHeader(
-            udp_target_, payload_size, write_frame);
-        const auto framed = proxy::BuildFramedDatagram(
-            std::span(write_frame).first(header_len), buffers);
-        co_await writer_.WriteBuffers(framed.Span());
+        co_await proxy::WriteFramedUdpDatagram<common::kMaxFrameHeaderBytes>(
+            writer_,
+            buffers,
+            [this](size_t payload_size, auto& frame) {
+                return EncodeDatagramHeader(udp_target_, payload_size, frame);
+            });
         session_started_ = true;
         forwarded_ = {};
     }
@@ -399,6 +204,59 @@ public:
     }
 
 private:
+    bool TryPopMuxDatagram(common::MultiBuffer& out) {
+        while (auto header = common::DecodeFrame(pending_)) {
+            if (header->frame_size == 0 || header->status == common::SessionStatus::NEW) {
+                throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+            }
+            if (header->status == common::SessionStatus::KEEPALIVE) {
+                (void)pending_.DropPrefixBytes(header->frame_size);
+                pending_.ReleaseIfIdle();
+                continue;
+            }
+            if (header->session_id != session_id_) {
+                throw IoSystemError(
+                    io_error::connection_reset,
+                    "VLESS mux response session id mismatch");
+            }
+            if ((header->option & common::kOptionError) != 0) {
+                throw IoSystemError(
+                    io_error::connection_reset,
+                    "VLESS mux response error frame");
+            }
+            if (header->has_target && header->network != common::NetworkType::UDP) {
+                throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+            }
+            common::MultiBuffer payload;
+            if (header->data_len == 0) {
+                (void)pending_.DropPrefixBytes(header->frame_size);
+            } else {
+                (void)pending_.DropPrefixBytes(header->frame_size - header->data_len);
+                if (!pending_.MovePrefixTo(payload, header->data_len)) {
+                    throw std::bad_alloc();
+                }
+            }
+            pending_.ReleaseIfIdle();
+            if (header->status == common::SessionStatus::END) {
+                peer_ended_ = true;
+                pending_.clear();
+                if (!header->has_data) {
+                    return false;
+                }
+            }
+            if (!header->has_data) continue;
+            const common::TargetAddress& src = header->has_target
+                ? header->target
+                : udp_target_;
+            if (!common::SetUdpTarget(payload, src)) {
+                throw std::bad_alloc();
+            }
+            out = std::move(payload);
+            return true;
+        }
+        return false;
+    }
+
     size_t EncodeDatagramHeader(
         const common::TargetAddress& target,
         size_t payload_size,
@@ -417,12 +275,10 @@ private:
         return header_len;
     }
 
-    proxy::BufferedStreamReader& header_reader_;
     transport::MultiBufferReader& body_reader_;
     transport::MultiBufferWriter& writer_;
     const common::TargetAddress& udp_target_;
     common::ForwardedMetadataView forwarded_;
-    VlessResponseHeaderState response_header_;
     bool session_started_ = false;
     bool end_sent_ = false;
     bool peer_ended_ = false;
@@ -510,7 +366,7 @@ SendVlessHandshake(
     bool use_xudp,
     bool use_packet_addr,
     std::chrono::seconds handshake_timeout,
-    proxy::BufferedStreamReader& protocol_reader,
+    transport::BufferedStreamReader& protocol_reader,
     transport::MultiBufferWriter& protocol_writer,
     std::unique_ptr<::proxy::VlessEncryptedIo>& encrypted_io,
     const transport::OutboundDialer& dialer,
@@ -589,13 +445,13 @@ struct VlessOutboundHandler::Session final : OutboundSession {
     const VlessOutboundConfig& config;
     std::unique_ptr<transport::AsyncStream> stream;
     VlessClientTicketLease tickets;
-    std::optional<proxy::BufferedStreamReader> protocol_reader;
+    std::optional<transport::BufferedStreamReader> protocol_reader;
     std::unique_ptr<proxy::VlessEncryptedIo> encrypted_io;
+    std::optional<VlessResponseReader> response_reader;
     proxy::VisionTrafficState traffic;
     std::optional<proxy::VisionReader> vision_reader;
     std::optional<proxy::VisionWriter> vision_writer;
-    std::variant<std::monostate, VlessTcpOutboundEndpoint, VlessUdpOutboundEndpoint,
-                 VlessVisionOutboundEndpoint, VlessMuxUdpEndpoint> endpoint;
+    std::variant<std::monostate, proxy::VlessUdpStreamEndpoint, VlessMuxUdpEndpoint> endpoint;
 
     Session(OutboundPrepareContext& context, const VlessOutboundConfig& config,
             proxy::VlessEncryptionClientTicketCache* cache) noexcept
@@ -633,27 +489,30 @@ struct VlessOutboundHandler::Session final : OutboundSession {
         }
         auto& reader = *handshake->reader;
         auto& writer = *handshake->writer;
+        response_reader.emplace(reader);
+        if (use_vision) {
+            vision_reader.emplace(*response_reader, config.uuid_bytes, traffic);
+            vision_writer.emplace(writer, config.uuid_bytes, traffic);
+        }
         if (use_xudp) {
-            if (use_vision) {
-                // Vision UDP is XUDP Mux.Cool framed inside Vision.
-                vision_reader.emplace(reader, config.uuid_bytes, traffic);
-                vision_writer.emplace(writer, config.uuid_bytes, traffic);
-                co_return endpoint.emplace<VlessMuxUdpEndpoint>(
-                    *stream, reader, *vision_reader, *vision_writer, target,
-                    dialer.ForwardedMetadata(ctx)).AsLink();
-            }
+            transport::MultiBufferReader& mux_reader = use_vision
+                ? static_cast<transport::MultiBufferReader&>(*vision_reader)
+                : static_cast<transport::MultiBufferReader&>(*response_reader);
+            transport::MultiBufferWriter& mux_writer = use_vision
+                ? static_cast<transport::MultiBufferWriter&>(*vision_writer)
+                : writer;
             co_return endpoint.emplace<VlessMuxUdpEndpoint>(
-                *stream, reader, reader, writer, target, dialer.ForwardedMetadata(ctx)).AsLink();
+                *stream, mux_reader, mux_writer, target,
+                dialer.ForwardedMetadata(ctx)).AsLink();
         }
         if (is_udp) {
-            co_return endpoint.emplace<VlessUdpOutboundEndpoint>(
-                *stream, reader, writer, target, use_packet_addr).AsLink();
+            co_return endpoint.emplace<proxy::VlessUdpStreamEndpoint>(
+                *stream, *response_reader, writer, target, use_packet_addr).AsLink();
         }
         if (use_vision) {
-            co_return endpoint.emplace<VlessVisionOutboundEndpoint>(
-                *stream, reader, writer, config.uuid_bytes).AsLink();
+            co_return transport::Link{&*vision_reader, &*vision_writer, stream.get()};
         }
-        co_return endpoint.emplace<VlessTcpOutboundEndpoint>(*stream, reader, writer).AsLink();
+        co_return transport::Link{&*response_reader, &writer, stream.get()};
     }
 
     void Finalize(const OutboundProcessResult& result, const std::exception_ptr& failure) noexcept {
@@ -673,8 +532,8 @@ VlessOutboundHandler::VlessOutboundHandler(std::shared_ptr<const VlessOutboundCo
 VlessOutboundHandler::~VlessOutboundHandler() = default;
 
 
-namespace {
-const bool kVlessRegistered = (::app::RegisterProxy(
+void RegisterVlessOutbound() {
+    ::app::RegisterProxy(
     ::common::kVless,
     [](const ::infra::OutboundSourceConfig& cfg)
         -> std::optional<::app::PreparedOutboundProxy> {
@@ -710,7 +569,7 @@ const bool kVlessRegistered = (::app::RegisterProxy(
                 }>(std::move(vless_config)),
             .sender = std::move(next_hop.sender),
         };
-    }), true);
-}  // namespace
+    });
+}
 
 }  // namespace proxy

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "proxy/outbound_endpoint_base.hpp"
+#include "../outbound_endpoint_base.hpp"
 #include "transport/outbound_target_builder.hpp"
 #include "app/relay.hpp"
 #include "common/asio_types.hpp"
@@ -153,17 +153,36 @@ WriteAnyTlsBuffersAsFramesWithPadding(transport::AsyncStream& stream,
                                 uint32_t sid,
                                 std::span<const net::const_buffer> buffers);
 
-net::awaitable<tl::expected<AnyTlsFrameHeader, common::ErrorCode>>
-ReadAnyTlsFrameHeader(transport::AsyncStream& stream);
+// Buffered frame cursor over an AsyncStream's ReadMultiBuffer() batch path.
+// Eliminates dual per-frame AsyncRead suspensions while preserving exact EOF,
+// mid-frame truncation, and idle buffer release semantics.
+class AnyTlsFrameReader final {
+public:
+    explicit AnyTlsFrameReader(transport::AsyncStream& stream) noexcept
+        : stream_(stream) {}
 
-net::awaitable<tl::expected<std::string, common::ErrorCode>>
-ReadFrameText(transport::AsyncStream& stream, uint16_t length);
+    void Clear() noexcept { pending_.clear(); }
 
-net::awaitable<tl::expected<void, common::ErrorCode>>
-DiscardFramePayload(transport::AsyncStream& stream, uint16_t length);
+    [[nodiscard]] std::optional<AnyTlsFrameHeader> TryReadHeader() noexcept;
+    [[nodiscard]] bool TryReadPayload(
+        uint16_t length,
+        tl::expected<common::MultiBuffer, common::ErrorCode>& out) noexcept;
+    [[nodiscard]] bool TryDiscardPayload(uint16_t& remaining) noexcept;
 
-net::awaitable<tl::expected<common::MultiBuffer, common::ErrorCode>>
-ReadFramePayload(transport::AsyncStream& stream, uint16_t length);
+    net::awaitable<tl::expected<AnyTlsFrameHeader, common::ErrorCode>> ReadHeader();
+    net::awaitable<tl::expected<std::string, common::ErrorCode>> ReadText(uint16_t length);
+    net::awaitable<tl::expected<void, common::ErrorCode>> DiscardPayload(uint16_t length);
+    net::awaitable<tl::expected<common::MultiBuffer, common::ErrorCode>> ReadPayload(uint16_t length);
+
+private:
+    net::awaitable<tl::expected<void, common::ErrorCode>>
+    ReadNextChunk(common::MultiBuffer& out, bool started);
+    net::awaitable<tl::expected<void, common::ErrorCode>>
+    EnsureBuffered(size_t required, bool mid_frame);
+
+    transport::AsyncStream& stream_;
+    common::MultiBuffer pending_;
+};
 
 // ============================================================================
 // AnyTlsInboundHandler - AnyTLS inbound proxy

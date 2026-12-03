@@ -1,4 +1,4 @@
-#include "proxy/shadowsocks/ss_stream.hpp"
+#include "ss_stream.hpp"
 #include "common/scoped_cleanse.hpp"
 
 #include <openssl/rand.h>

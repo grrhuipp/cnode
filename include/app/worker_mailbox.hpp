@@ -78,7 +78,38 @@ public:
     // Runs an owner-executor coroutine that may genuinely suspend.
     template <typename T>
     net::awaitable<T> Post(net::awaitable<T> task) {
-        Slot slot = Acquire();
+        return PostImpl(false, std::move(task));
+    }
+
+    // Control/cleanup/accounting coroutine admission: bypasses ordinary mailbox
+    // capacity so recovery and teardown cannot stall behind full business queues,
+    // while still tracked in Outstanding() for AsyncJoinAccepted() And rejected
+    // once admission is closed.
+    template <typename T>
+    net::awaitable<T> PostControl(net::awaitable<T> task) {
+        return PostImpl(true, std::move(task));
+    }
+
+    // Runs a synchronous, self-contained callable on the owner executor. Only
+    // the cross-thread hop and the completion back to the caller are
+    // asynchronous: neither side allocates a coroutine frame of its own. The
+    // slot is taken when the operation is awaited, never for a discarded one.
+    template <typename Fn>
+        requires std::invocable<Fn&>
+    net::awaitable<std::invoke_result_t<Fn&>> PostCall(Fn fn) {
+        return PostCallImpl(false, std::move(fn));
+    }
+
+    template <typename Fn>
+        requires std::invocable<Fn&>
+    net::awaitable<std::invoke_result_t<Fn&>> PostControlCall(Fn fn) {
+        return PostCallImpl(true, std::move(fn));
+    }
+
+private:
+    template <typename T>
+    net::awaitable<T> PostImpl(bool control, net::awaitable<T> task) {
+        Slot slot = Acquire(control);
         if constexpr (std::is_void_v<T>) {
             co_await net::co_spawn(io_context_.get_executor(),
                 RunHeld(std::move(slot), std::move(task)), net::use_awaitable);
@@ -87,22 +118,19 @@ public:
                 RunHeld(std::move(slot), std::move(task)), net::use_awaitable);
         }
     }
-    // Runs a synchronous, self-contained callable on the owner executor. Only
-    // the cross-thread hop and the completion back to the caller are
-    // asynchronous: neither side allocates a coroutine frame of its own. The
-    // slot is taken when the operation is awaited, never for a discarded one.
+
     template <typename Fn>
         requires std::invocable<Fn&>
-    net::awaitable<std::invoke_result_t<Fn&>> PostCall(Fn fn) {
+    net::awaitable<std::invoke_result_t<Fn&>> PostCallImpl(bool control, Fn fn) {
         using R = std::invoke_result_t<Fn&>;
         auto token = net::use_awaitable;
         return net::async_initiate<decltype(token), typename PostCallSignature<R>::type>(
-            [this, fn = std::move(fn)](auto handler) mutable {
+            [this, control, fn = std::move(fn)](auto handler) mutable {
                 // An initiation runs outside the awaiting coroutine: a refused
                 // slot must reach it through the handler, not as an exception.
                 std::optional<Slot> slot;
                 try {
-                    slot.emplace(Acquire());
+                    slot.emplace(Acquire(control));
                 } catch (...) {
                     CompletePostCall<R>(handler, std::current_exception(), {});
                     return;
@@ -133,8 +161,6 @@ public:
             },
             token);
     }
-
-private:
     template <typename R>
     using PostCallValue =
         std::optional<std::conditional_t<std::is_void_v<R>, std::monostate, R>>;
@@ -151,6 +177,7 @@ private:
 
     using CompletionChannel = common::SignalChannel;
     static constexpr size_t kClosed = size_t{1} << (std::numeric_limits<size_t>::digits - 1);
+    static constexpr size_t kMaxOutstanding = kClosed - 1;
     class Slot {
     public:
         explicit Slot(WorkerMailbox& mailbox) noexcept : mailbox_(&mailbox) {}
@@ -164,11 +191,12 @@ private:
     private:
         WorkerMailbox* mailbox_;
     };
-    Slot Acquire() {
+    Slot Acquire(bool control = false) {
         auto state = state_.load(std::memory_order_acquire);
+        const size_t limit = control ? kMaxOutstanding : capacity_;
         for (;;) {
             if (state & kClosed) throw std::system_error(net::error::operation_aborted);
-            if (state >= capacity_) throw WorkerMailboxFull();
+            if (state >= limit) throw WorkerMailboxFull();
             if (state_.compare_exchange_weak(state, state + 1,
                     std::memory_order_acq_rel, std::memory_order_acquire))
                 return Slot(*this);

@@ -765,8 +765,8 @@ TEST(VmessUdpDatagram, AuthenticatedHeaderRejectionPreservesOnlyVerifiedIdentity
         const auto length_key = proxy::RequestHeaderLengthKey(user.cmd_key, auth_id, nonce);
         const auto payload_key = proxy::RequestHeaderPayloadKey(user.cmd_key, auth_id, nonce);
         const std::array<uint8_t, 2> length{0, static_cast<uint8_t>(plain.size())};
-        EXPECT_TRUE((proxy::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {length_key.key.data(), 16}, {length_key.nonce.data(), 12}, {length.data(), length.size()}, {auth_id.data(), auth_id.size()}, wire.data() + 16, {wire.data() + 18, 16}))) << "failed to seal header length";
-        EXPECT_TRUE((proxy::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), 12}, {plain.data(), plain.size()}, {auth_id.data(), auth_id.size()}, wire.data() + 42, {wire.data() + 42 + plain.size(), 16}))) << "failed to seal header";
+        EXPECT_TRUE((common::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {length_key.key.data(), 16}, {length_key.nonce.data(), 12}, {length.data(), length.size()}, {auth_id.data(), auth_id.size()}, wire.data() + 16, {wire.data() + 18, 16}))) << "failed to seal header length";
+        EXPECT_TRUE((common::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), 12}, {plain.data(), plain.size()}, {auth_id.data(), auth_id.size()}, wire.data() + 42, {wire.data() + 42 + plain.size(), 16}))) << "failed to seal header";
         if (fault == 2) wire.back() ^= 1;
         proxy::ServerSession session(tag);
         auto [request, consumed] = session.DecodeRequestHeader(wire.data(), wire.size());
@@ -877,7 +877,6 @@ public:
     void ShutdownWrite() override { connection_.stream.ShutdownWrite(); }
     void Cancel() noexcept override { connection_.stream.Cancel(); }
     void Close() override { connection_.stream.Close(); }
-    int NativeHandle() const override { return connection_.stream.NativeHandle(); }
     bool IsOpen() const override { return connection_.stream.IsOpen(); }
 
     std::vector<uint8_t> published;

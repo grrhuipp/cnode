@@ -10,6 +10,7 @@
 #include <asio/use_awaitable.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +30,7 @@ struct ReceivedDatagram {
     common::MultiBuffer payload;
 };
 
-class DatagramSocket final {
+class DatagramSocket final : public LinkControl {
     struct Impl;
 
 public:
@@ -103,13 +104,14 @@ public:
     [[nodiscard]] ReadOperation StartRead();
     [[nodiscard]] WriteOperation StartWrite();
 
-    void SetIdleTimeout(std::chrono::seconds timeout);
-    void SetWriteTimeout(std::chrono::seconds timeout);
-    [[nodiscard]] PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout);
-    void ClearPhaseDeadline() noexcept;
+    void SetIdleTimeout(std::chrono::seconds timeout) override;
+    void SetWriteTimeout(std::chrono::seconds timeout) override;
+    [[nodiscard]] PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout) override;
+    void ClearPhaseDeadline() noexcept override;
     [[nodiscard]] bool ConsumeIdleTimeout() noexcept;
     [[nodiscard]] bool ConsumeWriteTimeout() noexcept;
     [[nodiscard]] bool ConsumePhaseDeadline() noexcept;
+    [[nodiscard]] bool ConsumeTimeout() noexcept override;
     void TouchActivity() noexcept;
 
     // 同步快速收发入口：不分配协程帧也不启动 WriteOperation/ReadOperation 定时器。
@@ -118,11 +120,13 @@ public:
     [[nodiscard]] std::optional<ReceivedDatagram> TryReceiveDirect() noexcept;
 
     [[nodiscard]] common::CancellationSource& Cancellation() noexcept;
-    void Cancel() noexcept;
-    void Close() noexcept;
+    void Cancel() noexcept override;
+    void Close() noexcept override;
     [[nodiscard]] bool IsIPv6() const noexcept;
-    [[nodiscard]] udp::endpoint LocalEndpoint() const;
+    [[nodiscard]] udp::endpoint LocalUdpEndpoint() const;
     [[nodiscard]] static std::size_t ActiveCount() noexcept;
+    static void BindActiveCountMirror(std::atomic<uint64_t>* mirror) noexcept;
+    static void UnbindActiveCountMirror(const std::atomic<uint64_t>* mirror) noexcept;
 
 private:
     std::unique_ptr<Impl> impl_;

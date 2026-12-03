@@ -603,7 +603,6 @@ void BaseWsStream::Cancel() noexcept {
 }
 
 bool BaseWsStream::IsOpen() const { return !closed_ && inner_->IsOpen(); }
-int BaseWsStream::NativeHandle() const { return inner_->NativeHandle(); }
 TcpStream* BaseWsStream::BaseTcpStream() { return BaseTcpStreamOf(*inner_); }
 const TcpStream* BaseWsStream::BaseTcpStream() const {
     return BaseTcpStreamOf(std::as_const(*inner_));

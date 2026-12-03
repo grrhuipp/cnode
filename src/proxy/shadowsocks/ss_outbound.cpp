@@ -1,4 +1,4 @@
-#include "proxy/shadowsocks/ss_outbound.hpp"
+#include "ss_outbound.hpp"
 #include "proxy/outbound.hpp"
 namespace proxy {
 class SsOutboundHandler final : public ::proxy::Outbound {
@@ -19,9 +19,9 @@ private:
 #include "common/constants.hpp"
 #include "common/address_codec.hpp"
 #include "common/multi_buffer.hpp"
-#include "proxy/uot/uot.hpp"
-#include "proxy/handshake_errors.hpp"
-#include "proxy/outbound_stream_endpoint.hpp"
+#include "../uot/uot.hpp"
+#include "../handshake_errors.hpp"
+#include "../outbound_stream_endpoint.hpp"
 #include "app/outbound_handler.hpp"
 #include "infra/log.hpp"
 #include "infra/config_types.hpp"
@@ -662,13 +662,8 @@ std::optional<SsCredentials> SsCredentials::Prepare(
     return SsCredentials(cipher, master_key, std::move(chain));
 }
 
-}  // namespace proxy
-
-// ============================================================================
-// 自注册（静态初始化）
-// ============================================================================
-namespace {
-const bool kSsOutboundRegistered = (::app::RegisterProxy(
+void RegisterShadowsocksOutbound() {
+    ::app::RegisterProxy(
     ::common::kShadowsocks,
     [](const ::infra::OutboundSourceConfig& cfg)
         -> std::optional<::app::PreparedOutboundProxy> {
@@ -699,5 +694,7 @@ const bool kSsOutboundRegistered = (::app::RegisterProxy(
                     std::move(*credentials)}),
             .sender = std::move(next_hop.sender),
         };
-    }), true);
-}  // namespace
+    });
+}
+
+}  // namespace proxy

@@ -2,7 +2,7 @@
 
 #include "app/inbound_handler.hpp"
 #include "app/session_owner_directory.hpp"
-#include "app/udp_session_relay.hpp"
+#include "udp_session_relay.hpp"
 #include "common/allocator.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/error.hpp"

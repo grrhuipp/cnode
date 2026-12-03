@@ -1,7 +1,7 @@
 #pragma once
 
-#include "proxy/shadowsocks/shadowsocks_protocol.hpp"
-#include "proxy/expiring_keyed_map.hpp"
+#include "shadowsocks_protocol.hpp"
+#include "common/expiring_keyed_map.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -39,7 +39,7 @@ public:
     [[nodiscard]] size_t Size() const noexcept { return entries_.size(); }
 
 private:
-    proxy::ExpiringKeyedMap<33, std::monostate, Clock::time_point> entries_;
+    common::ExpiringKeyedMap<33, std::monostate, Clock::time_point> entries_;
 };
 
 // One bounded control round trip. Mailbox/allocation exhaustion returns Limited;

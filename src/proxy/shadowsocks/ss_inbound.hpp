@@ -1,7 +1,7 @@
 #pragma once
 
-#include "proxy/shadowsocks/ss_udp.hpp"
-#include "proxy/shadowsocks/ss_stream.hpp"
+#include "ss_udp.hpp"
+#include "ss_stream.hpp"
 #include "proxy/inbound.hpp"
 #include <functional>
 
@@ -9,6 +9,26 @@ namespace app { struct AdmissionEnvironment; }
 
 namespace proxy {
 struct SsTcpSession;
+
+// Snapshot-bound user index hint: invalidated automatically whenever a hot
+// reload publishes a new ShadowsocksUserList snapshot pointer.
+struct SsMatchedUserHint {
+    const app::UserStore::ShadowsocksUserList* snapshot = nullptr;
+    size_t index = 0;
+
+    [[nodiscard]] size_t IndexFor(
+        const app::UserStore::ShadowsocksUsersView& users) const noexcept {
+        return users.users.get() == snapshot && index < users.size()
+            ? index
+            : users.size();
+    }
+
+    void Record(const app::UserStore::ShadowsocksUsersView& users,
+                size_t matched_index) noexcept {
+        snapshot = users.users.get();
+        index = matched_index;
+    }
+};
 
 class SsInboundHandler final : public ::proxy::Inbound {
 public:
@@ -18,14 +38,13 @@ public:
     using Session = SsTcpSession;
     const app::AdmissionEnvironment& Environment() const noexcept { return environment_; }
     auto SessionArguments() noexcept {
-        return std::tuple{cipher_info_, std::ref(last_matched_index_)};
+        return std::tuple{cipher_info_, std::ref(matched_user_)};
     }
 
 private:
     const ::app::AdmissionEnvironment& environment_;
     ::proxy::SsCipherInfo cipher_info_;
-    // 上次匹配成功的用户索引，用于优先尝试（大概率命中同一活跃用户）
-    size_t last_matched_index_ = 0;
+    SsMatchedUserHint matched_user_;
 };
 
 // 原生 UDP 数据报解码与回包编码处理器（对应 xray-core proxy/shadowsocks/server.go
@@ -62,7 +81,7 @@ struct ReadTCPSessionResult {
 ReadTCPSession(transport::AsyncStream& stream,
                const SsCipherInfo& cipher_info,
                std::string_view tag,
-               size_t& last_matched_index);
+               SsMatchedUserHint& matched_user);
 
 [[nodiscard]] tl::expected<SsStreamWriter, common::ErrorCode>
 WriteTCPResponse(const app::UserStore::ShadowsocksCredential& user,

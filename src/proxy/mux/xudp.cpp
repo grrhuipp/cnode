@@ -1,4 +1,4 @@
-#include "proxy/mux/xudp.hpp"
+#include "xudp.hpp"
 #include "app/worker_extension.hpp"
 
 #include "app/inbound_handler.hpp"
@@ -8,7 +8,7 @@
 #include "common/session.hpp"
 #include "infra/runtime_config_types.hpp"
 #include "infra/log.hpp"
-#include "proxy/inbound_admission.hpp"
+#include "../inbound_process.hpp"
 #include "routing/dispatcher.hpp"
 #include "transport/timeout_scheduler.hpp"
 
@@ -62,9 +62,7 @@ XudpKey MakeXudpKey(const common::Context& ctx, const XudpGlobalId& global_id) n
 
 struct XudpKeyHash {
     [[nodiscard]] size_t operator()(const XudpKey& key) const noexcept {
-        size_t hash;
-        std::memcpy(&hash, key.data(), sizeof(hash));
-        return hash;
+        return static_cast<size_t>(common::ProcessSipHash24(key));
     }
 };
 
@@ -288,8 +286,13 @@ public:
         }
     }
 
+    ~XudpSessionTable() override {
+        common::ExecutionServiceCache<XudpSessionTable>::Invalidate();
+    }
+
 private:
     void shutdown() override {
+        common::ExecutionServiceCache<XudpSessionTable>::Invalidate();
         // Reached only without a Worker stop: the sub-sessions a flow points
         // to may be gone, so flows are dropped without calling them.
         auto sessions = std::move(sessions_);
@@ -328,7 +331,7 @@ XudpSession::XudpSession(const XudpDispatchEnvironment& environment,
     , room_signal_(environment.io_context, 1)
     , reply_room_signal_(environment.io_context, 1) {
     ctx_.InitSubstreamFrom(sub_ctx);
-    BindInboundRequestTarget(ctx_, InboundRequestTarget{
+    app::BindInboundRequestTarget(ctx_, app::InboundRequestTarget{
         common::Network::UDP, sub_ctx.outbound.target, std::nullopt});
 }
 
@@ -833,7 +836,7 @@ net::awaitable<bool> CarryRemote(XudpRelay& relay, uint32_t owner, uint64_t toke
 net::awaitable<bool> RunXudpSubSession(
     const XudpDispatchEnvironment& environment, common::Context& sub_ctx,
     XudpGlobalId global_id, XudpClient& client, transport::MultiBufferReader& uplink) {
-    auto& table = net::use_service<XudpSessionTable>(environment.io_context);
+    auto& table = common::ExecutionServiceCache<XudpSessionTable>::Use(environment.io_context);
     auto* relay = common::FindWorkerMesh<XudpRelay>(environment.io_context);
     const auto key = MakeXudpKey(sub_ctx, global_id);
     // A claim lost to a flow that ends at once is retried; a flow keeps
@@ -896,8 +899,7 @@ net::awaitable<void> JoinXudpSessions(net::io_context& io_context) {
     }
 }
 
-namespace {
-const bool kXudpWorkerExtensionRegistered = [] {
+void RegisterXudpWorkerExtension() {
     app::RegisterWorkerExtension(app::WorkerExtension{
         .install_mesh = [](std::span<net::io_context*> contexts) {
             common::InstallWorkerMesh<XudpRelay>(contexts);
@@ -908,8 +910,6 @@ const bool kXudpWorkerExtensionRegistered = [] {
             common::StopWorkerMesh<XudpRelay>(io);
         },
     });
-    return true;
-}();
-}  // namespace
+}
 
 }  // namespace proxy

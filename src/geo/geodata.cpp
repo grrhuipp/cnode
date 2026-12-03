@@ -41,64 +41,134 @@ decltype(auto) WithLowerAscii(std::string_view input, Fn&& fn) {
 // CidrSet
 // ============================================================================
 
+namespace {
+
+[[nodiscard]] constexpr bool TouchesOrOverlaps(uint32_t left_last, uint32_t right_first) noexcept {
+    return right_first <= left_last || right_first - left_last == 1u;
+}
+
+template <typename Range, typename Value, typename TouchFn>
+void InsertMergedRange(std::vector<Range>& ranges, Range r, TouchFn touches) {
+    if (ranges.empty()) {
+        ranges.push_back(r);
+        return;
+    }
+    if (!(r.first < ranges.back().first)) {
+        if (touches(ranges.back().last, r.first)) {
+            if (ranges.back().last < r.last) {
+                ranges.back().last = r.last;
+            }
+        } else {
+            ranges.push_back(r);
+        }
+        return;
+    }
+    auto it = std::lower_bound(
+        ranges.begin(), ranges.end(), r.first,
+        [&](const Range& existing, const Value& target_first) noexcept {
+            return !touches(existing.last, target_first);
+        });
+    if (!touches(r.last, it->first)) {
+        ranges.insert(it, r);
+        return;
+    }
+    if (it->first < r.first) r.first = it->first;
+    if (r.last < it->last) r.last = it->last;
+    auto end_it = it + 1;
+    while (end_it != ranges.end() && touches(r.last, end_it->first)) {
+        if (r.last < end_it->last) r.last = end_it->last;
+        ++end_it;
+    }
+    *it = r;
+    ranges.erase(it + 1, end_it);
+}
+
+template <typename Range, typename Value>
+[[nodiscard]] bool MatchMergedRange(std::span<const Range> ranges, const Value& target) noexcept {
+    if (ranges.empty()) {
+        return false;
+    }
+    const auto it = std::upper_bound(
+        ranges.begin(), ranges.end(), target,
+        [](const Value& lhs, const Range& rhs) noexcept {
+            return lhs < rhs.first;
+        });
+    if (it == ranges.begin()) {
+        return false;
+    }
+    return !(std::prev(it)->last < target);
+}
+
+}  // namespace
+
 CidrSet::CidrSet() = default;
 
 void CidrSet::Insert(std::span<const uint8_t> network, uint8_t prefix) {
     if ((network.size() != 4 && network.size() != 16) || prefix > network.size() * 8) {
         throw std::invalid_argument("CIDR network must be 4 or 16 bytes with prefix within its width");
     }
-    InsertBits(network.size() == 4 ? v4_ : v6_, network, prefix);
+    if (network.size() == 4) {
+        const uint32_t raw = common::LoadU32BE(network.data());
+        uint32_t first = 0;
+        uint32_t last = 0xFFFFFFFFu;
+        if (prefix > 0) {
+            const uint32_t mask = prefix == 32 ? 0xFFFFFFFFu : (~uint32_t{0} << (32 - prefix));
+            first = raw & mask;
+            last = first | ~mask;
+        }
+        InsertMergedRange<Ipv4Range, uint32_t>(
+            v4_, Ipv4Range{first, last},
+            [](uint32_t a, uint32_t b) noexcept { return TouchesOrOverlaps(a, b); });
+        return;
+    }
+
+    const uint64_t raw_hi = common::LoadU64BE(network.data());
+    const uint64_t raw_lo = common::LoadU64BE(network.data() + 8);
+    Ipv6Value first{0, 0};
+    Ipv6Value last{~uint64_t{0}, ~uint64_t{0}};
+    if (prefix == 128) {
+        first = {raw_hi, raw_lo};
+        last = first;
+    } else if (prefix > 64) {
+        const uint64_t lo_mask = ~uint64_t{0} << (128 - prefix);
+        first = {raw_hi, raw_lo & lo_mask};
+        last = {raw_hi, first.lo | ~lo_mask};
+    } else if (prefix == 64) {
+        first = {raw_hi, 0};
+        last = {raw_hi, ~uint64_t{0}};
+    } else if (prefix > 0) {
+        const uint64_t hi_mask = ~uint64_t{0} << (64 - prefix);
+        first = {raw_hi & hi_mask, 0};
+        last = {first.hi | ~hi_mask, ~uint64_t{0}};
+    }
+    InsertMergedRange<Ipv6Range, Ipv6Value>(
+        v6_, Ipv6Range{first, last},
+        [](const Ipv6Value& left_last, const Ipv6Value& right_first) noexcept {
+            if (right_first <= left_last) return true;
+            if (left_last.lo == ~uint64_t{0}) {
+                return right_first.lo == 0 && right_first.hi - left_last.hi == 1u;
+            }
+            return right_first.hi == left_last.hi && right_first.lo - left_last.lo == 1u;
+        });
+}
+
+void CidrSet::Compact() {
+    v4_.shrink_to_fit();
+    v6_.shrink_to_fit();
 }
 
 bool CidrSet::Match(const net::ip::address& ip) const noexcept {
     const auto normalized = common::NormalizeAddress(ip);
     if (normalized.is_v4()) {
         const auto bytes = normalized.to_v4().to_bytes();
-        return MatchBits(v4_, bytes);
+        return MatchMergedRange<Ipv4Range, uint32_t>(v4_, common::LoadU32BE(bytes.data()));
     }
     const auto bytes = normalized.to_v6().to_bytes();
-    return MatchBits(v6_, bytes);
-}
-
-void CidrSet::InsertBits(Trie& trie, std::span<const uint8_t> network, uint8_t prefix) {
-    if (trie.empty()) {
-        trie.emplace_back();
-    }
-    int32_t node = 0;
-    for (uint8_t i = 0; i < prefix; ++i) {
-        if (trie[node].terminal) return;
-        const int bit = (network[i / 8] >> (7 - i % 8)) & 1;
-        int32_t next = trie[node].children[bit];
-        if (next < 0) {
-            next = static_cast<int32_t>(trie.size());
-            trie.emplace_back();
-            trie[node].children[bit] = next;
-        }
-        node = next;
-    }
-    trie[node].terminal = true;
-    trie[node].children[0] = -1;
-    trie[node].children[1] = -1;
-}
-
-bool CidrSet::MatchBits(const Trie& trie, std::span<const uint8_t> address) noexcept {
-    if (trie.empty()) {
-        return false;
-    }
-    const size_t bits = address.size() * 8;
-    int32_t node = 0;
-    for (size_t i = 0;; ++i) {
-        if (trie[node].terminal) {
-            return true;
-        }
-        if (i == bits) {
-            return false;
-        }
-        node = trie[node].children[(address[i / 8] >> (7 - i % 8)) & 1];
-        if (node < 0) {
-            return false;
-        }
-    }
+    const Ipv6Value value{
+        common::LoadU64BE(bytes.data()),
+        common::LoadU64BE(bytes.data() + 8),
+    };
+    return MatchMergedRange<Ipv6Range, Ipv6Value>(v6_, value);
 }
 
 // ============================================================================
@@ -524,6 +594,10 @@ GeoDatabase::GeoDatabase(const std::filesystem::path& geoip_path,
                          const std::filesystem::path& geosite_path,
                          std::span<const std::string> geosite_tags) {
     LoadCategories<CidrSet>(geoip_path, geoip_tags, "geoip", geoip_, &FillGeoIP);
+    for (auto& [tag, set] : geoip_) {
+        (void)tag;
+        set.Compact();
+    }
     LoadCategories<DomainRuleSet>(geosite_path, geosite_tags, "geosite", geosite_, &FillGeoSite);
 }
 

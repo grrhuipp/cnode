@@ -10,7 +10,7 @@
 #include "transport/tls_stream.hpp"
 #include "transport/transport_stack.hpp"
 #include "proxy/anytls/anytls_codec.hpp"
-#include "proxy/inbound_admission.hpp"
+#include "proxy/inbound_process.hpp"
 #include "common/awaitable_task_group.hpp"
 
 #include <asio/co_spawn.hpp>
@@ -108,11 +108,16 @@ public:
         co_return buffer.size();
     }
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer>) override { co_return; }
-    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override { co_return common::MultiBuffer{}; }
+    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
+        std::array<uint8_t, 64> scratch{};
+        const size_t n = co_await AsyncRead(net::buffer(scratch));
+        common::MultiBuffer out;
+        if (n != 0 && !out.AppendSpan(std::span(scratch).first(n))) throw std::bad_alloc();
+        co_return out;
+    }
     void ShutdownWrite() override {}
     void Cancel() noexcept override { NotifyCancellation(); }
     void Close() override { NotifyClosed(); }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return true; }
 private:
     State& state_;
@@ -127,11 +132,12 @@ public:
         Session(int value, bool read_codec) : fault(value), codec(read_codec) {}
         Session(const Session&) = delete;
         Session(Session&&) = delete;
-        net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
-        Authenticate(transport::AsyncStream& stream, proxy::InboundAuthentication authentication,
+        net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
+        Authenticate(transport::AsyncStream& stream, app::InboundAuthentication authentication,
                      proxy::InboundContext&) {
             if (codec) {
-                auto text = co_await proxy::ReadFrameText(stream, 19);
+                proxy::AnyTlsFrameReader reader(stream);
+                auto text = co_await reader.ReadText(19);
                 if (!text) co_return tl::unexpected(text.error());
             } else {
                 co_await net::post(net::use_awaitable);
@@ -171,8 +177,8 @@ public:
             : profile(value), prepared(entered) {}
         Session(const Session&) = delete;
         Session(Session&&) = delete;
-        net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
-        Authenticate(transport::AsyncStream&, proxy::InboundAuthentication authentication,
+        net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
+        Authenticate(transport::AsyncStream&, app::InboundAuthentication authentication,
                      proxy::InboundContext&) {
             co_return std::move(authentication).Bind(profile, std::nullopt);
         }
@@ -228,8 +234,8 @@ public:
         explicit Session(QuotaCase& value) : test(value) {}
         Session(const Session&) = delete;
         Session(Session&&) = delete;
-        net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
-        Authenticate(transport::AsyncStream&, proxy::InboundAuthentication authentication,
+        net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
+        Authenticate(transport::AsyncStream&, app::InboundAuthentication authentication,
                      proxy::InboundContext&) {
             co_return std::move(authentication).Bind(common::UserProfile{}, std::nullopt);
         }
@@ -484,7 +490,7 @@ TEST(InboundAdmission, PostBindRejectionNeitherBansNorOccupiesADevice) {
             EXPECT_TRUE(context.inbound.user_email.empty());
             EXPECT_EQ(co_await authentication->VerifyCredential({app::UserProtocol::Vless, raw}), common::ErrorCode::OK);
             auto bound = std::move(*authentication).Bind(profile,
-                proxy::InboundRequestTarget{common::Network::TCP, common::TargetAddress(net::ip::address_v4::loopback(), 443)});
+                app::InboundRequestTarget{common::Network::TCP, common::TargetAddress(net::ip::address_v4::loopback(), 443)});
             EXPECT_EQ(context.inbound.user_id, profile.user_id);
             EXPECT_EQ(std::string_view(context.inbound.user_email), std::string_view(profile.email));
             EXPECT_EQ(context.outbound.target.port, 443);
@@ -510,7 +516,7 @@ TEST(InboundAdmission, PostBindRejectionNeitherBansNorOccupiesADevice) {
 // Replace the external transport builder and reporting sink; execute the
 // production accepted-TCP and logical-transport ownership/error boundaries.
 
-net::awaitable<transport::InboundTransportBuildResult> transport::BuildInboundTransport(app::GroupCoordinator&, net::io_context&,
+net::awaitable<transport::InboundTransportBuildResult> transport::BuildInboundTransport(transport::XHttpSessionCoordinator&, net::io_context&,
     std::unique_ptr<transport::AsyncStream> raw, const transport::StreamSettings&, transport::SslContext*, uint64_t,
     std::shared_ptr<transport::InboundTransportStreamHandler> streams, transport::InboundTransportMetadata*,
     const transport::InboundFallbackContext*) {

@@ -1,6 +1,6 @@
-#include "proxy/vmess/body.hpp"
-#include "proxy/buffered_stream_reader.hpp"
-#include "proxy/vmess/session_history.hpp"
+#include "body.hpp"
+#include "transport/buffered_stream_reader.hpp"
+#include "session_history.hpp"
 #include "common/scoped_cleanse.hpp"
 
 #include "app/user_store.hpp"
@@ -447,7 +447,7 @@ net::awaitable<bool> BodyDecoder::ReadExact(transport::MultiBufferReader& src,
     if (state_ == State::Finished) {
         return []() -> net::awaitable<bool> { co_return false; }();
     }
-    return proxy::BufferedStreamReader::ReadExactFrom(
+    return transport::BufferedStreamReader::ReadExactFrom(
         src, pending_read_, out.data(), out.size(), &filled);
 }
 
@@ -491,9 +491,9 @@ net::awaitable<common::MultiBuffer> BodyDecoder::Read(transport::MultiBufferRead
             if (!header_decoded_) {
                 const size_t length_size = cipher_.LengthSize();
                 const auto header_span = std::span<uint8_t>(header_.data(), length_size);
-                if (!proxy::BufferedStreamReader::ReadBufferedFrom(
+                if (!transport::BufferedStreamReader::ReadBufferedFrom(
                         pending_read_, header_span.data(), header_span.size(), header_read_) &&
-                    !co_await proxy::BufferedStreamReader::ReadExactFrom(
+                    !co_await transport::BufferedStreamReader::ReadExactFrom(
                         src, pending_read_, header_span.data(), header_span.size(), &header_read_)) {
                     if (header_read_ != 0) {
                         Fail("VMess body length truncated");
@@ -525,9 +525,9 @@ net::awaitable<common::MultiBuffer> BodyDecoder::Read(transport::MultiBufferRead
                 // The EOF chunk is at most a tag plus 63 padding bytes; the decoded
                 // length no longer needs the inline header storage.
                 const auto eof_span = std::span<uint8_t>(header_.data(), chunk_len);
-                if (!proxy::BufferedStreamReader::ReadBufferedFrom(
+                if (!transport::BufferedStreamReader::ReadBufferedFrom(
                         pending_read_, eof_span.data(), eof_span.size(), body_read_) &&
-                    !co_await proxy::BufferedStreamReader::ReadExactFrom(
+                    !co_await transport::BufferedStreamReader::ReadExactFrom(
                         src, pending_read_, eof_span.data(), eof_span.size(), &body_read_)) {
                     Fail("VMess body EOF chunk truncated");
                 }
@@ -616,9 +616,9 @@ net::awaitable<common::MultiBuffer> BodyDecoder::Read(transport::MultiBufferRead
 
             uint8_t* sealed = read_buffer_.Data();
             const auto body_span = std::span<uint8_t>(sealed, chunk_len);
-            if (!proxy::BufferedStreamReader::ReadBufferedFrom(
+            if (!transport::BufferedStreamReader::ReadBufferedFrom(
                     pending_read_, body_span.data(), body_span.size(), body_read_) &&
-                !co_await proxy::BufferedStreamReader::ReadExactFrom(
+                !co_await transport::BufferedStreamReader::ReadExactFrom(
                     src, pending_read_, body_span.data(), body_span.size(), &body_read_)) {
                 Fail("VMess body chunk truncated");
             }
@@ -765,12 +765,12 @@ tl::expected<size_t, common::ErrorCode> BuildRequestHeaderPacket(
     const auto length_key = RequestHeaderLengthKey(user.cmd_key, auth_id_view, nonce_view);
     uint8_t length_plain[2];
     common::StoreU16BE(length_plain, static_cast<uint16_t>(header_len));
-    if (!proxy::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {length_key.key.data(), 16}, {length_key.nonce.data(), 12}, {length_plain, sizeof(length_plain)}, {auth_id, 16}, sealed_length, {sealed_length + 2, 16})) {
+    if (!common::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {length_key.key.data(), 16}, {length_key.nonce.data(), 12}, {length_plain, sizeof(length_plain)}, {auth_id, 16}, sealed_length, {sealed_length + 2, 16})) {
         return tl::unexpected(common::ErrorCode::PROTOCOL_ENCODE_FAILED);
     }
 
     const auto payload_key = RequestHeaderPayloadKey(user.cmd_key, auth_id_view, nonce_view);
-    if (!proxy::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), 12}, {header.data(), header_len}, {auth_id, 16}, sealed_header, {sealed_header + header_len, 16})) {
+    if (!common::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), 12}, {header.data(), header_len}, {auth_id, 16}, sealed_header, {sealed_header + header_len, 16})) {
         return tl::unexpected(common::ErrorCode::PROTOCOL_ENCODE_FAILED);
     }
     return kRequestHeaderPrefixSize + header_len + GCM_TAG_SIZE;
@@ -895,7 +895,7 @@ net::awaitable<void> ClientSession::DecodeResponseHeader(transport::AsyncStream&
             const auto length_key = ResponseHeaderLengthKey(keys_.response.key, keys_.response.iv);
             std::array<uint8_t, 2> length{};
             size_t length_size = 0;
-            if (!proxy::OpenOneShotAead(EVP_aead_aes_128_gcm(), {length_key.key.data(), 16}, {length_key.nonce.data(), length_key.nonce.size()}, {response_length_.data(), response_length_.size()}, {}, {length.data(), length.size()}, length_size) ||
+            if (!common::OpenOneShotAead(EVP_aead_aes_128_gcm(), {length_key.key.data(), 16}, {length_key.nonce.data(), length_key.nonce.size()}, {response_length_.data(), response_length_.size()}, {}, {length.data(), length.size()}, length_size) ||
                 length_size != length.size()) {
                 ThrowResponseHeaderError();
             }
@@ -913,7 +913,7 @@ net::awaitable<void> ClientSession::DecodeResponseHeader(transport::AsyncStream&
         const auto payload_key = ResponseHeaderPayloadKey(keys_.response.key, keys_.response.iv);
         const size_t header_len = response_header_sealed_.size() - 16;
         size_t opened = 0;
-        if (!proxy::OpenOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), payload_key.nonce.size()}, {response_header_sealed_.data(), response_header_sealed_.size()}, {}, {response_header_sealed_.data(), header_len}, opened) ||
+        if (!common::OpenOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), payload_key.nonce.size()}, {response_header_sealed_.data(), response_header_sealed_.size()}, {}, {response_header_sealed_.data(), header_len}, opened) ||
             opened != header_len ||
             response_header_sealed_[0] != keys_.response_header) {
             ThrowResponseHeaderError();
@@ -1072,7 +1072,7 @@ bool OpenRequestHeader(const uint8_t* packet,
         std::span<const uint8_t, 8>(packet + kConnectionNonceOffset, 8));
     common::ScopedCleanse cleanse_plain{plain};
     size_t written = 0;
-    if (!proxy::OpenOneShotAead(EVP_aead_aes_128_gcm(), {key.key.data(), 16}, {key.nonce.data(), key.nonce.size()}, {packet + kRequestHeaderPrefixSize, header_len + 16}, {packet, 16}, {plain.data(), header_len}, written)) {
+    if (!common::OpenOneShotAead(EVP_aead_aes_128_gcm(), {key.key.data(), 16}, {key.nonce.data(), key.nonce.size()}, {packet + kRequestHeaderPrefixSize, header_len + 16}, {packet, 16}, {plain.data(), header_len}, written)) {
         failure_reason = "authentication failed: request header integrity check failed";
         LOG_CONN_DEBUG(trace_conn_id, "request header authentication failed");
         return false;
@@ -1101,11 +1101,11 @@ bool BuildResponseHeader(const VMessRequest& request,
     const uint8_t length[2] = {0, sizeof(payload)};
 
     const auto length_key = ResponseHeaderLengthKey(response.key, response.iv);
-    if (!proxy::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {length_key.key.data(), 16}, {length_key.nonce.data(), 12}, {length, sizeof(length)}, {}, out.data(), {out.data() + 2, 16})) {
+    if (!common::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {length_key.key.data(), 16}, {length_key.nonce.data(), 12}, {length, sizeof(length)}, {}, out.data(), {out.data() + 2, 16})) {
         return false;
     }
     const auto payload_key = ResponseHeaderPayloadKey(response.key, response.iv);
-    return proxy::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), 12}, {payload, sizeof(payload)}, {}, out.data() + 18, {out.data() + 22, 16});
+    return common::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), 12}, {payload, sizeof(payload)}, {}, out.data() + 18, {out.data() + 22, 16});
 }
 
 }  // namespace
@@ -1128,8 +1128,8 @@ ResponseBodyWriter::ResponseBodyWriter(
     , udp_target_(request.command == VmessCommand::UDP ? request.target : common::TargetAddress{})
     , response_header_(response_header) {}
 
-ServerSession::ServerSession(std::string_view tag)
-    : tag_(tag), state_(Pending{}) {}
+ServerSession::ServerSession(std::string_view tag, VmessHotUserCache* hot_cache)
+    : tag_(tag), hot_cache_(hot_cache), state_(Pending{}) {}
 
 std::pair<std::optional<VMessRequest>, size_t> ServerSession::DecodeRequestHeader(
     const uint8_t* data, size_t len, uint64_t trace_conn_id) {
@@ -1142,7 +1142,7 @@ std::pair<std::optional<VMessRequest>, size_t> ServerSession::DecodeRequestHeade
     }
     const std::span<const uint8_t, 16> auth_id(data, 16);
     if (!pending.user) {
-        pending.user = FindByAuthIDForTag(tag_, auth_id.data());
+        pending.user = FindByAuthIDForTag(tag_, auth_id.data(), nullptr, hot_cache_);
         if (!pending.user) {
             header_failure_reason_ = "authentication failed: no acceptable AuthID";
             required_header_bytes_ = 0;
@@ -1152,7 +1152,7 @@ std::pair<std::optional<VMessRequest>, size_t> ServerSession::DecodeRequestHeade
             pending.user->cmd_key, auth_id, std::span<const uint8_t, 8>(data + kConnectionNonceOffset, 8));
         std::array<uint8_t, 2> plain{};
         size_t written = 0;
-        if (!proxy::OpenOneShotAead(EVP_aead_aes_128_gcm(), {key.key.data(), 16}, {key.nonce.data(), key.nonce.size()}, {data + 16, 18}, {auth_id.data(), auth_id.size()}, {plain.data(), plain.size()}, written) ||
+        if (!common::OpenOneShotAead(EVP_aead_aes_128_gcm(), {key.key.data(), 16}, {key.nonce.data(), key.nonce.size()}, {data + 16, 18}, {auth_id.data(), auth_id.size()}, {plain.data(), plain.size()}, written) ||
             written != plain.size()) {
             header_failure_reason_ = "authentication failed: header length integrity check failed";
             pending.user.reset();
@@ -1221,80 +1221,53 @@ tl::expected<ResponseBodyWriter, common::ErrorCode> ServerSession::EncodeRespons
 }
 
 
+void VmessHotUserCache::Touch(
+    const Credential* user,
+    const AuthIDLookupTable* table,
+    int64_t now) noexcept {
+    const auto begin = entries.begin();
+    const auto end = begin + size;
+    for (auto it = begin; it != end; ++it) {
+        if (it->user == user) {
+            HotEntry entry = *it;
+            entry.table = table;
+            entry.last_seen = now;
+            if (it != begin) {
+                std::move_backward(begin, it, it + 1);
+                entries.front() = entry;
+            } else {
+                *it = entry;
+            }
+            return;
+        }
+    }
+
+    const size_t shift = std::min(size, kMaxHotUsers - 1);
+    if (shift > 0) {
+        std::move_backward(begin, begin + shift, begin + shift + 1);
+    }
+    entries.front() = HotEntry{user, table, now};
+    if (size < kMaxHotUsers) {
+        ++size;
+    }
+}
+
+void VmessHotUserCache::Cleanup(int64_t now) noexcept {
+    size_t write = 0;
+    for (size_t read = 0; read < size; ++read) {
+        if (entries[read].last_seen + kWindowSeconds >= now) {
+            if (write != read) {
+                entries[write] = entries[read];
+            }
+            ++write;
+        }
+    }
+    size = write;
+}
+
 namespace {
 
 using SessionKey = std::array<uint8_t, 32>;
-
-
-struct alignas(64) HotUserCache {
-    static constexpr size_t kMaxHotUsers = 32;
-    static constexpr int64_t kWindowSeconds = 300;
-    using Credential = app::UserStore::VmessCredential;
-    using AuthIDLookupTable = app::UserStore::VmessUserMap;
-
-    struct HotEntry {
-        const Credential* user = nullptr;
-        const AuthIDLookupTable* table = nullptr;
-        int64_t last_seen = 0;
-    };
-
-    std::array<HotEntry, kMaxHotUsers> entries{};
-    size_t size = 0;
-    uint64_t view_revision = 0;
-    int64_t last_cleanup = 0;
-
-    void Touch(const Credential* user,
-               const AuthIDLookupTable* table,
-               int64_t now) noexcept {
-        const auto begin = entries.begin();
-        const auto end = begin + size;
-        for (auto it = begin; it != end; ++it) {
-            if (it->user == user) {
-                HotEntry entry = *it;
-                entry.table = table;
-                entry.last_seen = now;
-                if (it != begin) {
-                    std::move_backward(begin, it, it + 1);
-                    entries.front() = entry;
-                } else {
-                    *it = entry;
-                }
-                return;
-            }
-        }
-
-        const size_t shift = std::min(size, kMaxHotUsers - 1);
-        if (shift > 0) {
-            std::move_backward(begin, begin + shift, begin + shift + 1);
-        }
-        entries.front() = HotEntry{user, table, now};
-        if (size < kMaxHotUsers) {
-            ++size;
-        }
-    }
-
-    void Cleanup(int64_t now) noexcept {
-        size_t write = 0;
-        for (size_t read = 0; read < size; ++read) {
-            if (entries[read].last_seen + kWindowSeconds >= now) {
-                if (write != read) {
-                    entries[write] = entries[read];
-                }
-                ++write;
-            }
-        }
-        size = write;
-    }
-
-    void Clear() noexcept {
-        size = 0;
-    }
-};
-
-static HotUserCache& ThreadHotCache() noexcept {
-    thread_local HotUserCache cache;
-    return cache;
-}
 
 struct HistoryService final : app::CoordinatorService {
     VmessSessionHistory history;
@@ -1306,7 +1279,8 @@ std::shared_ptr<const app::UserStore::VmessCredential>
 FindByAuthIDForTag(
     std::string_view tag,
     const uint8_t* auth_id,
-    int64_t* out_timestamp) {
+    int64_t* out_timestamp,
+    VmessHotUserCache* hot_cache) {
 
     int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1343,29 +1317,32 @@ FindByAuthIDForTag(
 
     auto view = app::UserStore::VmessUsers(tag);
     const uint64_t revision = view.revision;
-    auto& tls_hot_cache = ThreadHotCache();
-    if (revision == 0 || tls_hot_cache.view_revision != revision) {
-        tls_hot_cache.Clear();
-        tls_hot_cache.view_revision = revision;
-    }
-
-    if (revision != 0 && now - tls_hot_cache.last_cleanup > 60) {
-        tls_hot_cache.last_cleanup = now;
-        tls_hot_cache.Cleanup(now);
+    if (hot_cache) {
+        if (revision == 0 ||
+            hot_cache->view_revision != revision ||
+            hot_cache->view_table != view.users.get()) {
+            hot_cache->Clear();
+            hot_cache->view_revision = revision;
+            hot_cache->view_table = view.users.get();
+        } else if (now - hot_cache->last_cleanup > 60) {
+            hot_cache->last_cleanup = now;
+            hot_cache->Cleanup(now);
+        }
     }
 
     if (!view.users) {
         return {};
     }
 
-    if (revision != 0) {
-        for (size_t i = 0; i < tls_hot_cache.size; ++i) {
-            const auto& entry = tls_hot_cache.entries[i];
+    if (hot_cache && revision != 0) {
+        for (size_t i = 0; i < hot_cache->size; ++i) {
+            const auto& entry = hot_cache->entries[i];
             if (entry.table == view.users.get() &&
-                entry.last_seen + HotUserCache::kWindowSeconds >= now) {
+                entry.last_seen + VmessHotUserCache::kWindowSeconds >= now) {
                 const auto* user = entry.user;
                 if (tryUser(*user)) {
-                    tls_hot_cache.Touch(user, view.users.get(), now);
+                    ++hot_cache->cache_hits;
+                    hot_cache->Touch(user, view.users.get(), now);
                     return view.Share(*user);
                 }
             }
@@ -1374,8 +1351,8 @@ FindByAuthIDForTag(
 
     for (const auto& user : *view.users) {
         if (tryUser(user)) {
-            if (revision != 0) {
-                tls_hot_cache.Touch(&user, view.users.get(), now);
+            if (hot_cache && revision != 0) {
+                hot_cache->Touch(&user, view.users.get(), now);
             }
             return view.Share(user);
         }

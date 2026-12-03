@@ -406,5 +406,31 @@ TEST_F(TimeoutSchedulerCases, ScheduleAtSupportsSubMillisecondDeadlineAndZeroAll
     EXPECT_FALSE(event.Valid());
 }
 
+TEST_F(TimeoutSchedulerCases, CrossThreadContextDestructionInvalidatesSameAddressCachedScheduler) {
+    std::optional<net::io_context> recycled;
+    recycled.emplace();
+    std::size_t calls = 0;
+    {
+        CounterEvent first_event;
+        first_event.counter = &calls;
+        auto& first_scheduler = transport::TimeoutScheduler::ForIoContext(*recycled);
+        ASSERT_TRUE(first_scheduler.ScheduleAfter(0ms, first_event));
+        recycled->run();
+    }
+    // Destroy on a different thread so thread-local cleanup on the destroyer
+    // thread cannot clear this thread's cache; epoch invalidation must guard ABA.
+    std::thread destroyer([&] { recycled.reset(); });
+    destroyer.join();
+
+    recycled.emplace();
+    CounterEvent second_event;
+    second_event.counter = &calls;
+    auto& second_scheduler = transport::TimeoutScheduler::ForIoContext(*recycled);
+    ASSERT_TRUE(second_scheduler.ScheduleAfter(0ms, second_event));
+    recycled->run();
+    recycled.reset();
+    EXPECT_EQ(calls, 2u);
+}
+
 }  // namespace
 

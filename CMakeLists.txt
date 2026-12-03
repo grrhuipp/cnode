@@ -26,7 +26,7 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ${CNODE_ENABLE_LTO})
 add_library(cnode_build_options INTERFACE)
 target_compile_features(cnode_build_options INTERFACE cxx_std_20)
 target_include_directories(cnode_build_options INTERFACE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(cnode_build_options INTERFACE
     -Wall -Wextra -Wpedantic -Wno-unused-parameter -Wno-mismatched-new-delete
     "$<$<AND:$<CONFIG:Release>,$<BOOL:${CNODE_RELEASE_DEBUG_SYMBOLS}>>:-g>"
@@ -64,14 +64,27 @@ foreach(directory IN LISTS cnode_queue_includes)
     target_include_directories(cnode_build_options SYSTEM INTERFACE "${directory}/moodycamel")
 endforeach()
 
-set(CNODE_CORE_SOURCES
-    # Infra (logging, config)
+set(CNODE_COMMON_SOURCES
+    src/common/linear_regex.cpp
+    src/common/rule.cpp
+    src/common/session.cpp
+    src/common/mux_codec.cpp
+)
+
+set(CNODE_GEO_SOURCES
+    src/geo/geodata.cpp
+)
+
+set(CNODE_SNIFF_SOURCES
+    src/sniff/sniffer.cpp
+)
+
+set(CNODE_INFRA_BASE_SOURCES
     src/infra/log.cpp
     src/infra/json.cpp
-    src/infra/config.cpp
-    src/infra/outbound_config.cpp
+)
 
-    # Transport
+set(CNODE_TRANSPORT_SOURCES
     src/transport/async_stream.cpp
     src/transport/stream_settings.cpp
     src/transport/datagram_socket.cpp
@@ -92,20 +105,12 @@ set(CNODE_CORE_SOURCES
     src/transport/outbound_bind.cpp
     src/transport/xhttp_client.cpp
     src/transport/hysteria_ingress.cpp
+    src/transport/hysteria_session.cpp
     src/transport/hysteria_wire.cpp
     src/transport/proxy_protocol.cpp
+)
 
-    # Common
-    src/common/linear_regex.cpp
-    src/common/rule.cpp
-    src/common/session.cpp
-    src/common/mux_codec.cpp
-
-    # Geo & Sniff
-    src/geo/geodata.cpp
-    src/sniff/sniffer.cpp
-
-    # App, DNS, Router, Controller, API
+set(CNODE_APP_SOURCES
     src/app/dns.cpp
     src/app/default_dispatcher.cpp
     src/app/udp_flow_dispatcher.cpp
@@ -120,16 +125,15 @@ set(CNODE_CORE_SOURCES
     src/app/outbound_handler.cpp
     src/app/worker.cpp
     src/app/worker_extension.cpp
-    src/app/version.cpp
     src/app/group_coordinator.cpp
     src/app/session_owner_directory.cpp
     src/app/prepared_inbound.cpp
-    src/app/bootstrap.cpp
     src/app/router.cpp
-    src/controller/controller.cpp
-    src/api/v2board.cpp
+)
 
-    # Proxy
+set(CNODE_PROXY_SOURCES
+    src/proxy/outbound.cpp
+    src/proxy/register_builtins.cpp
     src/proxy/mux/mux_server.cpp
     src/proxy/mux/xudp.cpp
     src/proxy/vmess/vmess_crypto.cpp
@@ -162,10 +166,92 @@ set(CNODE_CORE_SOURCES
     src/proxy/blackhole/blackhole_outbound.cpp
 )
 
-# Full runtime consumers retain self-registering protocol translation units.
-add_library(cnode_core STATIC ${CNODE_CORE_SOURCES})
-target_link_libraries(cnode_core PUBLIC cnode_build_options)
-target_precompile_headers(cnode_core PRIVATE src/pch.hpp)
+set(CNODE_INFRA_CONFIG_SOURCES
+    src/infra/config.cpp
+    src/infra/outbound_config.cpp
+)
+
+set(CNODE_API_SOURCES
+    src/api/v2board.cpp
+)
+
+set(CNODE_CONTROLLER_SOURCES
+    src/controller/controller.cpp
+)
+
+set(CNODE_BOOTSTRAP_SOURCES
+    src/app/bootstrap.cpp
+    src/app/startup_inbounds.cpp
+    src/app/version.cpp
+)
+
+set(CNODE_CORE_SOURCES
+    ${CNODE_COMMON_SOURCES}
+    ${CNODE_GEO_SOURCES}
+    ${CNODE_SNIFF_SOURCES}
+    ${CNODE_INFRA_BASE_SOURCES}
+    ${CNODE_TRANSPORT_SOURCES}
+    ${CNODE_APP_SOURCES}
+    ${CNODE_PROXY_SOURCES}
+    ${CNODE_INFRA_CONFIG_SOURCES}
+    ${CNODE_API_SOURCES}
+    ${CNODE_CONTROLLER_SOURCES}
+    ${CNODE_BOOTSTRAP_SOURCES}
+)
+
+# Strict topological module DAG; each module exposes src/<module> PRIVATE only.
+add_library(cnode_common STATIC ${CNODE_COMMON_SOURCES})
+target_include_directories(cnode_common PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/common")
+target_link_libraries(cnode_common PUBLIC cnode_build_options)
+
+add_library(cnode_geo STATIC ${CNODE_GEO_SOURCES})
+target_include_directories(cnode_geo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/geo")
+target_link_libraries(cnode_geo PUBLIC cnode_common)
+
+add_library(cnode_sniff STATIC ${CNODE_SNIFF_SOURCES})
+target_include_directories(cnode_sniff PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/sniff")
+target_link_libraries(cnode_sniff PUBLIC cnode_common)
+
+add_library(cnode_infra_base STATIC ${CNODE_INFRA_BASE_SOURCES})
+target_include_directories(cnode_infra_base PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/infra")
+target_link_libraries(cnode_infra_base PUBLIC cnode_common)
+
+add_library(cnode_transport STATIC ${CNODE_TRANSPORT_SOURCES})
+target_include_directories(cnode_transport PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/transport")
+target_link_libraries(cnode_transport PUBLIC cnode_common cnode_infra_base)
+target_precompile_headers(cnode_transport PRIVATE src/pch.hpp)
+
+add_library(cnode_app STATIC ${CNODE_APP_SOURCES})
+target_include_directories(cnode_app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/app")
+target_link_libraries(cnode_app PUBLIC cnode_common cnode_infra_base cnode_geo cnode_sniff cnode_transport)
+target_precompile_headers(cnode_app PRIVATE src/pch.hpp)
+
+add_library(cnode_proxy STATIC ${CNODE_PROXY_SOURCES})
+target_include_directories(cnode_proxy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy")
+target_link_libraries(cnode_proxy PUBLIC cnode_app cnode_transport cnode_infra_base cnode_common)
+target_precompile_headers(cnode_proxy PRIVATE src/pch.hpp)
+
+add_library(cnode_infra_config STATIC ${CNODE_INFRA_CONFIG_SOURCES})
+target_include_directories(cnode_infra_config PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/infra")
+target_link_libraries(cnode_infra_config PUBLIC cnode_proxy cnode_transport cnode_infra_base cnode_common)
+
+add_library(cnode_api STATIC ${CNODE_API_SOURCES})
+target_include_directories(cnode_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/api")
+target_link_libraries(cnode_api PUBLIC cnode_infra_config cnode_transport cnode_infra_base cnode_common)
+
+add_library(cnode_controller STATIC ${CNODE_CONTROLLER_SOURCES})
+target_include_directories(cnode_controller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/controller")
+target_link_libraries(cnode_controller PUBLIC cnode_api cnode_app cnode_infra_config cnode_transport cnode_infra_base cnode_common)
+
+add_library(cnode_bootstrap STATIC ${CNODE_BOOTSTRAP_SOURCES})
+target_include_directories(cnode_bootstrap PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/app")
+target_link_libraries(cnode_bootstrap PUBLIC cnode_controller cnode_api cnode_proxy cnode_app cnode_infra_config)
+
+add_library(cnode_core INTERFACE)
+target_link_libraries(cnode_core INTERFACE
+    cnode_bootstrap cnode_controller cnode_api cnode_infra_config
+    cnode_proxy cnode_app cnode_transport cnode_infra_base
+    cnode_sniff cnode_geo cnode_common)
 
 if(NOT DEFINED BUILD_ID OR BUILD_ID STREQUAL "")
     string(TIMESTAMP BUILD_ID "%Y%m%dT%H%M%SZ" UTC)
@@ -176,7 +262,7 @@ set_property(SOURCE src/app/version.cpp
     BUILD_CHANNEL="$<IF:$<CONFIG:Debug>,debug,release>")
 
 add_executable(cnode src/main.cpp)
-target_link_libraries(cnode PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,cnode_core>")
+target_link_libraries(cnode PRIVATE cnode_core)
 
 if(NOT BUILD_TESTING)
     return()
@@ -191,9 +277,14 @@ add_custom_target(cnode_tests DEPENDS cnode)
 # 单元测试、E2E 与基准共用的测试编译选项：Release 下断言同样生效，夹具从源码树读取。
 add_library(cnode_test_options INTERFACE)
 target_compile_options(cnode_test_options INTERFACE -UNDEBUG)
-target_include_directories(cnode_test_options INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_include_directories(cnode_test_options INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_compile_definitions(cnode_test_options INTERFACE
     CNODE_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_library(cnode_test_builtins_init OBJECT EXCLUDE_FROM_ALL tests/builtin_protocols_test_init.cpp)
+target_link_libraries(cnode_test_builtins_init PRIVATE cnode_build_options)
 
 # These recovery/lifetime fixtures observe buffer ownership and allocator failure.
 # One consistently instrumented archive avoids both ODR violations and a complete
@@ -278,7 +369,7 @@ foreach(source IN LISTS unit_sources)
 endforeach()
 add_executable(cnode_unit_tests EXCLUDE_FROM_ALL ${CNODE_AGGREGATED_UNIT_SOURCES})
 target_link_libraries(cnode_unit_tests PRIVATE
-    "$<LINK_LIBRARY:WHOLE_ARCHIVE,cnode_core>" cnode_test_options GTest::gtest_main)
+    cnode_test_builtins_init cnode_core cnode_test_options GTest::gtest_main)
 target_precompile_headers(cnode_unit_tests PRIVATE src/pch.hpp <gtest/gtest.h>)
 add_dependencies(cnode_tests cnode_unit_tests)
 gtest_discover_tests(cnode_unit_tests DISCOVERY_MODE PRE_TEST
@@ -393,10 +484,10 @@ if(BUILD_BENCHMARKS)
     cnode_benchmark(protocol_throughput E2E LIBRARY unofficial-sodium::sodium)
     cnode_benchmark(tcp_receive LIBRARY cnode_core)
     foreach(name IN ITEMS executor tcp_send)
-        cnode_benchmark(${name} LIBRARY "$<LINK_LIBRARY:WHOLE_ARCHIVE,cnode_core>")
+        cnode_benchmark(${name} LIBRARY cnode_test_builtins_init cnode_core)
     endforeach()
     foreach(name IN ITEMS udp_send runtime_sampling protocol_codec)
-        cnode_benchmark(${name} COUNT_ALLOCATIONS LIBRARY "$<LINK_LIBRARY:WHOLE_ARCHIVE,cnode_core>")
+        cnode_benchmark(${name} COUNT_ALLOCATIONS LIBRARY cnode_test_builtins_init cnode_core)
     endforeach()
     foreach(name IN ITEMS shadowsocks_identity shadowsocks_udp_identity)
         cnode_benchmark(${name} COUNT_ALLOCATIONS LIBRARY cnode_core)

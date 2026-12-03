@@ -12,14 +12,49 @@
 #include <cstdint>
 #include <exception>
 #include <new>
+#include <optional>
 #include <span>
 #include <utility>
-#include <variant>
 
 namespace transport {
 
-class AsyncStream;
-class DatagramSocket;
+// Borrowed observation of one owner's absolute phase deadline. The owner must
+// outlive the handle; replacing or clearing a deadline invalidates older views.
+class PhaseDeadlineToken {
+public:
+    PhaseDeadlineToken() = default;
+
+    PhaseDeadlineToken(
+        const uint8_t* flags,
+        uint8_t expired_mask,
+        const uint32_t* generation,
+        uint32_t captured_generation) noexcept
+        : flags_(flags)
+        , expired_mask_(expired_mask)
+        , generation_(generation)
+        , captured_generation_(captured_generation) {}
+
+    [[nodiscard]] static PhaseDeadlineToken Unbounded() noexcept {
+        static constexpr uint8_t kNoFlags = 0;
+        static constexpr uint32_t kNoGen = 0;
+        return {&kNoFlags, 1, &kNoGen, 0};
+    }
+
+    [[nodiscard]] bool Expired() const noexcept {
+        return flags_ &&
+               generation_ &&
+               *generation_ == captured_generation_ &&
+               ((*flags_ & expired_mask_) != 0);
+    }
+
+    explicit operator bool() const noexcept { return flags_ && generation_; }
+
+private:
+    const uint8_t* flags_ = nullptr;
+    uint8_t expired_mask_ = 0;
+    const uint32_t* generation_ = nullptr;
+    uint32_t captured_generation_ = 0;
+};
 
 // 把父协程取消槽与可选的连接取消源合流为一个本地信号，供单次异步等待绑定。
 // 驻留在等待协程帧内的稳定地址；析构先解除父槽，再由基类退订取消源。已停止的
@@ -140,55 +175,42 @@ protected:
     }
 };
 
-// Narrow control surface for logical, pooled, or multiplexed endpoints whose
-// lifecycle and deadlines are isolated from any shared physical carrier.
-class LogicalLinkControl {
+// Narrow control surface shared by physical byte/datagram carriers and
+// logical, pooled, or multiplexed endpoints.
+class LinkControl {
 public:
-    virtual ~LogicalLinkControl() noexcept = default;
-    virtual void SetIdleTimeout(std::chrono::seconds) noexcept {}
-    virtual void SetWriteTimeout(std::chrono::seconds) noexcept {}
-    [[nodiscard]] virtual bool StartPhaseDeadline(std::chrono::seconds) { return true; }
+    virtual ~LinkControl() noexcept = default;
+    virtual void SetIdleTimeout(std::chrono::seconds) {}
+    virtual void SetWriteTimeout(std::chrono::seconds) {}
+    [[nodiscard]] virtual PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout) {
+        return timeout > std::chrono::seconds::zero()
+            ? PhaseDeadlineToken::Unbounded()
+            : PhaseDeadlineToken{};
+    }
     virtual void ClearPhaseDeadline() noexcept {}
     [[nodiscard]] virtual bool ConsumeTimeout() noexcept { return false; }
     virtual void Cancel() noexcept = 0;
-    virtual void Close() noexcept {}
-    virtual void CloseAbortive() noexcept { Close(); }
+    virtual void Close() {}
+    virtual void CloseAbortive() { Close(); }
+    [[nodiscard]] virtual std::optional<tcp::endpoint> LocalEndpoint() const {
+        return std::nullopt;
+    }
 };
-
-using LinkControl = std::variant<
-    std::monostate,
-    AsyncStream*,
-    DatagramSocket*,
-    LogicalLinkControl*>;
 
 struct Link {
     MultiBufferReader* reader = nullptr;
     MultiBufferWriter* writer = nullptr;
-    LinkControl control{};
+    LinkControl* control = nullptr;
 
     Link() noexcept = default;
-    Link(MultiBufferReader* r, MultiBufferWriter* w) noexcept
-        : reader(r), writer(w) {}
-    Link(MultiBufferReader* r, MultiBufferWriter* w, std::nullptr_t) noexcept
-        : reader(r), writer(w) {}
-    Link(MultiBufferReader* r, MultiBufferWriter* w, AsyncStream* c) noexcept
-        : reader(r), writer(w), control(c ? LinkControl(c) : LinkControl{}) {}
-    Link(MultiBufferReader* r, MultiBufferWriter* w, DatagramSocket* c) noexcept
-        : reader(r), writer(w), control(c ? LinkControl(c) : LinkControl{}) {}
-    Link(MultiBufferReader* r, MultiBufferWriter* w, LogicalLinkControl* c) noexcept
-        : reader(r), writer(w), control(c ? LinkControl(c) : LinkControl{}) {}
-    Link(MultiBufferReader* r, MultiBufferWriter* w, LinkControl c) noexcept
+    Link(MultiBufferReader* r, MultiBufferWriter* w, LinkControl* c = nullptr) noexcept
         : reader(r), writer(w), control(c) {}
 
     [[nodiscard]] bool Valid() const noexcept {
         return reader && writer;
     }
     [[nodiscard]] bool HasControl() const noexcept {
-        return !std::holds_alternative<std::monostate>(control);
-    }
-    [[nodiscard]] AsyncStream* StreamControl() const noexcept {
-        auto* const* stream = std::get_if<AsyncStream*>(&control);
-        return stream ? *stream : nullptr;
+        return control != nullptr;
     }
 };
 
@@ -198,10 +220,10 @@ struct Link {
 class InboundMessageChannel
     : public MultiBufferReader
     , public MultiBufferWriter
-    , public LogicalLinkControl {
+    , public LinkControl {
 public:
     [[nodiscard]] Link AsLink() noexcept {
-        return {this, this, static_cast<LogicalLinkControl*>(this)};
+        return {this, this, this};
     }
 };
 

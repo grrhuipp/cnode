@@ -1,6 +1,6 @@
 #pragma once
 
-#include "proxy/inbound_admission.hpp"
+#include "proxy/inbound_process.hpp"
 #include "proxy/packet_inbound.hpp"
 
 #include <stdexcept>
@@ -23,8 +23,8 @@ public:
         Session() = default;
         Session(const Session&) = delete;
         Session(Session&&) = delete;
-        net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
-        Authenticate(transport::AsyncStream&, proxy::InboundAuthentication,
+        net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
+        Authenticate(transport::AsyncStream&, app::InboundAuthentication,
                      proxy::InboundContext&) {
             throw std::logic_error("unexpected datagram fixture stream authentication");
             co_return tl::unexpected(common::ErrorCode::NOT_SUPPORTED);

@@ -596,4 +596,59 @@ INSTANTIATE_TEST_SUITE_P(HostLifetime, QuicUdpCancellation, testing::Bool(),
     [](const testing::TestParamInfo<bool>& info) {
         return info.param ? "DestroyInCallback" : "KeepHost";
     });
+
+TEST(QuicUdpQueue, IdleTimeoutCancelsSuspendedReadAndActivityExtendsDeadline) {
+    net::io_context io;
+    const common::TargetAddress target("127.0.0.1", 12345);
+    UdpSessionStream stream(io, 42, {});
+    StreamCancellation cancellation;
+    cancellation.Resubscribe(stream.Cancellation());
+    stream.SetIdleTimeout(1s);
+
+    size_t packets_read = 0;
+    std::optional<common::ErrorCode> read_error;
+    bool finished = false;
+    net::co_spawn(io, [&]() -> net::awaitable<void> {
+        try {
+            for (;;) {
+                auto packet = co_await stream.ReadMultiBuffer();
+                if (packet.empty()) break;
+                ++packets_read;
+            }
+        } catch (const transport::LinkError& error) {
+            read_error = error.code();
+        }
+        finished = true;
+    }, [&](std::exception_ptr error) {
+        if (error) ADD_FAILURE() << "unexpected exception from UDP read loop";
+    });
+
+    io.run_for(600ms);
+    EXPECT_FALSE(finished);
+    EXPECT_FALSE(stream.ConsumeTimeout());
+
+    const uint8_t payload = 0x5a;
+    ASSERT_TRUE(stream.Push(target, {&payload, 1}));
+    io.restart();
+    io.poll();
+    EXPECT_EQ(packets_read, 1u);
+    EXPECT_FALSE(finished);
+
+    io.restart();
+    io.run_for(600ms);
+    EXPECT_FALSE(finished);
+    EXPECT_FALSE(stream.ConsumeTimeout());
+    EXPECT_FALSE(cancellation.notified);
+
+    io.restart();
+    io.run_for(600ms);
+    EXPECT_TRUE(finished);
+    ASSERT_TRUE(read_error.has_value());
+    EXPECT_EQ(*read_error, common::ErrorCode::CANCELLED);
+    EXPECT_TRUE(stream.ConsumeTimeout());
+    EXPECT_FALSE(stream.ConsumeTimeout());
+    EXPECT_TRUE(cancellation.notified);
+    EXPECT_EQ(cancellation.reason, common::ErrorCode::CANCELLED);
+    EXPECT_FALSE(stream.Push(target, {&payload, 1}));
+}
 } // namespace

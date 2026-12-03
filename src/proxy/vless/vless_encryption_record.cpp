@@ -1,4 +1,4 @@
-#include "proxy/vless/vless_encryption.hpp"
+#include "vless_encryption.hpp"
 #include "common/asio_types.hpp"
 
 #include <asio/this_coro.hpp>
@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 namespace proxy {
-VlessEncryptedIo::VlessEncryptedIo(proxy::BufferedStreamReader& raw_reader,
+VlessEncryptedIo::VlessEncryptedIo(transport::BufferedStreamReader& raw_reader,
                                    transport::MultiBufferWriter& raw_writer,
                                    VlessEncryptionRuntime runtime)
     : reader(raw_reader,

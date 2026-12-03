@@ -57,7 +57,6 @@ public:
         deadline_.Clear();
         NotifyClosed();
     }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return true; }
 
 protected:

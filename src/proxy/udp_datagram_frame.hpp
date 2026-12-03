@@ -8,6 +8,9 @@
 #include "common/target_address.hpp"
 #include "transport/link.hpp"
 
+#include <asio/this_coro.hpp>
+
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -91,6 +94,68 @@ struct FramedDatagramPair {
     }
     framed.AppendBuffers(payload);
     return framed;
+}
+
+// Shared streaming UDP datagram read loop: drains complete frames from the
+// protocol's pending buffer before awaiting the next transport MultiBuffer,
+// and validates clean vs truncated EOF at stream end.
+template <typename FinishedFn, typename TryPopFn, typename FeedFn, typename EofFn>
+net::awaitable<common::MultiBuffer> ReadFramedUdpDatagram(
+    transport::MultiBufferReader& src,
+    FinishedFn is_finished,
+    TryPopFn try_pop,
+    FeedFn feed,
+    EofFn on_eof) {
+    if (is_finished()) {
+        co_return common::MultiBuffer{};
+    }
+    for (;;) {
+        common::MultiBuffer packet;
+        if (try_pop(packet)) {
+            co_return packet;
+        }
+        if (is_finished()) {
+            co_return common::MultiBuffer{};
+        }
+        common::MultiBuffer raw = co_await src.ReadMultiBuffer();
+        if (raw.byte_size() == 0) {
+            common::ThrowIfCancelledOnEof(co_await net::this_coro::cancellation_state);
+            on_eof();
+            co_return common::MultiBuffer{};
+        }
+        feed(std::move(raw));
+    }
+}
+
+template <size_t MaxHeaderBytes, typename EncodeHeaderFn>
+net::awaitable<void> WriteFramedUdpDatagram(
+    transport::MultiBufferWriter& writer,
+    common::MultiBuffer payload,
+    const common::TargetAddress* fixed_target,
+    EncodeHeaderFn encode_header) {
+    const auto datagram = RequireUdpDatagram(payload, fixed_target);
+    if (!datagram) {
+        co_return;
+    }
+    std::array<uint8_t, MaxHeaderBytes> header{};
+    const size_t header_size =
+        encode_header(*datagram->target, datagram->payload_size, header);
+    const auto framed = BuildFramedDatagram(
+        std::span<const uint8_t>(header.data(), header_size), payload);
+    co_await writer.WriteBuffers(framed.Span());
+}
+
+template <size_t MaxHeaderBytes, typename EncodeHeaderFn>
+net::awaitable<void> WriteFramedUdpDatagram(
+    transport::MultiBufferWriter& writer,
+    std::span<const net::const_buffer> payload,
+    EncodeHeaderFn encode_header) {
+    const size_t payload_size = RequireUdpPayloadSize(payload);
+    std::array<uint8_t, MaxHeaderBytes> header{};
+    const size_t header_size = encode_header(payload_size, header);
+    const auto framed = BuildFramedDatagram(
+        std::span<const uint8_t>(header.data(), header_size), payload);
+    co_await writer.WriteBuffers(framed.Span());
 }
 
 }  // namespace proxy

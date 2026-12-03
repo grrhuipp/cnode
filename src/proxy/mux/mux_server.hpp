@@ -2,7 +2,7 @@
 
 #include "common/asio_types.hpp"
 #include "common/relay_result.hpp"
-#include "proxy/inbound_admission.hpp"
+#include "../inbound_process.hpp"
 #include "transport/link.hpp"
 
 #include <cstdint>

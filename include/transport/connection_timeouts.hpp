@@ -2,7 +2,7 @@
 
 #include "common/cancellation.hpp"
 #include "common/error.hpp"
-#include "transport/async_stream.hpp"
+#include "transport/link.hpp"
 #include "transport/timeout_scheduler.hpp"
 #include <asio/as_tuple.hpp>
 #include <asio/bind_cancellation_slot.hpp>
@@ -81,6 +81,9 @@ public:
 
     [[nodiscard]] bool IsPending(bool is_read) const noexcept {
         return is_read ? read_pending_ : write_pending_;
+    }
+    [[nodiscard]] bool HasWriteTimeout() const noexcept {
+        return write_timeout_ > std::chrono::seconds::zero();
     }
     [[nodiscard]] bool Stopped() const noexcept { return stopped_; }
     void CheckCanBeginRead() const { CheckCanBegin(read_pending_); }

@@ -1,4 +1,4 @@
-#include "transport/tls_context.hpp"
+#include "tls_context.hpp"
 #include "transport/tls_stream.hpp"
 #include "transport/stream_settings.hpp"
 #include "transport/transport_security.hpp"
@@ -268,7 +268,26 @@ void TransportSecurity::Prepare(StreamSettings& settings, StreamEndpointRole rol
     // caller updates TLS/REALITY fields in a copied settings object.
     auto source = settings;
     source.prepared_security.reset();
-    settings.prepared_security = std::make_shared<TransportSecurity>(source, role);
+    if (source.IsTls() && !source.tls.pem &&
+        (source.tls.HasCertificatePair() || !source.tls.ca_file.empty())) {
+        LoadTlsPemMaterial(source.tls);
+    }
+    if (role == StreamEndpointRole::Outbound && source.IsXHttp() &&
+        source.xhttp.download_settings) {
+        const auto& download_tls = source.xhttp.download_settings->stream_settings.tls;
+        if (source.xhttp.download_settings->stream_settings.IsTls() &&
+            !download_tls.pem &&
+            (download_tls.HasCertificatePair() || !download_tls.ca_file.empty())) {
+            auto download = *source.xhttp.download_settings;
+            LoadTlsPemMaterial(download.stream_settings.tls);
+            source.xhttp.download_settings =
+                std::make_shared<const XHttpDownloadSettings>(std::move(download));
+        }
+    }
+    auto prepared = std::make_shared<TransportSecurity>(source, role);
+    settings.tls.pem = std::move(source.tls.pem);
+    settings.xhttp.download_settings = std::move(source.xhttp.download_settings);
+    settings.prepared_security = std::move(prepared);
 }
 
 TransportSecurity::TransportSecurity(std::unique_ptr<SslContext> context)
@@ -278,9 +297,14 @@ void TransportSecurity::PrepareQuicServer(
     StreamSettings& settings, std::span<const std::string> alpn) {
     if (!settings.IsTls())
         throw std::invalid_argument("QUIC requires TLS");
-    auto context = SslContext::CreateQuicServer(settings.tls, alpn);
+    auto tls = settings.tls;
+    if (!tls.pem && (tls.HasCertificatePair() || !tls.ca_file.empty())) {
+        LoadTlsPemMaterial(tls);
+    }
+    auto context = SslContext::CreateQuicServer(tls, alpn);
     if (!context)
         throw std::invalid_argument("invalid QUIC TLS settings");
+    settings.tls.pem = std::move(tls.pem);
     settings.prepared_security = std::shared_ptr<const TransportSecurity>(
         new TransportSecurity(std::move(context)));
 }

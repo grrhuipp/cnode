@@ -1,12 +1,16 @@
 #pragma once
 
+#include <openssl/rand.h>
+#include <openssl/siphash.h>
+
+#include <array>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <span>
 #include <string_view>
 
-// 非加密散列原语：FNV-1a（32/64 位）与 SplitMix64 终混函数。
-// 仅用于进程内分桶与协议校验和，不可用于任何安全目的。
+// 进程内散列原语：FNV-1a（32/64 位）、SplitMix64 终混函数与每进程随机密钥 SipHash-2-4 分桶散列。
 
 namespace common {
 
@@ -45,6 +49,28 @@ inline constexpr uint32_t kFnv1aPrime32 = 0x01000193U;
     value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
     value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
     return value ^ (value >> 31);
+}
+
+// 进程启动后首次调用时由 CSPRNG 初始化一次 128-bit 秘密密钥，防外部可控键的哈希碰撞放大。
+[[nodiscard]] inline const std::array<uint64_t, 2>& ProcessSipHashKey() noexcept {
+    static const std::array<uint64_t, 2> kKey = [] {
+        std::array<uint64_t, 2> key{};
+        if (RAND_bytes(reinterpret_cast<uint8_t*>(key.data()), sizeof(key)) != 1) {
+            std::terminate();
+        }
+        return key;
+    }();
+    return kKey;
+}
+
+[[nodiscard]] inline uint64_t ProcessSipHash24(std::span<const uint8_t> bytes) noexcept {
+    const auto& key = ProcessSipHashKey();
+    return SIPHASH_24(key.data(), bytes.data(), bytes.size());
+}
+
+[[nodiscard]] inline uint64_t ProcessSipHash24(std::string_view text) noexcept {
+    return ProcessSipHash24(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(text.data()), text.size()));
 }
 
 

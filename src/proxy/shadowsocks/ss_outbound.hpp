@@ -1,12 +1,12 @@
 #pragma once
 
-#include "proxy/outbound_stream_endpoint.hpp"
-#include "proxy/outbound_endpoint_base.hpp"
-#include "proxy/uot/uot.hpp"
+#include "../outbound_stream_endpoint.hpp"
+#include "../outbound_endpoint_base.hpp"
+#include "../uot/uot.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/target_address.hpp"
-#include "proxy/shadowsocks/shadowsocks_protocol.hpp"
-#include "proxy/shadowsocks/ss_stream.hpp"
+#include "shadowsocks_protocol.hpp"
+#include "ss_stream.hpp"
 #include "transport/async_stream.hpp"
 #include "transport/outbound_target_builder.hpp"
 #include "transport/link.hpp"
@@ -20,8 +20,8 @@
 #include <utility>
 #include <vector>
 
-#include "proxy/shadowsocks/ss_udp.hpp"
-#include "proxy/udp_datagram_frame.hpp"
+#include "ss_udp.hpp"
+#include "../udp_datagram_frame.hpp"
 // ============================================================================
 // SS Outbound 配置
 // ============================================================================
@@ -44,7 +44,7 @@ namespace proxy {
 // packet target is encoded as supplied; only the server name is resolved here.
 class SsUdpRequest final : public ::proxy::OutboundDatagramEndpointBase {
 public:
-    SsUdpRequest(net::io_context& io, app::DNSWorker& dns,
+    SsUdpRequest(net::io_context& io, transport::DnsResolver& dns,
                const net::ip::address& bind_address, common::TargetAddress server,
                const proxy::SsCipherInfo& cipher_info, const proxy::KeyBytes& master_key,
                std::span<const proxy::KeyBytes> psk_chain,
@@ -92,7 +92,8 @@ public:
         if (write_closed_) throw transport::WriteClosed{};
         auto write = socket_.StartWrite();
         if (!server_endpoint_) {
-            auto server = co_await ResolveUdpEndpoint(dns_, server_, socket_, write);
+            auto server = co_await transport::OutboundDialer::ResolveUdpEndpoint(
+                dns_, server_, socket_, write);
             if (!server) throw transport::LinkError(server.error());
             server_endpoint_ = *server;
         }
@@ -128,7 +129,7 @@ private:
             output, output_size, forwarded);
     }
 
-    app::DNSWorker& dns_;
+    transport::DnsResolver& dns_;
     const common::TargetAddress server_;
     std::optional<udp::endpoint> server_endpoint_;
     const proxy::SsCipherInfo cipher_info_;

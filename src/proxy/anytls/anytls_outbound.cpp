@@ -3,12 +3,13 @@
 #include "common/byte_reader.hpp"
 #include "common/awaitable_task_group.hpp"
 
-#include "proxy/anytls/anytls_codec.hpp"
+#include "anytls_codec.hpp"
 #include "proxy/anytls_padding.hpp"
-#include "proxy/outbound_stream_endpoint.hpp"
-#include "proxy/handshake_errors.hpp"
-#include "proxy/uot/uot.hpp"
+#include "../outbound_stream_endpoint.hpp"
+#include "../handshake_errors.hpp"
+#include "../uot/uot.hpp"
 #include "transport/async_write_gate.hpp"
+#include "transport/connection_timeouts.hpp"
 #include "common/ip_address.hpp"
 #include "common/session.hpp"
 #include "infra/log.hpp"
@@ -434,11 +435,22 @@ struct AnyTlsOutboundHandler::ClientSession {
     }
 
     net::awaitable<void> Run() {
+        AnyTlsFrameReader frame_reader(*stream);
+        auto discard_payload = [&](uint16_t length) -> net::awaitable<tl::expected<void, common::ErrorCode>> {
+            if (frame_reader.TryDiscardPayload(length)) {
+                co_return tl::expected<void, common::ErrorCode>{};
+            }
+            co_return co_await frame_reader.DiscardPayload(length);
+        };
         while (!closed && stream) {
-            auto header = co_await ReadAnyTlsFrameHeader(*stream);
+            std::optional<AnyTlsFrameHeader> header = frame_reader.TryReadHeader();
             if (!header) {
-                CloseAll(header.error());
-                co_return;
+                auto awaited = co_await frame_reader.ReadHeader();
+                if (!awaited) {
+                    CloseAll(awaited.error());
+                    co_return;
+                }
+                header.emplace(*awaited);
             }
 
             const bool supports_v2 = session_version == SessionVersion::V2;
@@ -455,7 +467,7 @@ struct AnyTlsOutboundHandler::ClientSession {
                 switch (header->cmd) {
                     case kCmdWaste:
                         if (header->length != 0) {
-                            if (auto ok = co_await DiscardFramePayload(*stream, header->length); !ok) {
+                            if (auto ok = co_await discard_payload(header->length); !ok) {
                                 CloseAll(ok.error());
                                 co_return;
                             }
@@ -466,7 +478,7 @@ struct AnyTlsOutboundHandler::ClientSession {
                             CloseAll(common::ErrorCode::PROTOCOL_INVALID_COMMAND);
                             co_return;
                         }
-                        auto text = co_await ReadFrameText(*stream, header->length);
+                        auto text = co_await frame_reader.ReadText(header->length);
                         if (!text) { CloseAll(text.error()); co_return; }
                         auto parsed = ParsePeerSettings(*text);
                         if (!parsed) { CloseAll(parsed.error()); co_return; }
@@ -475,7 +487,7 @@ struct AnyTlsOutboundHandler::ClientSession {
                     }
                     case kCmdUpdatePaddingScheme: {
                         if (header->length > 0) {
-                            auto text = co_await ReadFrameText(*stream, header->length);
+                            auto text = co_await frame_reader.ReadText(header->length);
                             if (!text) {
                                 CloseAll(text.error());
                                 co_return;
@@ -500,7 +512,7 @@ struct AnyTlsOutboundHandler::ClientSession {
                         break;
                     case kCmdAlert: {
                         if (header->length != 0) {
-                            (void)co_await DiscardFramePayload(*stream, header->length);
+                            (void)co_await discard_payload(header->length);
                         }
                         CloseAll(common::ErrorCode::PROTOCOL_DECODE_FAILED);
                         co_return;
@@ -527,7 +539,7 @@ struct AnyTlsOutboundHandler::ClientSession {
             }
             if (!logical) {
                 if (header->length != 0) {
-                    if (auto ok = co_await DiscardFramePayload(*stream, header->length); !ok) {
+                    if (auto ok = co_await discard_payload(header->length); !ok) {
                         CloseAll(ok.error());
                         co_return;
                     }
@@ -540,7 +552,7 @@ struct AnyTlsOutboundHandler::ClientSession {
             switch (header->cmd) {
                 case kCmdSYNACK:
                     if (header->length > 0) {
-                        if (auto ok = co_await DiscardFramePayload(*stream, header->length); !ok) {
+                        if (auto ok = co_await discard_payload(header->length); !ok) {
                             CloseAll(ok.error());
                             co_return;
                         }
@@ -551,14 +563,17 @@ struct AnyTlsOutboundHandler::ClientSession {
                     break;
                 case kCmdWaste:
                     if (header->length != 0) {
-                        if (auto ok = co_await DiscardFramePayload(*stream, header->length); !ok) {
+                        if (auto ok = co_await discard_payload(header->length); !ok) {
                             CloseAll(ok.error());
                             co_return;
                         }
                     }
                     break;
                 case kCmdPSH: {
-                    auto payload = co_await ReadFramePayload(*stream, header->length);
+                    tl::expected<common::MultiBuffer, common::ErrorCode> payload;
+                    if (!frame_reader.TryReadPayload(header->length, payload)) {
+                        payload = co_await frame_reader.ReadPayload(header->length);
+                    }
                     if (!payload) {
                         CloseAll(payload.error());
                         co_return;
@@ -570,7 +585,7 @@ struct AnyTlsOutboundHandler::ClientSession {
                 }
                 case kCmdFIN:
                     if (header->length != 0) {
-                        if (auto ok = co_await DiscardFramePayload(*stream, header->length); !ok) {
+                        if (auto ok = co_await discard_payload(header->length); !ok) {
                             CloseAll(ok.error());
                             co_return;
                         }
@@ -579,7 +594,7 @@ struct AnyTlsOutboundHandler::ClientSession {
                     break;
                 case kCmdAlert: {
                     if (header->length != 0) {
-                        if (auto ok = co_await DiscardFramePayload(*stream, header->length); !ok) {
+                        if (auto ok = co_await discard_payload(header->length); !ok) {
                             CloseAll(ok.error());
                             co_return;
                         }
@@ -1043,79 +1058,8 @@ AnyTlsOutboundHandler::SessionPool::AcquireOrDial(
 struct AnyTlsOutboundHandler::Session final : OutboundSession {
     struct LogicalEndpoint final : transport::MultiBufferReader,
                                    transport::MultiBufferWriter,
-                                   transport::LogicalLinkControl {
-        using Clock = std::chrono::steady_clock;
-
-        struct PhaseDeadline final : transport::TimeoutEvent {
-            explicit PhaseDeadline(LogicalEndpoint& owner) noexcept : owner(owner) {}
-            void OnTimeout() override {
-                owner.phase_timed_out = true;
-                owner.Cancel();
-            }
-            LogicalEndpoint& owner;
-        };
-
-        struct WriteDeadline final : transport::TimeoutEvent {
-            explicit WriteDeadline(LogicalEndpoint& owner) noexcept : owner(owner) {}
-            void OnTimeout() override {
-                owner.write_timed_out = true;
-                owner.Cancel();
-            }
-            LogicalEndpoint& owner;
-        };
-
-        struct IdleDeadline final : transport::TimeoutEvent {
-            explicit IdleDeadline(LogicalEndpoint& owner) noexcept : owner(owner) {}
-            void OnTimeout() override {
-                if (owner.cancelled || owner.idle_timeout <= std::chrono::seconds::zero()) return;
-                const auto now = Clock::now();
-                const auto deadline = owner.last_activity + owner.idle_timeout;
-                if (now < deadline) {
-                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        deadline - now);
-                    (void)transport::TimeoutScheduler::ForIoContext(owner.io).ScheduleAfter(
-                        remaining.count() > 0 ? remaining : std::chrono::milliseconds(1), *this);
-                    return;
-                }
-                owner.idle_timed_out = true;
-                owner.Cancel();
-            }
-            LogicalEndpoint& owner;
-        };
-
-        struct ScopedWriteTimeout {
-            LogicalEndpoint& owner;
-            bool armed = false;
-            explicit ScopedWriteTimeout(LogicalEndpoint& owner) noexcept : owner(owner) {
-                if (owner.write_timeout > std::chrono::seconds::zero()) {
-                    armed = transport::TimeoutScheduler::ForIoContext(owner.io).ScheduleAfter(
-                        owner.write_timeout, owner.write_deadline);
-                }
-            }
-            ~ScopedWriteTimeout() noexcept {
-                if (armed) {
-                    transport::TimeoutScheduler::ForIoContext(owner.io).Cancel(owner.write_deadline);
-                }
-            }
-            ScopedWriteTimeout(const ScopedWriteTimeout&) = delete;
-            ScopedWriteTimeout& operator=(const ScopedWriteTimeout&) = delete;
-        };
-
-        net::io_context& io;
-        ClientSession& session;
-        ClientSession::LogicalStream& logical;
-        uint32_t sid = 0;
-        bool cancelled = false;
-        bool phase_timed_out = false;
-        bool write_timed_out = false;
-        bool idle_timed_out = false;
-        std::chrono::seconds idle_timeout{0};
-        std::chrono::seconds write_timeout{0};
-        Clock::time_point last_activity = Clock::now();
-        size_t pending_writes = 0;
-        PhaseDeadline phase_deadline{*this};
-        WriteDeadline write_deadline{*this};
-        IdleDeadline idle_deadline{*this};
+                                   transport::LinkControl {
+        using Timeouts = transport::ConnectionTimeouts<LogicalEndpoint>;
 
         struct PendingWrite {
             size_t& count;
@@ -1125,35 +1069,45 @@ struct AnyTlsOutboundHandler::Session final : OutboundSession {
             PendingWrite& operator=(const PendingWrite&) = delete;
         };
 
+        ClientSession& session;
+        ClientSession::LogicalStream& logical;
+        Timeouts timeouts;
+        uint32_t sid = 0;
+        size_t pending_writes = 0;
+        bool cancelled = false;
+
         LogicalEndpoint(net::io_context& io, ClientSession& session,
                         ClientSession::LogicalStream& logical,
-                        uint32_t sid) noexcept
-            : io(io), session(session), logical(logical), sid(sid) {}
+                        uint32_t sid)
+            : session(session)
+            , logical(logical)
+            , timeouts(io, *this)
+            , sid(sid) {}
         ~LogicalEndpoint() noexcept override {
-            ClearAllDeadlines();
+            timeouts.Stop();
         }
 
-        void ClearAllDeadlines() noexcept {
-            auto& scheduler = transport::TimeoutScheduler::ForIoContext(io);
-            scheduler.Cancel(phase_deadline);
-            scheduler.Cancel(write_deadline);
-            scheduler.Cancel(idle_deadline);
+        void OnTimeout(common::ErrorCode reason) noexcept {
+            CancelWithReason(reason);
         }
 
-        void TouchActivity() noexcept {
-            if (idle_timeout > std::chrono::seconds::zero()) {
-                last_activity = Clock::now();
-            }
+        void CancelWithReason(common::ErrorCode reason) noexcept {
+            cancelled = true;
+            timeouts.Stop();
+            logical.Close(reason);
+            // A partial serialized frame cannot be reused by another request.
+            // Relay's post-join Cancel alone must not retire a healthy session.
+            if (pending_writes != 0) session.CloseAll(reason);
         }
 
         [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
             if (!logical.TryReadMultiBuffer(out)) return false;
-            TouchActivity();
+            timeouts.TouchActivity();
             return true;
         }
 
         net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-            TouchActivity();
+            timeouts.TouchActivity();
             return logical.ReadMultiBuffer();
         }
 
@@ -1163,28 +1117,34 @@ struct AnyTlsOutboundHandler::Session final : OutboundSession {
         bool WriteShutdownClosesLink() const noexcept override { return true; }
 
         net::awaitable<void> WriteMultiBufferWithTimeout(common::MultiBuffer mb) {
-            ScopedWriteTimeout guard(*this);
+            std::optional<transport::OperationTimeoutScope<Timeouts, false>> guard;
+            if (!cancelled && !timeouts.Stopped()) {
+                guard.emplace(timeouts, true);
+            }
             co_await session.WritePayload(sid, logical, cancelled, pending_writes, std::move(mb));
-            TouchActivity();
+            timeouts.TouchActivity();
         }
 
         net::awaitable<void> WriteBuffersWithTimeout(std::span<const net::const_buffer> buffers) {
-            ScopedWriteTimeout guard(*this);
+            std::optional<transport::OperationTimeoutScope<Timeouts, false>> guard;
+            if (!cancelled && !timeouts.Stopped()) {
+                guard.emplace(timeouts, true);
+            }
             co_await session.WritePayload(sid, logical, cancelled, pending_writes, buffers);
-            TouchActivity();
+            timeouts.TouchActivity();
         }
 
         net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
-            TouchActivity();
-            if (write_timeout > std::chrono::seconds::zero()) {
+            timeouts.TouchActivity();
+            if (timeouts.HasWriteTimeout()) {
                 return WriteMultiBufferWithTimeout(std::move(mb));
             }
             return session.WritePayload(sid, logical, cancelled, pending_writes, std::move(mb));
         }
 
         net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
-            TouchActivity();
-            if (write_timeout > std::chrono::seconds::zero()) {
+            timeouts.TouchActivity();
+            if (timeouts.HasWriteTimeout()) {
                 return WriteBuffersWithTimeout(buffers);
             }
             return session.WritePayload(sid, logical, cancelled, pending_writes, buffers);
@@ -1193,7 +1153,10 @@ struct AnyTlsOutboundHandler::Session final : OutboundSession {
         net::awaitable<void> AsyncShutdownWrite() override {
             if (!cancelled && logical.BeginLocalClose()) {
                 PendingWrite pending(pending_writes);
-                ScopedWriteTimeout guard(*this);
+                std::optional<transport::OperationTimeoutScope<Timeouts, false>> guard;
+                if (!timeouts.Stopped()) {
+                    guard.emplace(timeouts, true);
+                }
                 if (auto ok = co_await session.WriteFrameSerialized(kCmdFIN, sid, {}); !ok) {
                     throw transport::LinkError(ok.error());
                 }
@@ -1205,53 +1168,56 @@ struct AnyTlsOutboundHandler::Session final : OutboundSession {
         }
 
         void SetIdleTimeout(std::chrono::seconds timeout) noexcept override {
-            auto& scheduler = transport::TimeoutScheduler::ForIoContext(io);
-            scheduler.Cancel(idle_deadline);
-            idle_timed_out = false;
-            idle_timeout = timeout;
-            if (timeout > std::chrono::seconds::zero() && !cancelled) {
-                last_activity = Clock::now();
-                (void)scheduler.ScheduleAfter(timeout, idle_deadline);
+            if (cancelled) return;
+            try {
+                timeouts.SetIdleTimeout(timeout);
+            } catch (const std::bad_alloc&) {
+                CancelWithReason(common::ErrorCode::RESOURCE_EXHAUSTED);
+            } catch (...) {
+                CancelWithReason(common::ErrorCode::INTERNAL);
             }
         }
 
         void SetWriteTimeout(std::chrono::seconds timeout) noexcept override {
-            write_timeout = timeout;
+            if (cancelled) return;
+            try {
+                timeouts.SetWriteTimeout(timeout);
+            } catch (const std::bad_alloc&) {
+                CancelWithReason(common::ErrorCode::RESOURCE_EXHAUSTED);
+            } catch (...) {
+                CancelWithReason(common::ErrorCode::INTERNAL);
+            }
         }
 
-        bool StartPhaseDeadline(std::chrono::seconds timeout) override {
-            ClearPhaseDeadline();
-            phase_timed_out = false;
-            if (timeout <= std::chrono::seconds::zero()) return true;
-            return transport::TimeoutScheduler::ForIoContext(io).ScheduleAfter(
-                timeout, phase_deadline);
+        transport::PhaseDeadlineToken StartPhaseDeadline(std::chrono::seconds timeout) override {
+            if (timeout <= std::chrono::seconds::zero()) {
+                timeouts.ClearPhaseDeadline();
+                return transport::PhaseDeadlineToken::Unbounded();
+            }
+            if (cancelled || timeouts.Stopped()) return {};
+            return timeouts.StartPhaseDeadline(timeout);
         }
 
         void ClearPhaseDeadline() noexcept override {
-            transport::TimeoutScheduler::ForIoContext(io).Cancel(phase_deadline);
+            timeouts.ClearPhaseDeadline();
         }
 
         bool ConsumeTimeout() noexcept override {
-            bool expired = std::exchange(write_timed_out, false);
-            expired = std::exchange(idle_timed_out, false) || expired;
-            expired = std::exchange(phase_timed_out, false) || expired;
+            bool expired = timeouts.ConsumeWriteTimeout();
+            expired = timeouts.ConsumeIdleTimeout() || expired;
+            expired = timeouts.ConsumePhaseDeadline() || expired;
             return expired;
         }
 
         void Cancel() noexcept override {
-            cancelled = true;
-            ClearAllDeadlines();
-            logical.Close(common::ErrorCode::CANCELLED);
-            // A partial serialized frame cannot be reused by another request.
-            // Relay's post-join Cancel alone must not retire a healthy session.
-            if (pending_writes != 0) session.CloseAll(common::ErrorCode::CANCELLED);
+            CancelWithReason(common::ErrorCode::CANCELLED);
         }
 
-        void Close() noexcept override { ClearAllDeadlines(); }
-        void CloseAbortive() noexcept override { ClearAllDeadlines(); }
+        void Close() noexcept override { timeouts.Stop(); }
+        void CloseAbortive() noexcept override { timeouts.Stop(); }
 
         [[nodiscard]] transport::Link AsLink() noexcept {
-            return {this, this, static_cast<transport::LogicalLinkControl*>(this)};
+            return {this, this, this};
         }
     };
 
@@ -1360,10 +1326,8 @@ AnyTlsOutboundHandler::AnyTlsOutboundHandler(std::string_view tag,
           io_context, tasks, settings_->idle_session_check_interval,
           settings_->idle_session_timeout, settings_->min_idle_sessions, tag)) {}
 
-}  // namespace proxy
-
-namespace {
-const bool kOutboundRegistered = (::app::RegisterProxy(
+void RegisterAnyTlsOutbound() {
+    ::app::RegisterProxy(
     ::common::kAnyTLS,
     [](const ::infra::OutboundSourceConfig& cfg)
         -> std::optional<::app::PreparedOutboundProxy> {
@@ -1389,5 +1353,7 @@ const bool kOutboundRegistered = (::app::RegisterProxy(
                 }>(*settings),
             .sender = std::move(next_hop.sender),
         };
-    }), true);
-}  // namespace
+    });
+}
+
+}  // namespace proxy

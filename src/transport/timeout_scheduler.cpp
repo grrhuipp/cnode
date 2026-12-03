@@ -224,22 +224,17 @@ void TimeoutScheduler::Impl::Release() noexcept {
     std::vector<TimeoutEvent*>{}.swap(heap);
 }
 
-namespace {
-thread_local net::io_context* tl_cached_context = nullptr;
-thread_local TimeoutScheduler* tl_cached_scheduler = nullptr;
-}  // namespace
-
 class TimeoutSchedulerService final : public asio::execution_context::service {
 public:
     static asio::execution_context::id id;
     explicit TimeoutSchedulerService(asio::execution_context& context)
         : asio::execution_context::service(context), scheduler_(static_cast<net::io_context&>(context)) {}
+    ~TimeoutSchedulerService() override {
+        common::ExecutionServiceCache<TimeoutSchedulerService>::Invalidate();
+    }
     TimeoutScheduler& Scheduler() noexcept { return scheduler_; }
     void ShutdownNow() noexcept {
-        if (tl_cached_scheduler == &scheduler_) {
-            tl_cached_context = nullptr;
-            tl_cached_scheduler = nullptr;
-        }
+        common::ExecutionServiceCache<TimeoutSchedulerService>::Invalidate();
         scheduler_.Release();
     }
 private:
@@ -265,11 +260,7 @@ bool TimeoutEvent::ScheduleAfter(std::chrono::milliseconds delay) {
 }
 
 TimeoutScheduler& TimeoutScheduler::ForIoContext(net::io_context& context) {
-    if (tl_cached_context == &context && tl_cached_scheduler) return *tl_cached_scheduler;
-    auto& service = asio::use_service<TimeoutSchedulerService>(context);
-    tl_cached_context = &context;
-    tl_cached_scheduler = &service.Scheduler();
-    return *tl_cached_scheduler;
+    return common::ExecutionServiceCache<TimeoutSchedulerService>::Use(context).Scheduler();
 }
 void TimeoutScheduler::ReleaseForIoContext(net::io_context& context) {
     if (asio::has_service<TimeoutSchedulerService>(context))

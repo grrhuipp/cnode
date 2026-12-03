@@ -1,4 +1,4 @@
-#include "proxy/shadowsocks/ss_salt_pool.hpp"
+#include "ss_salt_pool.hpp"
 #include "app/group_coordinator.hpp"
 
 #include <algorithm>

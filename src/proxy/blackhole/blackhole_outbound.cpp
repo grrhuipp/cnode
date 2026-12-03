@@ -34,28 +34,25 @@ BlackholeOutbound::BlackholeOutbound(const infra::BlackholeSettings& settings)
     , http_response_(settings.http_response) {}
 
 
-}  // namespace proxy
+void RegisterBlackholeOutbound() {
+    ::app::RegisterProxy(
+        ::common::kBlackhole,
+        [](const ::infra::OutboundSourceConfig& cfg)
+            -> std::optional<::app::PreparedOutboundProxy> {
+            const auto* settings = std::get_if<::infra::BlackholeSettings>(&cfg.settings);
+            if (!settings) return std::nullopt;
+            return ::app::PreparedOutboundProxy{
+                .create = ::app::MakePreparedOutboundCreator<
+                    ::infra::BlackholeSettings,
+                    +[](std::string_view /*tag*/,
+                        std::shared_ptr<const ::infra::BlackholeSettings> s,
+                        ::net::io_context& /*io_context*/,
+                        ::common::AwaitableTaskGroup& /*tasks*/) -> std::unique_ptr<::proxy::Outbound> {
+                        return std::make_unique<::proxy::BlackholeOutbound>(*s);
+                    }>(*settings),
+                .sender = {},
+            };
+        });
+}
 
-// ============================================================================
-// 自注册（静态初始化，Xray init() 设计）
-// ============================================================================
-namespace {
-const bool kBlackholeRegistered = (::app::RegisterProxy(
-    ::common::kBlackhole,
-    [](const ::infra::OutboundSourceConfig& cfg)
-        -> std::optional<::app::PreparedOutboundProxy> {
-        const auto* settings = std::get_if<::infra::BlackholeSettings>(&cfg.settings);
-        if (!settings) return std::nullopt;
-        return ::app::PreparedOutboundProxy{
-            .create = ::app::MakePreparedOutboundCreator<
-                ::infra::BlackholeSettings,
-                +[](std::string_view /*tag*/,
-                    std::shared_ptr<const ::infra::BlackholeSettings> s,
-                    ::net::io_context& /*io_context*/,
-                    ::common::AwaitableTaskGroup& /*tasks*/) -> std::unique_ptr<::proxy::Outbound> {
-                    return std::make_unique<::proxy::BlackholeOutbound>(*s);
-                }>(*settings),
-            .sender = {},
-        };
-    }), true);
-}  // namespace
+}  // namespace proxy

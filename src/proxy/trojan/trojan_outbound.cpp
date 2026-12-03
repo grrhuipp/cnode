@@ -1,8 +1,8 @@
 #include "common/scoped_cleanse.hpp"
 #include "proxy/outbound.hpp"
-#include "proxy/trojan/trojan_codec.hpp"
-#include "proxy/handshake_errors.hpp"
-#include "proxy/outbound_stream_endpoint.hpp"
+#include "trojan_codec.hpp"
+#include "../handshake_errors.hpp"
+#include "../outbound_stream_endpoint.hpp"
 #include "app/outbound_handler.hpp"
 #include "infra/config_types.hpp"
 #include "transport/link.hpp"
@@ -124,11 +124,8 @@ TrojanOutboundHandler::TrojanOutboundHandler(
     , config_(std::move(config)) {}
 
 
-// ============================================================================
-// 自注册（静态初始化，Xray init() 设计）
-// ============================================================================
-namespace {
-const bool kTrojanRegistered = (::app::RegisterProxy(
+void RegisterTrojanOutbound() {
+    ::app::RegisterProxy(
     ::common::kTrojan,
     [](const ::infra::OutboundSourceConfig& cfg)
         -> std::optional<::app::PreparedOutboundProxy> {
@@ -157,7 +154,7 @@ const bool kTrojanRegistered = (::app::RegisterProxy(
                     ::proxy::HashTrojanPassword(settings->password))),
             .sender = std::move(next_hop.sender),
         };
-    }), true);
-}  // namespace
+    });
+}
 
 }  // namespace proxy

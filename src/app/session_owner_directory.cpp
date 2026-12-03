@@ -1,8 +1,8 @@
 #include "app/session_owner_directory.hpp"
 
 #include "common/allocator.hpp"
+#include "common/hash.hpp"
 
-#include <cstring>
 #include <unordered_map>
 #include <utility>
 
@@ -10,11 +10,8 @@ namespace app {
 namespace {
 
 struct SessionOwnerKeyHash {
-    // Keys are digests: any eight of their bytes are uniformly distributed.
     [[nodiscard]] size_t operator()(const SessionOwnerKey& key) const noexcept {
-        size_t hash;
-        std::memcpy(&hash, key.data(), sizeof(hash));
-        return hash;
+        return static_cast<size_t>(common::ProcessSipHash24(key));
     }
 };
 

@@ -28,14 +28,18 @@ struct RelayConfig {
 
 inline constexpr auto kRelayCloseGraceTimeout = std::chrono::seconds(1);
 
-// Applies steady-state relay timeouts to an outbound link's control plane and
+// Applies steady-state relay timeouts to a link's control plane and
 // clears any remaining handshake phase deadline.
 void PrepareOutboundLinkControl(
-    const transport::LinkControl& control,
+    transport::LinkControl* control,
     const RelayConfig& config) noexcept;
 
+void ClearLinkPhaseDeadline(transport::LinkControl* control) noexcept;
+[[nodiscard]] bool ConsumeLinkTimeout(transport::LinkControl* control) noexcept;
+void CloseLinkAbortive(transport::LinkControl* control) noexcept;
+
 // Symmetric bidirectional relay between two transport::Link endpoints.
-// Either side may omit control (std::monostate) for split/logical inputs;
+// Either side may omit control (nullptr) for split/logical inputs;
 // cancellation sources and close grace timers still cover both directions.
 net::awaitable<common::RelayResult> DoRelayLink(
     net::io_context& io_context,

@@ -1,12 +1,11 @@
 #include "common/ascii.hpp"
-#include "proxy/handshake_errors.hpp"
-#include "proxy/mux/mux_server.hpp"
+#include "../handshake_errors.hpp"
+#include "../mux/mux_server.hpp"
 #include "common/scoped_cleanse.hpp"
-#include "proxy/inbound_admission.hpp"
-#include "proxy/mux/mux_server.hpp"
+#include "../inbound_process.hpp"
 #include "proxy/inbound.hpp"
-#include "proxy/vless/vless_codec.hpp"
-#include "proxy/vless/vless_encryption.hpp"
+#include "vless_codec.hpp"
+#include "vless_encryption.hpp"
 #include "app/inbound_handler.hpp"
 #include "app/user_store.hpp"
 #include "common/const_buffer_span.hpp"
@@ -31,7 +30,7 @@
 
 namespace {
 
-using proxy::BufferedStreamReader;
+using transport::BufferedStreamReader;
 
 // Coalesces the fixed response header into the first downstream write.
 class VlessResponseHeaderWriter final : public transport::MultiBufferWriter {
@@ -108,7 +107,7 @@ private:
 
 
 net::awaitable<tl::expected<::proxy::VlessRequestHeader, common::ErrorCode>>
-ReadVlessRequestHeader(proxy::BufferedStreamReader& active_reader,
+ReadVlessRequestHeader(transport::BufferedStreamReader& active_reader,
                        transport::AsyncStream& stream,
                        common::Context& ctx) {
     const auto& client_ip = ctx.inbound.source_ip;
@@ -156,16 +155,16 @@ ReadVlessRequestHeader(proxy::BufferedStreamReader& active_reader,
             required = decoded.required;
             continue;
         case VlessRequestDecodeStatus::InvalidVersion:
-            proxy::LogInboundRequestRejected(ctx, "invalid protocol version");
+            app::LogInboundRequestRejected(ctx, "invalid protocol version");
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_INVALID_VERSION);
         case VlessRequestDecodeStatus::InvalidAddress:
-            proxy::LogInboundRequestRejected(ctx, "invalid target address");
+            app::LogInboundRequestRejected(ctx, "invalid target address");
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_INVALID_ADDRESS);
         case VlessRequestDecodeStatus::InvalidCommand:
         case VlessRequestDecodeStatus::InvalidAddons:
             break;
         }
-        proxy::LogInboundRequestRejected(ctx, "invalid request header");
+        app::LogInboundRequestRejected(ctx, "invalid request header");
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
 }
@@ -204,9 +203,9 @@ struct VlessInboundSession {
         OPENSSL_cleanse(request_uuid.data(), request_uuid.size());
     }
 
-    net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
+    net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
     Authenticate(transport::AsyncStream& stream,
-                 proxy::InboundAuthentication authentication,
+                 app::InboundAuthentication authentication,
                  proxy::InboundContext& context) {
         auto& ctx = context.session;
         const auto& environment = context.admission;
@@ -236,7 +235,7 @@ struct VlessInboundSession {
                     if (truncated) {
                         LOG_CONN_WARN(ctx, "{} from {}:{}", reason, client_ip, ctx.inbound.source_port);
                     } else {
-                        proxy::LogInboundRequestRejected(ctx, reason);
+                        app::LogInboundRequestRejected(ctx, reason);
                     }
                     co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
                 }
@@ -258,7 +257,7 @@ struct VlessInboundSession {
                                   client_ip, ctx.inbound.source_port,
                                   classified == common::ErrorCode::TIMEOUT ? "timeout" : "transport error");
                 } else if (classified != common::ErrorCode::RESOURCE_EXHAUSTED) {
-                    proxy::LogInboundRequestRejected(ctx, "encryption handshake exception");
+                    app::LogInboundRequestRejected(ctx, "encryption handshake exception");
                 }
                 co_return tl::unexpected(classified);
             }
@@ -287,7 +286,7 @@ struct VlessInboundSession {
         // Publish identity and target before validating flow/transport so those
         // request rejections retain the authenticated access-log metadata.
         auto bound = std::move(authentication).Bind(user_info->profile,
-            proxy::InboundRequestTarget{
+            app::InboundRequestTarget{
                 network, std::move(request.target), std::move(request.forwarded)});
         if constexpr (Encrypted) {
             if (resumed_identity &&
@@ -381,8 +380,8 @@ struct VlessInboundSession {
                 const auto datagram = common::InspectUdpDatagram(packet);
                 if (!datagram.Valid() || !datagram.target || !datagram.target->IsValid())
                     co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-                BindInboundRequestTarget(context.session,
-                    InboundRequestTarget{common::Network::UDP, *datagram.target});
+                app::BindInboundRequestTarget(context.session,
+                    app::InboundRequestTarget{common::Network::UDP, *datagram.target});
                 first_datagram = common::InitialPayload(std::move(packet));
             }
             link = transport::Link{&*udp_endpoint, &*udp_endpoint};
@@ -394,7 +393,7 @@ struct VlessInboundSession {
     }
 
     const std::shared_ptr<const ::proxy::VlessEncryptionConfig>& decryption;
-    std::optional<proxy::BufferedStreamReader> protocol_reader;
+    std::optional<transport::BufferedStreamReader> protocol_reader;
     VlessEncryptionState<Encrypted> encryption;
     std::optional<VlessResponseHeaderWriter> response_writer;
     ::proxy::VisionTrafficState vision_traffic;
@@ -456,7 +455,10 @@ BuildPreparedVlessUser(const ::infra::InboundUserSpec& spec) {
     return info;
 }
 
-const bool kVlessInboundRegistered = [] {
+}  // namespace
+
+namespace proxy {
+void RegisterVlessInbound() {
     ::app::ProxyRegistration reg;
     reg.user_protocol = ::app::UserProtocol::Vless;
 
@@ -521,6 +523,5 @@ const bool kVlessInboundRegistered = [] {
 
     ::app::RegisterProxy(
         ::common::kVless, std::move(reg));
-    return true;
-}();
-}  // namespace
+}
+}  // namespace proxy

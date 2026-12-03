@@ -1,7 +1,5 @@
-#include "app/udp_session_relay.hpp"
-#include "app/worker_extension.hpp"
-
-#include "app/udp_ingress.hpp"
+#include "udp_session_relay.hpp"
+#include "udp_ingress.hpp"
 
 #include <algorithm>
 #include <new>
@@ -151,18 +149,12 @@ void UdpSessionRelay::Receive(size_t from, UdpRelayMessage& message) noexcept {
     }
 }
 
-namespace {
-const bool kUdpSessionRelayExtensionRegistered = [] {
-    RegisterWorkerExtension(WorkerExtension{
-        .install_mesh = [](std::span<net::io_context*> contexts) {
-            common::InstallWorkerMesh<UdpSessionRelay>(contexts);
-        },
-        .stop_mesh = [](net::io_context& io) noexcept {
-            common::StopWorkerMesh<UdpSessionRelay>(io);
-        },
-    });
-    return true;
-}();
-}  // namespace
+void InstallUdpSessionRelayMesh(std::span<net::io_context*> contexts) {
+    common::InstallWorkerMesh<UdpSessionRelay>(contexts);
+}
+
+void StopUdpSessionRelayMesh(net::io_context& io_context) noexcept {
+    common::StopWorkerMesh<UdpSessionRelay>(io_context);
+}
 
 }  // namespace app

@@ -1,6 +1,6 @@
-#include "proxy/uot/uot.hpp"
-#include "proxy/udp_datagram_frame.hpp"
-#include "proxy/buffered_stream_reader.hpp"
+#include "uot.hpp"
+#include "../udp_datagram_frame.hpp"
+#include "transport/buffered_stream_reader.hpp"
 #include "common/byte_reader.hpp"
 #include "common/address_codec.hpp"
 
@@ -42,7 +42,7 @@ net::awaitable<tl::expected<PreparedRequest, common::ErrorCode>> ReadV2Request(
     transport::MultiBufferReader& reader,
     common::MultiBuffer pending) {
     if (pending.byte_size() < 1 &&
-        !co_await BufferedStreamReader::EnsureBufferedFrom(
+        !co_await transport::BufferedStreamReader::EnsureBufferedFrom(
             reader, pending, 1, common::kPacketStreamPendingLimit)) {
         co_return tl::unexpected(common::ErrorCode::SOCKET_EOF);
     }
@@ -245,33 +245,33 @@ bool UotPacketReader::TryPopDatagram(common::MultiBuffer& out) {
 }
 
 net::awaitable<common::MultiBuffer> UotPacketReader::ReadMultiBuffer() {
-    if (failed_) {
-        ThrowDecodeFailure();
-    }
-    for (;;) {
-        common::MultiBuffer packet;
-        if (TryPopDatagram(packet)) {
-            co_return packet;
-        }
-        pending_.ReleaseIfIdle();
-        auto incoming = co_await reader_.ReadMultiBuffer();
-        const bool received = incoming.byte_size() != 0;
-        if (received && !common::AppendPacketStreamInput(pending_, std::move(incoming))) {
-            failed_ = true;
-            pending_.clear();
-            throw IoSystemError(io_error::message_size, "stream pending buffer exceeded");
-        }
-        if ((co_await net::this_coro::cancellation_state).cancelled() !=
-            net::cancellation_type::none) {
-            throw IoSystemError(io_error::operation_aborted);
-        }
-        if (!received) {
+    return ReadFramedUdpDatagram(
+        reader_,
+        [this]() -> bool {
+            if (failed_) {
+                ThrowDecodeFailure();
+            }
+            return false;
+        },
+        [this](common::MultiBuffer& packet) {
+            if (TryPopDatagram(packet)) {
+                return true;
+            }
+            pending_.ReleaseIfIdle();
+            return false;
+        },
+        [this](common::MultiBuffer incoming) {
+            if (!common::AppendPacketStreamInput(pending_, std::move(incoming))) {
+                failed_ = true;
+                pending_.clear();
+                throw IoSystemError(io_error::message_size, "stream pending buffer exceeded");
+            }
+        },
+        [this]() {
             if (header_decoded_ || pending_.byte_size() != 0) {
                 Fail();
             }
-            co_return common::MultiBuffer{};
-        }
-    }
+        });
 }
 
 UotPacketWriter::UotPacketWriter(transport::MultiBufferWriter& writer,
@@ -284,20 +284,18 @@ UotPacketWriter::UotPacketWriter(transport::MultiBufferWriter& writer,
 net::awaitable<void> UotPacketWriter::WriteMultiBuffer(common::MultiBuffer mb) {
     // Connect mode frames carry no address: the response is bound to the
     // session destination whatever endpoint the datagram reports.
-    const auto datagram = RequireUdpDatagram(mb, nullptr);
-    if (!datagram) {
-        co_return;
-    }
-    if (is_connect_ && !destination_.IsValid()) {
-        throw transport::LinkError(common::ErrorCode::PROTOCOL_INVALID_ADDRESS);
-    }
-    PacketHeader header{};
-    const size_t header_size = EncodePacketHeader(
-        is_connect_, is_connect_ ? destination_ : *datagram->target,
-        static_cast<uint16_t>(datagram->payload_size), header);
-    const auto framed = BuildFramedDatagram(
-        std::span<const uint8_t>(header.data(), header_size), mb);
-    co_await writer_.WriteBuffers(framed.Span());
+    return WriteFramedUdpDatagram<common::kMaxBaseEncodedAddressSize + 2>(
+        writer_,
+        std::move(mb),
+        nullptr,
+        [this](const common::TargetAddress& target, size_t payload_size, PacketHeader& header) {
+            if (is_connect_ && !destination_.IsValid()) {
+                throw transport::LinkError(common::ErrorCode::PROTOCOL_INVALID_ADDRESS);
+            }
+            return EncodePacketHeader(
+                is_connect_, is_connect_ ? destination_ : target,
+                static_cast<uint16_t>(payload_size), header);
+        });
 }
 
 net::awaitable<void> UotPacketWriter::WriteBuffers(
@@ -305,13 +303,13 @@ net::awaitable<void> UotPacketWriter::WriteBuffers(
     if (!destination_.IsValid()) {
         throw transport::LinkError(common::ErrorCode::PROTOCOL_INVALID_ADDRESS);
     }
-    const size_t payload_size = RequireUdpPayloadSize(buffers);
-    PacketHeader header{};
-    const size_t header_size = EncodePacketHeader(
-        is_connect_, destination_, static_cast<uint16_t>(payload_size), header);
-    const auto framed = BuildFramedDatagram(
-        std::span<const uint8_t>(header.data(), header_size), buffers);
-    co_await writer_.WriteBuffers(framed.Span());
+    return WriteFramedUdpDatagram<common::kMaxBaseEncodedAddressSize + 2>(
+        writer_,
+        buffers,
+        [this](size_t payload_size, PacketHeader& header) {
+            return EncodePacketHeader(
+                is_connect_, destination_, static_cast<uint16_t>(payload_size), header);
+        });
 }
 
 net::awaitable<void> UotPacketWriter::AsyncShutdownWrite() {

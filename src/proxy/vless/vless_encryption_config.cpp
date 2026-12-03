@@ -1,5 +1,5 @@
 #include "proxy/vless_config.hpp"
-#include "proxy/vless/vless_encryption.hpp"
+#include "vless_encryption.hpp"
 #include "common/ascii.hpp"
 #include "common/binary_text_codec.hpp"
 #include "common/scoped_cleanse.hpp"

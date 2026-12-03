@@ -1,12 +1,13 @@
-#include "transport/reality_tls.hpp"
-#include "transport/tls_context.hpp"
+#include "reality_tls.hpp"
+#include "tls_context.hpp"
 #include "transport/tls_stream.hpp"
 #include "transport/stream_settings.hpp"
-#include "transport/tls_server_name.hpp"
+#include "common/aead.hpp"
 #include "common/ascii.hpp"
 #include "common/binary_text_codec.hpp"
 #include "common/byte_reader.hpp"
 #include "common/scoped_cleanse.hpp"
+#include "common/tls_server_name.hpp"
 #include "infra/log.hpp"
 #include <openssl/aead.h>
 #include <openssl/asn1.h>
@@ -339,27 +340,6 @@ void WriteFramedClientHello(const SSL_CLIENT_HELLO& hello,
     return auth_key;
 }
 
-template <typename Op>
-[[nodiscard]] bool WithRealitySessionIdAead(
-    std::span<const uint8_t, 32> auth_key, Op&& op) noexcept {
-    EVP_AEAD_CTX aead;
-    EVP_AEAD_CTX_zero(&aead);
-    struct CleanseAead {
-        EVP_AEAD_CTX& ctx;
-        ~CleanseAead() noexcept {
-            EVP_AEAD_CTX_cleanup(&ctx);
-            OPENSSL_cleanse(&ctx, sizeof(ctx));
-        }
-    } cleanse_aead{aead};
-    return EVP_AEAD_CTX_init(&aead,
-                             EVP_aead_aes_256_gcm(),
-                             auth_key.data(),
-                             auth_key.size(),
-                             EVP_AEAD_DEFAULT_TAG_LENGTH,
-                             nullptr) == 1 &&
-           op(aead);
-}
-
 [[nodiscard]] std::optional<std::array<uint8_t, kRealityPlainAuthSize>>
 OpenRealitySessionId(
     std::span<const uint8_t, 32> auth_key,
@@ -369,19 +349,14 @@ OpenRealitySessionId(
     std::array<uint8_t, kRealityPlainAuthSize> plain{};
     const common::ScopedCleanse wipe_plain{plain};
     size_t plain_len = 0;
-    if (!WithRealitySessionIdAead(auth_key, [&](EVP_AEAD_CTX& aead) noexcept {
-            return EVP_AEAD_CTX_open(&aead,
-                                     plain.data(),
-                                     &plain_len,
-                                     plain.size(),
-                                     nonce.data(),
-                                     nonce.size(),
-                                     ciphertext.data(),
-                                     ciphertext.size(),
-                                     aad.data(),
-                                     aad.size()) == 1 &&
-                   plain_len == plain.size();
-        })) {
+    if (!common::OpenOneShotAead(EVP_aead_aes_256_gcm(),
+                                 auth_key,
+                                 nonce,
+                                 ciphertext,
+                                 aad,
+                                 plain,
+                                 plain_len) ||
+        plain_len != plain.size()) {
         return std::nullopt;
     }
     return plain;
@@ -394,20 +369,12 @@ SealRealitySessionId(
     std::span<const uint8_t, kRealityPlainAuthSize> plain,
     std::span<const uint8_t> aad) noexcept {
     std::array<uint8_t, kRealitySessionIdSize> out{};
-    size_t out_len = 0;
-    if (!WithRealitySessionIdAead(auth_key, [&](EVP_AEAD_CTX& aead) noexcept {
-            return EVP_AEAD_CTX_seal(&aead,
-                                     out.data(),
-                                     &out_len,
-                                     out.size(),
-                                     nonce.data(),
-                                     nonce.size(),
-                                     plain.data(),
-                                     plain.size(),
-                                     aad.data(),
-                                     aad.size()) == 1 &&
-                   out_len == out.size();
-        })) {
+    if (!common::SealOneShotAead(EVP_aead_aes_256_gcm(),
+                                 auth_key,
+                                 nonce,
+                                 plain,
+                                 aad,
+                                 out)) {
         return std::nullopt;
     }
     return out;
@@ -923,7 +890,7 @@ struct RealityClientHelloExtensions {
             if (parsed.server_name) {
                 return std::nullopt;
             }
-            auto parsed_sni = ParseTlsServerNameExtension(ext_data);
+            auto parsed_sni = common::ParseTlsServerNameExtension(ext_data);
             if (!parsed_sni) {
                 return std::nullopt;
             }

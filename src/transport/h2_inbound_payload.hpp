@@ -1,6 +1,6 @@
 #pragma once
 
-#include "transport/h2_frame.hpp"
+#include "h2_frame.hpp"
 namespace transport {
 
 // 两端只提供帧队列与会话预算操作；codec 分派、Hunk 解码和读取语义只有此一份。

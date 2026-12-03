@@ -1,5 +1,5 @@
 #include "app/rate_limiter.hpp"
-#include "app/connection_limiter_core.hpp"
+#include "connection_limiter_core.hpp"
 
 #include <stdexcept>
 #include <utility>

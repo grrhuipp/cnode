@@ -1,10 +1,10 @@
-#include "proxy/outbound_endpoint_base.hpp"
+#include "../outbound_endpoint_base.hpp"
 #include <openssl/mem.h>
 #include "proxy/outbound.hpp"
-#include "proxy/vmess/body.hpp"
-#include "proxy/vmess/vmess_crypto.hpp"
-#include "proxy/handshake_errors.hpp"
-#include "proxy/outbound_stream_endpoint.hpp"
+#include "body.hpp"
+#include "vmess_crypto.hpp"
+#include "../handshake_errors.hpp"
+#include "../outbound_stream_endpoint.hpp"
 #include "app/outbound_handler.hpp"
 #include "infra/log.hpp"
 #include "infra/config_types.hpp"
@@ -164,11 +164,8 @@ VmessOutboundHandler::VmessOutboundHandler(std::shared_ptr<const VmessPreparedSe
     : Outbound(std::in_place_type<VmessOutboundHandler>)
     , prepared_(std::move(prepared)) {}
 
-// ============================================================================
-// 自注册（静态初始化，Xray init() 设计）
-// ============================================================================
-namespace {
-const bool kVMessRegistered = (::app::RegisterProxy(
+void RegisterVmessOutbound() {
+    ::app::RegisterProxy(
     ::common::kVmess,
     [](const ::infra::OutboundSourceConfig& cfg)
         -> std::optional<::app::PreparedOutboundProxy> {
@@ -196,7 +193,7 @@ const bool kVMessRegistered = (::app::RegisterProxy(
                     ::proxy::ExpandAuthIDEncryptKey(user.auth_key)}),
             .sender = std::move(next_hop.sender),
         };
-    }), true);
-}  // namespace
+    });
+}
 
 }  // namespace proxy

@@ -4,6 +4,7 @@
 #include "app/user_store.hpp"
 #include "common/asio_types.hpp"
 #include "transport/inbound_listen.hpp"
+#include "transport/quic_listener.hpp"
 #include <cstdint>
 #include <atomic>
 #include <chrono>
@@ -72,13 +73,15 @@ struct PreparedInbound {
 // All candidate resources are ready before the controller releases this gate.
 // Workers only read it while transitioning; after finalization their local
 // published resources are the sole steady-state read path.
-class Publication final {
+class Publication final : public transport::QuicPublicationGate {
 public:
-    [[nodiscard]] bool Committed() const noexcept {
+    [[nodiscard]] bool Committed() const noexcept override {
         return committed_.load(std::memory_order_acquire);
     }
     // Read only after an acquire observation of Committed().
-    [[nodiscard]] auto RetirementDeadline() const noexcept { return retirement_deadline_; }
+    [[nodiscard]] std::chrono::steady_clock::time_point RetirementDeadline() const noexcept override {
+        return retirement_deadline_;
+    }
     void Commit(UserStore::PublishedSnapshot users = {}) noexcept {
         if (users) UserStore::CommitSnapshot(std::move(users));
         retirement_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);

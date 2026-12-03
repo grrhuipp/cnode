@@ -18,7 +18,7 @@ TEST_F(ShadowsocksIdentity, EveryGroupAndHintAuthenticatesItsOwnUser) {
         for (size_t groups : {0u, 1u, 4u}) {
             auto users = Users(19, cipher, groups);
             Install(users);
-            size_t hint = std::numeric_limits<size_t>::max();
+            proxy::SsMatchedUserHint hint;
             for (size_t index : {0u, 18u, 9u, 18u, 0u}) {
                 Wire wire;
                 Prepare(io, wire, users[index], cipher);
@@ -27,9 +27,10 @@ TEST_F(ShadowsocksIdentity, EveryGroupAndHintAuthenticatesItsOwnUser) {
                 EXPECT_EQ(result->user->profile.user_id, users[index].profile.user_id);
                 EXPECT_EQ(result->target.port, 443);
                 const auto view = UserStore::ShadowsocksUsers(kTag);
-                ASSERT_LT(hint, view.size());
-                EXPECT_EQ(view[hint].profile.user_id, users[index].profile.user_id);
-                if (groups == 0) EXPECT_EQ(hint, index);
+                EXPECT_EQ(hint.snapshot, view.users.get());
+                ASSERT_LT(hint.index, view.size());
+                EXPECT_EQ(view[hint.index].profile.user_id, users[index].profile.user_id);
+                if (groups == 0) EXPECT_EQ(hint.index, index);
                 auto hinted = Authenticate(io, wire, cipher, hint);
                 ASSERT_TRUE(hinted);
                 EXPECT_EQ(hinted->user->profile.user_id, users[index].profile.user_id);
@@ -47,15 +48,16 @@ TEST_F(ShadowsocksIdentity, HashCollisionStillRequiresFixedHeaderAuthentication)
     Install(users);
     Wire wire;
     Prepare(io, wire, users[4], cipher);
+    const auto view = UserStore::ShadowsocksUsers(kTag);
     for (size_t hint = 0; hint < users.size(); ++hint) {
-        size_t current_hint = hint;
+        proxy::SsMatchedUserHint current_hint{view.users.get(), hint};
         auto result = Authenticate(io, wire, cipher, current_hint);
         ASSERT_TRUE(result);
         EXPECT_EQ(result->user->profile.user_id, users[4].profile.user_id);
     }
     users.erase(users.begin() + 4);
     Install(users);
-    size_t hint = 0;
+    proxy::SsMatchedUserHint hint;
     auto rejected = Authenticate(io, wire, cipher, hint);
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error(), common::ErrorCode::PROTOCOL_AUTH_FAILED);
@@ -72,11 +74,11 @@ TEST_F(ShadowsocksIdentity, LastGroupHintMissAndCollisionPreserveAuthentication)
     // Include hints in other groups, colliding candidates in the final group,
     // the authenticated user itself, and the absent-hint path.
     for (size_t initial_hint = 0; initial_hint <= view.size(); ++initial_hint) {
-        size_t hint = initial_hint;
+        proxy::SsMatchedUserHint hint{view.users.get(), initial_hint};
         auto result = Authenticate(io, wire, cipher, hint);
         ASSERT_TRUE(result);
         EXPECT_EQ(result->user->profile.user_id, users[11].profile.user_id);
-        EXPECT_EQ(view[hint].profile.user_id, users[11].profile.user_id);
+        EXPECT_EQ(view[hint.index].profile.user_id, users[11].profile.user_id);
         auto repeated = Authenticate(io, wire, cipher, hint);
         ASSERT_TRUE(repeated);
         EXPECT_EQ(repeated->user->profile.user_id, users[11].profile.user_id);
@@ -89,15 +91,21 @@ TEST_F(ShadowsocksIdentity, SnapshotReplacementRetainsOldOwnershipNotOldHints) {
     Install(users);
     Wire wire;
     Prepare(io, wire, users[16], cipher);
-    size_t hint = 0;
+    proxy::SsMatchedUserHint hint;
     auto old = Authenticate(io, wire, cipher, hint);
     ASSERT_TRUE(old);
     const auto old_view = UserStore::ShadowsocksUsers(kTag);
+    EXPECT_EQ(hint.snapshot, old_view.users.get());
     auto replacement = PreparedShadowsocksUsers{users[16], users[0]};
     replacement[0].profile.user_id = 701;
     Install(replacement);
+    const auto new_view = UserStore::ShadowsocksUsers(kTag);
+    EXPECT_EQ(hint.IndexFor(new_view), new_view.size());
     auto current = Authenticate(io, wire, cipher, hint);
     ASSERT_TRUE(current);
+    EXPECT_EQ(hint.snapshot, new_view.users.get());
+    ASSERT_LT(hint.index, new_view.size());
+    EXPECT_EQ(new_view[hint.index].profile.user_id, 701);
     EXPECT_EQ(current->user->profile.user_id, 701);
     EXPECT_EQ(old->user->profile.user_id, 17);
     EXPECT_EQ(old_view.size(), 17u);
@@ -114,11 +122,12 @@ TEST_F(ShadowsocksIdentity, InvalidCredentialCannotBorrowAnotherUsersIdentity) {
     Prepare(io, wire, client, cipher);
     users[2].derived_key.size = 0;
     Install(users);
-    size_t hint = 2;
+    proxy::SsMatchedUserHint hint{UserStore::ShadowsocksUsers(kTag).users.get(), 2};
     EXPECT_FALSE(Authenticate(io, wire, cipher, hint));
     users = Users(5, cipher, 2);
     users[2].identity_key.bytes[0] ^= 0x40;
     Install(users);
+    hint = {UserStore::ShadowsocksUsers(kTag).users.get(), 2};
     EXPECT_FALSE(Authenticate(io, wire, cipher, hint));
 }
 

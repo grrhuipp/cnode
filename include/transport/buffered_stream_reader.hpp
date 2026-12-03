@@ -11,17 +11,17 @@
 #include <span>
 #include <utility>
 
-namespace proxy {
+namespace transport {
 
 // 带 pending 缓冲的精确读取器：握手与记录层按字节数精确消费底层
 // MultiBufferReader，多读到的字节留在 pending，之后经 ReadMultiBuffer 原样交出。
 // 进度可由调用方持有，取消后续读不丢失已到达的字节。
-class BufferedStreamReader final : public transport::MultiBufferReader {
+class BufferedStreamReader final : public MultiBufferReader {
 public:
     common::CancellationSource& Cancellation() noexcept override { return src_.Cancellation(); }
-    transport::EofAction ReadEofAction() const noexcept override { return src_.ReadEofAction(); }
+    EofAction ReadEofAction() const noexcept override { return src_.ReadEofAction(); }
     [[nodiscard]] bool EnableRawRead() noexcept override { return src_.EnableRawRead(); }
-    explicit BufferedStreamReader(transport::MultiBufferReader& src) noexcept : src_(src) {}
+    explicit BufferedStreamReader(MultiBufferReader& src) noexcept : src_(src) {}
 
     [[nodiscard]] bool ReadBuffered(uint8_t* data, size_t len, size_t& done) noexcept {
         return ReadBufferedFrom(pending_, data, len, done);
@@ -49,13 +49,13 @@ public:
         return ReadExactFrom(src_, pending_, data, len, progress);
     }
     static net::awaitable<bool> ReadExactFrom(
-        transport::MultiBufferReader& src, common::MultiBuffer& pending,
+        MultiBufferReader& src, common::MultiBuffer& pending,
         uint8_t* data, size_t len, size_t* progress = nullptr) {
         return ReadPendingFrom(src, pending, data, len, progress, true, SIZE_MAX);
     }
     // UoT 等按地址/长度头分段窥读时保留缓冲所有权，不复制已收到的帧。
     static net::awaitable<bool> EnsureBufferedFrom(
-        transport::MultiBufferReader& src, common::MultiBuffer& pending, size_t required,
+        MultiBufferReader& src, common::MultiBuffer& pending, size_t required,
         size_t maximum = SIZE_MAX) {
         return ReadPendingFrom(src, pending, nullptr, required, nullptr, false, maximum);
     }
@@ -85,7 +85,7 @@ public:
 private:
     // 精确消费与只缓冲两种读取共用这一处 I/O、追加和取消处理。
     static net::awaitable<bool> ReadPendingFrom(
-        transport::MultiBufferReader& src, common::MultiBuffer& pending,
+        MultiBufferReader& src, common::MultiBuffer& pending,
         uint8_t* data, size_t len, size_t* progress, bool consume, size_t maximum) {
         size_t local_done = 0;
         size_t& done = progress ? *progress : local_done;
@@ -106,8 +106,8 @@ private:
         co_return true;
     }
     net::awaitable<common::MultiBuffer> TakePending() { co_return std::move(pending_); }
-    transport::MultiBufferReader& src_;
+    MultiBufferReader& src_;
     common::MultiBuffer pending_;
 };
 
-}  // namespace proxy
+}  // namespace transport

@@ -398,7 +398,7 @@ UserStore::PublishedSnapshot UserStore::PrepareUsers(
         if (std::visit([](const auto& entries) { return entries.empty(); }, users)) {
             VisitProtocol(editor, UserProtocolOf(users), [tag](auto& index) { index.Set(tag, {}); });
         } else if (const auto* vmess = std::get_if<PreparedVmessUsers>(&users)) {
-            editor.vmess.Set(tag, BuildVmessUsers(*vmess));
+            editor.vmess.Set(tag, BuildVmessUsers(*vmess), NextCredentialRevision());
         } else if (const auto* vless = std::get_if<PreparedVlessUsers>(&users)) {
             editor.vless.Set(tag, BuildKeyedUsers<VlessUserMap, &PreparedVlessUser::uuid_bytes>(
                 *vless, "VLESS", ProjectVless), NextCredentialRevision());
@@ -428,7 +428,7 @@ UserStore::VmessUsersView UserStore::VmessUsers(std::string_view tag) {
     if (!view || !view->snapshot) return {};
     const auto* entry = view->snapshot->vmess.Find(tag);
     return {entry ? std::shared_ptr<const VmessUserMap>(view, entry->users.get()) : nullptr,
-            view->revision};
+            entry ? entry->revision : 0};
 }
 
 std::shared_ptr<const UserStore::VlessCredential>

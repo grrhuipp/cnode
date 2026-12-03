@@ -10,11 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <utility>
 #include <unordered_map>
+#include <utility>
 
-// 带 TTL 与容量上限的密钥化过期表：防重放会话键（VMess）与 0-RTT 票据（VLESS）共用。
-namespace proxy {
+// 带 TTL 与容量上限的密钥化过期表：防重放会话键（VMess）、SS2022 Salt 与 0-RTT 票据（VLESS）共用。
+namespace common {
 
 // 对端可控的定长键按进程随机种子做 SipHash，防止哈希洪泛。
 struct SecretKeyedHash {
@@ -80,7 +80,7 @@ public:
     template <typename OnErase = IgnoreErasedEntry>
     void Prune(TimePoint now, OnErase&& on_erase = {}) {
         while (first_ && first_->expires_at <= now) EvictOldest(on_erase);
-        common::MaybeShrinkHashContainer(entries_);
+        MaybeShrinkHashContainer(entries_);
     }
 
     template <typename OnErase = IgnoreErasedEntry>
@@ -94,7 +94,7 @@ public:
     Entry* Insert(const Key& key, TimePoint expires_at, Value value, OnErase&& on_erase = {}) {
         if (capacity_ == 0 || entries_.find(key) != entries_.end()) return nullptr;
         while (entries_.size() >= capacity_) EvictOldest(on_erase);
-        common::CheckTestAllocationFault();
+        CheckTestAllocationFault();
         auto [it, inserted] = entries_.try_emplace(key, Entry{expires_at, std::move(value)});
         if (!inserted) return nullptr;
         it->second.key = &it->first;
@@ -138,4 +138,5 @@ private:
     Entry* first_ = nullptr;
     Entry* last_ = nullptr;
 };
-}  // namespace proxy
+
+}  // namespace common

@@ -87,7 +87,6 @@ public:
     void ShutdownWrite() override {}
     void Cancel() noexcept override {}
     void Close() override {}
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return true; }
 
 private:

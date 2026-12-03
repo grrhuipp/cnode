@@ -141,12 +141,29 @@ public:
         , framer_(packet_addr)
         , packet_addr_(packet_addr) {}
 
+    VlessUdpStreamEndpoint(transport::LinkControl& control,
+                      transport::MultiBufferReader& src,
+                      transport::MultiBufferWriter& dst,
+                      const common::TargetAddress& target,
+                      bool packet_addr)
+        : control_(&control)
+        , src_(src)
+        , dst_(dst)
+        , target_(target)
+        , framer_(packet_addr)
+        , packet_addr_(packet_addr)
+        , outbound_mode_(true) {}
+
+    [[nodiscard]] transport::Link AsLink() noexcept {
+        return {this, this, control_};
+    }
+
     common::CancellationSource& Cancellation() noexcept override {
         return src_.Cancellation();
     }
 
     transport::EofAction ReadEofAction() const noexcept override {
-        return src_.ReadEofAction();
+        return outbound_mode_ ? transport::EofAction::WaitForPeer : src_.ReadEofAction();
     }
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
@@ -154,16 +171,18 @@ public:
     }
 
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
-        return WriteVlessUdpDatagram(dst_, std::move(mb), packet_addr_);
+        return WriteVlessUdpDatagram(
+            dst_, std::move(mb), packet_addr_,
+            (outbound_mode_ && !packet_addr_) ? &target_ : nullptr);
     }
 
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
-        if (packet_addr_) {
+        if (packet_addr_ && !outbound_mode_) {
             throw IoSystemError(
                 io_error::invalid_argument,
                 "packet-address VLESS UDP write requires a target");
         }
-        return WriteVlessUdpDatagram(dst_, target_, false, buffers);
+        return WriteVlessUdpDatagram(dst_, target_, packet_addr_, buffers);
     }
 
     net::awaitable<void> AsyncShutdownWrite() override {
@@ -175,11 +194,13 @@ public:
     }
 
 private:
+    transport::LinkControl* control_ = nullptr;
     transport::MultiBufferReader& src_;
     transport::MultiBufferWriter& dst_;
     common::TargetAddress target_;
     VlessUdpFramer framer_;
     bool packet_addr_ = false;
+    bool outbound_mode_ = false;
 };
 
 inline constexpr std::string_view kVisionFlow = "xtls-rprx-vision";

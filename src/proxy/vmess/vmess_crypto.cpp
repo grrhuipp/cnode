@@ -1,11 +1,10 @@
-#include "proxy/vmess/vmess_crypto.hpp"
+#include "vmess_crypto.hpp"
 #include "common/byte_reader.hpp"
-#include "proxy/aead.hpp"
+#include "common/aead.hpp"
 #include "common/binary_text_codec.hpp"
 
 #include <openssl/aead.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <openssl/mem.h>
 #include <openssl/md5.h>
 #include <openssl/rand.h>
@@ -18,7 +17,6 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
-#include <vector>
 namespace proxy {
 
 std::array<uint8_t, 16> MD5Hash(const uint8_t* data, size_t len) noexcept {
@@ -65,14 +63,49 @@ namespace {
 
 constexpr std::string_view kVmessMagic = "c48619fe-8f02-49e0-b9e9-edf763e17e21";
 
-void HmacSha256(const void* key, int key_len,
-                const uint8_t* data, size_t data_len,
-                uint8_t* out) {
-    unsigned int out_len = 0;
-    if (!HMAC(EVP_sha256(), key, key_len, data, data_len, out, &out_len) ||
-        out_len != 32) {
-        throw std::runtime_error("VMess KDF HMAC failed");
+struct RootKdfHmacState {
+    SHA256_CTX inner{};
+    SHA256_CTX outer{};
+};
+
+const RootKdfHmacState& GetRootKdfHmacState() noexcept {
+    static const RootKdfHmacState kState = [] {
+        RootKdfHmacState state;
+        constexpr std::string_view salt = KDFSalt::VMESS_AEAD_KDF;
+        static_assert(salt.size() <= 64);
+        std::array<uint8_t, 64> ipad{};
+        std::array<uint8_t, 64> opad{};
+        ipad.fill(0x36);
+        opad.fill(0x5c);
+        for (size_t i = 0; i < salt.size(); ++i) {
+            const uint8_t b = static_cast<uint8_t>(salt[i]);
+            ipad[i] ^= b;
+            opad[i] ^= b;
+        }
+        SHA256_Init(&state.inner);
+        SHA256_Update(&state.inner, ipad.data(), ipad.size());
+        SHA256_Init(&state.outer);
+        SHA256_Update(&state.outer, opad.data(), opad.size());
+        return state;
+    }();
+    return kState;
+}
+
+void RootKdfHmacSha256(const uint8_t* data, size_t data_len, uint8_t* out) noexcept {
+    const auto& root = GetRootKdfHmacState();
+    SHA256_CTX ctx = root.inner;
+    if (data_len > 0) {
+        SHA256_Update(&ctx, data, data_len);
     }
+    uint8_t inner_digest[SHA256_DIGEST_LENGTH];
+    SHA256_Final(inner_digest, &ctx);
+
+    ctx = root.outer;
+    SHA256_Update(&ctx, inner_digest, sizeof(inner_digest));
+    SHA256_Final(out, &ctx);
+
+    OPENSSL_cleanse(&ctx, sizeof(ctx));
+    OPENSSL_cleanse(inner_digest, sizeof(inner_digest));
 }
 
 // VMess KDF：path 的每一层把下一层当作 HMAC 的哈希函数（嵌套 HMAC-SHA256）
@@ -82,8 +115,7 @@ void VmessKdfRecursive(
     size_t depth,
     uint8_t* out) {
     if (depth == 0) {
-        const std::string_view salt = KDFSalt::VMESS_AEAD_KDF;
-        HmacSha256(salt.data(), static_cast<int>(salt.size()), data, data_len, out);
+        RootKdfHmacSha256(data, data_len, out);
         return;
     }
 
@@ -107,19 +139,19 @@ void VmessKdfRecursive(
     }
 
     alignas(16) uint8_t inner_stack[512];
-    std::vector<uint8_t> inner_heap;
-    uint8_t* inner_input = inner_stack;
-    if (64 + data_len > sizeof(inner_stack)) {
-        inner_heap.resize(64 + data_len);
-        inner_input = inner_heap.data();
+    if (data_len > sizeof(inner_stack) - 64) {
+        OPENSSL_cleanse(k_padded, sizeof(k_padded));
+        OPENSSL_cleanse(ipad, sizeof(ipad));
+        OPENSSL_cleanse(opad, sizeof(opad));
+        throw std::invalid_argument("VMess KDF input exceeds bounded frame");
     }
-    std::memcpy(inner_input, ipad, 64);
+    std::memcpy(inner_stack, ipad, 64);
     if (data_len > 0) {
-        std::memcpy(inner_input + 64, data, data_len);
+        std::memcpy(inner_stack + 64, data, data_len);
     }
 
     uint8_t inner_hash[32];
-    VmessKdfRecursive(inner_input, 64 + data_len, path, depth - 1, inner_hash);
+    VmessKdfRecursive(inner_stack, 64 + data_len, path, depth - 1, inner_hash);
 
     alignas(16) uint8_t outer_input[96];
     std::memcpy(outer_input, opad, 64);
@@ -129,7 +161,7 @@ void VmessKdfRecursive(
     OPENSSL_cleanse(k_padded, sizeof(k_padded));
     OPENSSL_cleanse(ipad, sizeof(ipad));
     OPENSSL_cleanse(opad, sizeof(opad));
-    OPENSSL_cleanse(inner_input, 64 + data_len);
+    OPENSSL_cleanse(inner_stack, 64 + data_len);
     OPENSSL_cleanse(inner_hash, sizeof(inner_hash));
     OPENSSL_cleanse(outer_input, sizeof(outer_input));
 }

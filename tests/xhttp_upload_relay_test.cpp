@@ -91,6 +91,7 @@ public:
     void End() { ended_ = true; Wake(); }
     void Fail() { failed_ = true; Wake(); }
     [[nodiscard]] bool CancelledRead() const noexcept { return cancelled_read_; }
+    [[nodiscard]] size_t RemainingChunks() const noexcept { return chunks_.size(); }
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
         for (;;) {
@@ -122,7 +123,6 @@ public:
         Wake();
     }
     void Close() override {}
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return true; }
 
 private:
@@ -306,6 +306,46 @@ TEST(XHttpUploadRelay, StreamForUnknownSessionEndsWithoutReading) {
     ASSERT_TRUE(pair.RunUntil([&] { return pumped; }));
     EXPECT_FALSE(pump_failure);
     EXPECT_TRUE(upload.CancelledRead());
+}
+
+TEST(XHttpUploadRelay, StreamDataBackpressureBoundsMeshBacklogBeforeWindowExhaustion) {
+    WorkerPair pair;
+    auto session = std::make_shared<XHttpPacketUpSession>(pair.session_io);
+    const uint64_t token = pair.SessionRelay().ReserveSessionToken();
+    pair.SessionRelay().BindSession(token, *session);
+
+    ScriptedUpload upload(pair.upload_io);
+    std::string sent;
+    constexpr size_t kTotalTinyChunks = 2000;  // 2000 bytes << 1 MiB stream credit window
+    sent.reserve(kTotalTinyChunks);
+    for (size_t i = 0; i < kTotalTinyChunks; ++i) {
+        const char ch = static_cast<char>('a' + (i % 26));
+        sent.push_back(ch);
+        upload.Feed(std::string(1, ch));
+    }
+    upload.End();
+
+    bool pumped = false;
+    std::exception_ptr pump_failure;
+    net::co_spawn(pair.upload_io,
+        pair.UploadRelay().PumpStream(pair.SessionEndpoint(), token, upload),
+        [&](std::exception_ptr error) { pump_failure = error; pumped = true; });
+
+    // Pump ONLY upload_io without draining session_io: PumpStream must pause at
+    // ring + kMaxDataBacklog (~767 messages) rather than buffering all 2000 chunks.
+    for (int i = 0; i < 64; ++i) {
+        if (pair.upload_io.stopped()) pair.upload_io.restart();
+        pair.upload_io.poll();
+    }
+    EXPECT_FALSE(pumped);
+    EXPECT_GT(upload.RemainingChunks(), 1000u);
+
+    SessionReader reader;
+    ReadSession(pair.session_io, session, reader);
+    ASSERT_TRUE(pair.RunUntil([&] { return (reader.eof || reader.failure) && pumped; }, 10s));
+    EXPECT_FALSE(reader.failure);
+    EXPECT_FALSE(pump_failure);
+    EXPECT_EQ(reader.bytes, sent);
 }
 
 }  // namespace

@@ -3,6 +3,10 @@
 #include "infra/config.hpp"
 #include "infra/json.hpp"
 #include "common/constants.hpp"
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -282,3 +286,78 @@ INSTANTIATE_TEST_SUITE_P(
         StaticClientFieldCase{"VlessPassword", "vless", "id", "password"},
         StaticClientFieldCase{"AnytlsId", "anytls", "password", "id"}),
     [](const testing::TestParamInfo<StaticClientFieldCase>& test) { return test.param.name; });
+
+namespace {
+std::string ReadExampleFile(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("failed to open example config: " + path.string());
+    }
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    return buffer.str();
+}
+
+void ReplaceAll(std::string& text, std::string_view from, std::string_view to) {
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+}  // namespace
+
+TEST(ConfigSemantics, OfficialExampleConfigsParseAndPassSemanticValidation) {
+    const auto root = std::filesystem::path(CNODE_TEST_SOURCE_DIR);
+    const auto config_dir = root / "config";
+    const auto fixtures = root / "tests/fixtures/anytls-pool";
+    const std::string cert_path = (fixtures / "cert.pem").generic_string();
+    const std::string key_path = (fixtures / "key.pem").generic_string();
+    constexpr std::string_view kDummyRealityKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    const auto main_json = infra::parse(
+        ReadExampleFile(config_dir / "config.json.example"),
+        infra::KeyComparison::AsciiCaseInsensitive);
+    ASSERT_TRUE(main_json.is_object());
+    auto config = infra::ParseConfig(main_json.as_object());
+    ASSERT_TRUE(config.has_value());
+    if (config->workers == 0) config->workers = 1;
+
+    const auto routing_json = infra::parse(
+        ReadExampleFile(config_dir / "routing.json.example"),
+        infra::KeyComparison::AsciiCaseInsensitive);
+    ASSERT_TRUE(routing_json.is_object());
+    EXPECT_FALSE(routing_json.as_object().contains("routing"));
+    config->routing = infra::RoutingConfig::FromJson(routing_json.as_object());
+    EXPECT_FALSE(config->routing.rules.empty());
+
+    std::string inbounds_text = ReadExampleFile(config_dir / "inbounds.json.example");
+    ReplaceAll(inbounds_text, "/opt/cnode/certs/fullchain.pem", cert_path);
+    ReplaceAll(inbounds_text, "/opt/cnode/certs/privkey.pem", key_path);
+    ReplaceAll(inbounds_text, "your-reality-private-key", kDummyRealityKey);
+    const auto inbounds_json = infra::parse(
+        inbounds_text, infra::KeyComparison::AsciiCaseInsensitive);
+    ASSERT_TRUE(inbounds_json.is_array());
+    for (const auto& entry : inbounds_json.as_array()) {
+        ASSERT_TRUE(entry.is_object());
+        config->static_inbounds.push_back(infra::StaticInboundConfig::FromJson(entry.as_object()));
+    }
+    EXPECT_FALSE(config->static_inbounds.empty());
+
+    std::string outbounds_text = ReadExampleFile(config_dir / "outbounds.json.example");
+    ReplaceAll(outbounds_text, "your-reality-public-key", kDummyRealityKey);
+    const auto outbounds_json = infra::parse(
+        outbounds_text, infra::KeyComparison::AsciiCaseInsensitive);
+    ASSERT_TRUE(outbounds_json.is_array());
+    for (const auto& entry : outbounds_json.as_array()) {
+        ASSERT_TRUE(entry.is_object());
+        config->outbounds.push_back(infra::OutboundSourceConfig::FromJson(entry.as_object()));
+    }
+    EXPECT_FALSE(config->outbounds.empty());
+
+    EXPECT_TRUE(infra::ValidateStaticInboundSemantics(config->static_inbounds).Ok());
+    EXPECT_TRUE(infra::ValidateOutboundSelectionSemantics(
+                    config->outbounds, config->routing.rules, config->static_inbounds)
+                    .Ok());
+    EXPECT_TRUE(infra::ValidateConfig(*config));
+}

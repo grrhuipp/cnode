@@ -48,7 +48,24 @@ void GroupCoordinator::ReleaseServices() noexcept {
         connection_limiter_.reset();
     }
     services_active_ = false;
+    xhttp_directory_.reset();
     while (!services_.empty()) services_.pop_back();
+}
+
+transport::XHttpSessionCoordinator::DirectoryService*
+GroupCoordinator::FindOrCreateXHttpDirectory(
+    std::unique_ptr<DirectoryService> (*create)()) {
+    if (!services_active_) return nullptr;
+    if (!xhttp_directory_) xhttp_directory_ = create();
+    return xhttp_directory_.get();
+}
+
+net::awaitable<void> GroupCoordinator::RunOnCoordinator(Operation& op) {
+    return PostCall([&op] { op.Execute(); });
+}
+
+void GroupCoordinator::PostReservedCleanup(ReservedCleanup* node) noexcept {
+    PostReservedNode(node);
 }
 
 void GroupCoordinator::EnsureStarted() {

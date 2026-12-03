@@ -71,7 +71,7 @@ TEST_P(DatagramSocketPayload, PreservesPayloadAndSourceWithIndependentBindings) 
     ::net::io_context io;
     DatagramSocket receiver(io, ::net::ip::address_v4::loopback());
     DatagramSocket sender(io, ::net::ip::address_v4::loopback());
-    EXPECT_NE(receiver.LocalEndpoint().port(), sender.LocalEndpoint().port());
+    EXPECT_NE(receiver.LocalUdpEndpoint().port(), sender.LocalUdpEndpoint().port());
     std::vector<uint8_t> bytes(GetParam() == SendShape::LargeOwnedPayload ? 60000 : 100);
     for (std::size_t i = 0; i < bytes.size(); ++i)
         bytes[i] = static_cast<uint8_t>(GetParam() == SendShape::LargeOwnedPayload ? i * 31u : i);
@@ -94,13 +94,13 @@ TEST_P(DatagramSocketPayload, PreservesPayloadAndSourceWithIndependentBindings) 
     auto receiving = ::net::co_spawn(io, read.Receive(), ::net::use_future);
     auto sending = ::net::co_spawn(io,
         GetParam() == SendShape::BorrowedScatter
-            ? SendBuffers(sender, receiver.LocalEndpoint(), scatter)
-            : SendPayload(sender, receiver.LocalEndpoint(), std::move(payload)),
+            ? SendBuffers(sender, receiver.LocalUdpEndpoint(), scatter)
+            : SendPayload(sender, receiver.LocalUdpEndpoint(), std::move(payload)),
         ::net::use_future);
     io.run();
     sending.get();
     const auto packet = receiving.get();
-    EXPECT_EQ(packet.source, sender.LocalEndpoint());
+    EXPECT_EQ(packet.source, sender.LocalUdpEndpoint());
     const auto received_span = packet.payload.FrontSpan();
     std::vector<uint8_t> received(received_span.begin(), received_span.end());
     EXPECT_EQ(received, bytes);
@@ -129,7 +129,7 @@ TEST(DatagramSocket, ZeroLengthAndCancellationIsolation) {
     io.poll();
     first.Cancel();
     auto empty_send = ::net::co_spawn(io,
-        SendEmptyRaw(io, second.LocalEndpoint()), ::net::use_future);
+        SendEmptyRaw(io, second.LocalUdpEndpoint()), ::net::use_future);
     io.restart();
     io.run();
     empty_send.get();
@@ -149,7 +149,7 @@ TEST(DatagramSocket, ZeroLengthAndCancellationIsolation) {
     EXPECT_FALSE(second.IsIPv6());
     first.Close();
     EXPECT_EQ(DatagramSocket::ActiveCount(), count - 1);
-    EXPECT_NE(second.LocalEndpoint().port(), 0);
+    EXPECT_NE(second.LocalUdpEndpoint().port(), 0);
 }
 
 TEST(DatagramSocket, ParentCancellationPropagation) {
@@ -163,7 +163,7 @@ TEST(DatagramSocket, ParentCancellationPropagation) {
     io.restart();
     io.run_for(100ms);
     const bool completed_without_socket_cancel =
-        future.wait_for(0ms) == std::future_status::ready && socket.LocalEndpoint().port() != 0;
+        future.wait_for(0ms) == std::future_status::ready && socket.LocalUdpEndpoint().port() != 0;
     if (!completed_without_socket_cancel) {
         socket.Cancel();
         io.restart();
@@ -187,7 +187,7 @@ TEST(DatagramSocket, IPv6MaximumAndFamilyValidation) {
     auto read = receiver.StartRead();
     auto receiving = ::net::co_spawn(io, read.Receive(), ::net::use_future);
     auto sending = ::net::co_spawn(io,
-        SendPayload(sender, receiver.LocalEndpoint(), MakePayload(bytes)), ::net::use_future);
+        SendPayload(sender, receiver.LocalUdpEndpoint(), MakePayload(bytes)), ::net::use_future);
     io.run();
     sending.get();
     const auto packet = receiving.get();
@@ -198,7 +198,7 @@ TEST(DatagramSocket, IPv6MaximumAndFamilyValidation) {
     {
         auto invalid_family = sender.StartWrite();
         auto family_future = ::net::co_spawn(io,
-            invalid_family.SendTo(v4.LocalEndpoint(), MakePayload(std::span<const uint8_t>{})),
+            invalid_family.SendTo(v4.LocalUdpEndpoint(), MakePayload(std::span<const uint8_t>{})),
             ::net::use_future);
         io.restart();
         io.run();
@@ -211,7 +211,7 @@ TEST(DatagramSocket, IPv6MaximumAndFamilyValidation) {
     std::vector<uint8_t> too_large(65528, 0x5A);
     auto invalid_size = sender.StartWrite();
     auto size_future = ::net::co_spawn(io,
-        invalid_size.SendTo(receiver.LocalEndpoint(), MakePayload(too_large)),
+        invalid_size.SendTo(receiver.LocalUdpEndpoint(), MakePayload(too_large)),
         ::net::use_future);
     io.restart();
     io.run();
@@ -233,7 +233,7 @@ TEST(DatagramSocket, ReceiveAndCloseWithPendingRead) {
     auto first = ::net::co_spawn(io, operation.Receive(), ::net::use_future);
     const std::array<uint8_t, 1> one_byte{7};
     auto send_one = ::net::co_spawn(io,
-        SendPayload(sender, receiver.LocalEndpoint(), MakePayload(one_byte)),
+        SendPayload(sender, receiver.LocalUdpEndpoint(), MakePayload(one_byte)),
         ::net::use_future);
     io.run_for(100ms);
     send_one.get();
@@ -293,8 +293,8 @@ TEST_P(DatagramSocketWrite, ZeroLengthNativeSends) {
     auto operation = receiver.StartRead();
     auto receiving = ::net::co_spawn(io, operation.Receive(), ::net::use_future);
     auto sending = ::net::co_spawn(io,
-        owned ? SendPayload(sender, receiver.LocalEndpoint(), {})
-              : SendBuffers(sender, receiver.LocalEndpoint(), {}),
+        owned ? SendPayload(sender, receiver.LocalUdpEndpoint(), {})
+              : SendBuffers(sender, receiver.LocalUdpEndpoint(), {}),
         ::net::use_future);
     io.run_for(1s);
     if (sending.wait_for(0s) != std::future_status::ready ||
@@ -309,7 +309,7 @@ TEST_P(DatagramSocketWrite, ZeroLengthNativeSends) {
     const auto packet = receiving.get();
     EXPECT_FALSE(packet.payload.empty());
     EXPECT_EQ(packet.payload.byte_size(), 0u);
-    EXPECT_EQ(packet.source, sender.LocalEndpoint());
+    EXPECT_EQ(packet.source, sender.LocalUdpEndpoint());
 }
 
 TEST(DatagramSocket, TryReceiveDrainsQueuedDatagramsWithinBudget) {
@@ -320,7 +320,7 @@ TEST(DatagramSocket, TryReceiveDrainsQueuedDatagramsWithinBudget) {
     constexpr uint8_t kQueued = 17;
     for (uint8_t index = 0; index < kQueued; ++index) {
         const std::array<uint8_t, 1> byte{index};
-        peer.send_to(::net::buffer(byte), receiver.LocalEndpoint());
+        peer.send_to(::net::buffer(byte), receiver.LocalUdpEndpoint());
     }
     std::vector<uint8_t> synchronous;
     std::vector<uint8_t> awaited;
@@ -362,7 +362,7 @@ TEST(DatagramSocket, TryReceiveReportsCancellationBeforeTakingDatagram) {
     ::udp::socket peer(io, {::net::ip::address_v4::loopback(), 0});
     const std::array<uint8_t, 1> byte{9};
     for (int index = 0; index < 3; ++index)
-        peer.send_to(::net::buffer(byte), receiver.LocalEndpoint());
+        peer.send_to(::net::buffer(byte), receiver.LocalUdpEndpoint());
     ::net::cancellation_signal parent_cancel;
     bool caller_aborted = false;
     bool socket_cancelled = false;
@@ -430,7 +430,7 @@ TEST(DatagramSocket, TrySendToSendsOnceAndConsumesOperation) {
         }
         auto operation = sender.StartWrite();
         try {
-            (void)operation.TrySendTo(other_family.LocalEndpoint(), payload, cancellation_state);
+            (void)operation.TrySendTo(other_family.LocalUdpEndpoint(), payload, cancellation_state);
         } catch (const ::transport::LinkError& error) {
             invalid_destination = error.code() == ::common::ErrorCode::INVALID_ARGUMENT;
         }
@@ -452,7 +452,7 @@ TEST(DatagramSocket, TrySendToSendsOnceAndConsumesOperation) {
     ::IoErrorCode error;
     EXPECT_EQ(peer.receive_from(::net::buffer(received), source, 0, error), bytes.size());
     EXPECT_FALSE(error);
-    EXPECT_EQ(source, sender.LocalEndpoint());
+    EXPECT_EQ(source, sender.LocalUdpEndpoint());
     EXPECT_TRUE(std::equal(bytes.begin(), bytes.end(), received.begin()));
     (void)peer.receive_from(::net::buffer(received), source, 0, error);
     EXPECT_TRUE(error == ::io_error::would_block || error == ::io_error::try_again);
@@ -636,4 +636,52 @@ TEST(DatagramSocket, RunUdpReceiveLoopInvokesBatchEndOnEarlyOwnershipExit) {
     EXPECT_EQ(drops, 0u);
     EXPECT_EQ(delivered, 3u);
     EXPECT_EQ(batch_ends, 1u);
+}
+
+TEST(DatagramSocket, SingleSyscallReceivePreservesExactBufferBoundariesAndDirectDrain) {
+    ::net::io_context io;
+    DatagramSocket receiver(io, ::net::ip::address_v4::loopback());
+    ::udp::socket sender(io, {::net::ip::address_v4::loopback(), 0});
+
+    const std::array<std::size_t, 5> sizes{
+        ::common::Buffer::kSize - 1,
+        ::common::Buffer::kSize,
+        ::common::Buffer::kSize + 1,
+        32768,
+        65507,
+    };
+    std::vector<std::vector<uint8_t>> expected;
+    expected.reserve(sizes.size());
+    for (std::size_t idx = 0; idx < sizes.size(); ++idx) {
+        std::vector<uint8_t> payload(sizes[idx]);
+        for (std::size_t b = 0; b < payload.size(); ++b) {
+            payload[b] = static_cast<uint8_t>((b * 37u + idx * 13u) & 0xFFu);
+        }
+        sender.send_to(::net::buffer(payload), receiver.LocalUdpEndpoint());
+        expected.push_back(std::move(payload));
+    }
+
+    std::vector<std::vector<uint8_t>> received;
+    auto run = [&]() -> ::net::awaitable<void> {
+        {
+            auto op = receiver.StartRead();
+            auto first = co_await op.Receive();
+            EXPECT_EQ(first.source, sender.local_endpoint());
+            const auto span = first.payload.FrontSpan();
+            received.emplace_back(span.begin(), span.end());
+        }
+        // Remaining 4 datagrams drain synchronously via TryReceiveDirect (including >8 KiB jumbo!).
+        while (auto next = receiver.TryReceiveDirect()) {
+            EXPECT_EQ(next->source, sender.local_endpoint());
+            const auto span = next->payload.FrontSpan();
+            received.emplace_back(span.begin(), span.end());
+        }
+    };
+    auto fut = ::net::co_spawn(io, run(), ::net::use_future);
+    io.run();
+    fut.get();
+    ASSERT_EQ(received.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(received[i], expected[i]) << "mismatch at size=" << sizes[i];
+    }
 }

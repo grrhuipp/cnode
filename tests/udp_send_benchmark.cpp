@@ -55,7 +55,7 @@ net::awaitable<Measurement> Transfer(
     bool owned, size_t iterations) {
     std::vector<uint8_t> received(payload.size() + 1);
     const auto destination = peer.local_endpoint();
-    const auto expected_source = sender.LocalEndpoint();
+    const auto expected_source = sender.LocalUdpEndpoint();
     const std::array<net::const_buffer, 1> buffers{net::buffer(payload)};
     const auto cancellation_state = co_await net::this_coro::cancellation_state;
     benchmark::AllocationCounts allocations;

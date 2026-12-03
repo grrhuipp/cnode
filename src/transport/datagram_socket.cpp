@@ -350,10 +350,17 @@ struct DatagramSocket::Impl final {
         socket.non_blocking(true, ec);
         if (ec) throw IoSystemError(ec);
         ++active_sockets;
+        PublishActiveSockets();
         counted = true;
     }
 
     ~Impl() noexcept { Close(common::ErrorCode::CANCELLED); }
+
+    static void PublishActiveSockets() noexcept {
+        if (active_sockets_mirror) {
+            active_sockets_mirror->store(active_sockets, std::memory_order_relaxed);
+        }
+    }
 
     void OnTimeout(common::ErrorCode reason) noexcept { Close(reason); }
 
@@ -381,6 +388,7 @@ struct DatagramSocket::Impl final {
         socket.close(ignored);
         if (counted) {
             --active_sockets;
+            PublishActiveSockets();
             counted = false;
         }
     }
@@ -406,6 +414,8 @@ struct DatagramSocket::Impl final {
     // Takes the datagram at the head of the receive queue without waiting.
     // Empty when the queue has run dry or the head was oversized and dropped;
     // the caller decides from read_drain_budget whether to retry or wait.
+    std::optional<ReceivedDatagram> ReceiveOneDatagram(
+        bool fresh_wait, bool throw_on_error, bool& stop_draining);
     std::optional<ReceivedDatagram> TakeQueuedDatagram(bool fresh_wait);
     std::optional<ReceivedDatagram> TryReceive(
         ReadOperation& operation, const net::cancellation_state& cancellation_state);
@@ -428,6 +438,7 @@ struct DatagramSocket::Impl final {
     common::ErrorCode cancellation_reason = common::ErrorCode::OK;
     IoErrorCode pending_read_error;
     bool pending_internal_read_error = false;
+    bool pending_resource_exhausted = false;
     uint8_t read_drain_budget = 0;
     bool ipv6 = false;
     bool closed = false;
@@ -435,49 +446,106 @@ struct DatagramSocket::Impl final {
     bool read_active = false;
     bool write_active = false;
     inline static thread_local std::size_t active_sockets = 0;
+    inline static thread_local std::atomic<uint64_t>* active_sockets_mirror = nullptr;
 };
 
-std::optional<ReceivedDatagram> DatagramSocket::Impl::TakeQueuedDatagram(bool fresh_wait) {
-    IoErrorCode probe_ec;
-    const std::size_t datagram_size = PeekDatagramSize(socket, probe_ec);
-    if (probe_ec == io_error::would_block || probe_ec == io_error::try_again) {
-        read_drain_budget = 0;
-        return std::nullopt;
-    }
-    if (probe_ec) {
-        read_drain_budget = 0;
-        throw IoSystemError(probe_ec);
-    }
-    const std::size_t wanted = std::clamp<std::size_t>(datagram_size, 1, kMaxDatagramBytes);
-    common::BufferGuard guard(common::Buffer::New(wanted));
+std::optional<ReceivedDatagram> DatagramSocket::Impl::ReceiveOneDatagram(
+    bool fresh_wait, bool throw_on_error, bool& stop_draining) {
+    stop_draining = false;
+    common::BufferGuard guard(common::Buffer::New());
     if (!guard) {
-        read_drain_budget = 0;
-        throw LinkError(common::ErrorCode::RESOURCE_EXHAUSTED);
-    }
-    const net::mutable_buffer buffer(guard->Tail().data(), guard->Available());
-
-    udp::endpoint source;
-    IoErrorCode receive_ec;
-    // MSG_TRUNC makes Linux return the full datagram length, so a datagram
-    // larger than the buffer is detected and dropped, never forwarded cut.
-    const std::size_t received = socket.receive_from(
-        buffer, source, MSG_TRUNC, receive_ec);
-    if (receive_ec == io_error::would_block || receive_ec == io_error::try_again) {
-        read_drain_budget = 0;
+        stop_draining = true;
+        if (throw_on_error) {
+            read_drain_budget = 0;
+            throw LinkError(common::ErrorCode::RESOURCE_EXHAUSTED);
+        }
         return std::nullopt;
     }
-    if (receive_ec) {
+
+    // Single-syscall receive: iov[0] lands <=8 KiB traffic directly into `guard`
+    // with zero extra copy; iov[1] captures jumbo UDP tails up to 64 KiB in
+    // thread-local .tbss scratch (unfaulted until a jumbo datagram arrives, and
+    // keeping 56 KiB off musl's 128 KiB worker stack).
+    static constexpr std::size_t kOverflowBytes = kMaxDatagramBytes - common::Buffer::kSize;
+    static thread_local uint8_t tl_jumbo_overflow[kOverflowBytes];
+
+    const std::size_t first_cap = guard->Available();
+    std::array<iovec, 2> iov{{
+        {guard->Tail().data(), first_cap},
+        {tl_jumbo_overflow, kOverflowBytes},
+    }};
+    sockaddr_storage addr{};
+    msghdr msg{};
+    msg.msg_name = &addr;
+    msg.msg_namelen = sizeof(addr);
+    msg.msg_iov = iov.data();
+    msg.msg_iovlen = iov.size();
+
+    ssize_t rc = 0;
+    do {
+        rc = ::recvmsg(socket.native_handle(), &msg, MSG_DONTWAIT | MSG_TRUNC);
+    } while (rc < 0 && errno == EINTR);
+
+    if (rc < 0) {
+        const IoErrorCode receive_ec(errno, io_error::get_system_category());
         read_drain_budget = 0;
-        throw IoSystemError(receive_ec);
+        stop_draining = true;
+        if (receive_ec == io_error::would_block || receive_ec == io_error::try_again) {
+            return std::nullopt;
+        }
+        if (throw_on_error) {
+            throw IoSystemError(receive_ec);
+        }
+        pending_read_error = receive_ec;
+        return std::nullopt;
     }
+
     if (fresh_wait) {
         read_drain_budget = kReadDrainBudget - 1;
     }
-    if (received > guard->Available()) return std::nullopt;
-    if (source.address().is_v6() != ipv6) throw LinkError(common::ErrorCode::INTERNAL);
+    const std::size_t received = static_cast<std::size_t>(rc);
+    // MSG_TRUNC makes Linux report the full wire datagram length, so any packet
+    // exceeding kMaxDatagramBytes is detected and dropped, never forwarded cut.
+    if ((msg.msg_flags & MSG_TRUNC) != 0 || received > first_cap + kOverflowBytes) {
+        return std::nullopt;
+    }
 
-    guard->Produce(received);
-    return ReceivedDatagram{std::move(source), common::MultiBuffer{std::move(guard)}};
+    udp::endpoint source;
+    if (!AssignEndpointFromSockaddr(addr, msg.msg_namelen, source) ||
+        source.address().is_v6() != ipv6) {
+        read_drain_budget = 0;
+        stop_draining = true;
+        if (throw_on_error) {
+            throw LinkError(common::ErrorCode::INTERNAL);
+        }
+        pending_internal_read_error = true;
+        return std::nullopt;
+    }
+
+    if (received <= first_cap) {
+        guard->Produce(received);
+        return ReceivedDatagram{std::move(source), common::MultiBuffer{std::move(guard)}};
+    }
+
+    common::BufferGuard large(common::Buffer::New(received));
+    if (!large) {
+        read_drain_budget = 0;
+        stop_draining = true;
+        if (throw_on_error) {
+            throw LinkError(common::ErrorCode::RESOURCE_EXHAUSTED);
+        }
+        pending_resource_exhausted = true;
+        return std::nullopt;
+    }
+    std::memcpy(large->Tail().data(), guard->Tail().data(), first_cap);
+    std::memcpy(large->Tail().data() + first_cap, tl_jumbo_overflow, received - first_cap);
+    large->Produce(received);
+    return ReceivedDatagram{std::move(source), common::MultiBuffer{std::move(large)}};
+}
+
+std::optional<ReceivedDatagram> DatagramSocket::Impl::TakeQueuedDatagram(bool fresh_wait) {
+    bool stop_draining = false;
+    return ReceiveOneDatagram(fresh_wait, true, stop_draining);
 }
 
 std::optional<ReceivedDatagram> DatagramSocket::Impl::TryReceive(
@@ -488,6 +556,10 @@ std::optional<ReceivedDatagram> DatagramSocket::Impl::TryReceive(
         throw IoSystemError(io_error::operation_aborted);
     if (operation.Cancelled()) ThrowCancelled(operation.CancellationReason());
     if (closed) ThrowCancelled(cancellation_reason);
+    if (pending_resource_exhausted) {
+        pending_resource_exhausted = false;
+        throw LinkError(common::ErrorCode::RESOURCE_EXHAUSTED);
+    }
     if (pending_internal_read_error) {
         pending_internal_read_error = false;
         throw LinkError(common::ErrorCode::INTERNAL);
@@ -507,6 +579,10 @@ net::awaitable<ReceivedDatagram> DatagramSocket::Impl::Receive(ReadOperation& op
     if (operation.Cancelled()) ThrowCancelled(operation.CancellationReason());
     if (closed) ThrowCancelled(cancellation_reason);
     const auto cancellation_state = co_await net::this_coro::cancellation_state;
+    if (pending_resource_exhausted) {
+        pending_resource_exhausted = false;
+        throw LinkError(common::ErrorCode::RESOURCE_EXHAUSTED);
+    }
     if (pending_internal_read_error) {
         pending_internal_read_error = false;
         throw LinkError(common::ErrorCode::INTERNAL);
@@ -594,49 +670,18 @@ bool DatagramSocket::Impl::TrySendDirect(
 std::optional<ReceivedDatagram> DatagramSocket::Impl::TryReceiveDirect() noexcept {
     if (closed || read_active || cancellation.Stopped() ||
         timeouts.Stopped() || timeouts.IsPending(true) ||
-        pending_internal_read_error || pending_read_error) {
+        pending_resource_exhausted || pending_internal_read_error || pending_read_error) {
         return std::nullopt;
     }
     while (read_drain_budget != 0) {
         --read_drain_budget;
-        IoErrorCode probe_ec;
-        const std::size_t datagram_size = PeekDatagramSize(socket, probe_ec);
-        if (probe_ec == io_error::would_block || probe_ec == io_error::try_again) {
-            read_drain_budget = 0;
+        bool stop_draining = false;
+        if (auto datagram = ReceiveOneDatagram(false, false, stop_draining)) {
+            return datagram;
+        }
+        if (stop_draining) {
             return std::nullopt;
         }
-        if (probe_ec) {
-            read_drain_budget = 0;
-            pending_read_error = probe_ec;
-            return std::nullopt;
-        }
-        const std::size_t wanted = std::clamp<std::size_t>(datagram_size, 1, kMaxDatagramBytes);
-        common::BufferGuard guard(common::Buffer::New(wanted));
-        if (!guard) {
-            return std::nullopt;
-        }
-        const net::mutable_buffer buffer(guard->Tail().data(), guard->Available());
-        udp::endpoint source;
-        IoErrorCode receive_ec;
-        const std::size_t received = socket.receive_from(
-            buffer, source, MSG_TRUNC, receive_ec);
-        if (receive_ec == io_error::would_block || receive_ec == io_error::try_again) {
-            read_drain_budget = 0;
-            return std::nullopt;
-        }
-        if (receive_ec) {
-            read_drain_budget = 0;
-            pending_read_error = receive_ec;
-            return std::nullopt;
-        }
-        if (received > guard->Available()) continue;
-        if (source.address().is_v6() != ipv6) {
-            read_drain_budget = 0;
-            pending_internal_read_error = true;
-            return std::nullopt;
-        }
-        guard->Produce(received);
-        return ReceivedDatagram{std::move(source), common::MultiBuffer{std::move(guard)}};
     }
     return std::nullopt;
 }
@@ -805,6 +850,12 @@ void DatagramSocket::ClearPhaseDeadline() noexcept { impl_->timeouts.ClearPhaseD
 bool DatagramSocket::ConsumeIdleTimeout() noexcept { return impl_->timeouts.ConsumeIdleTimeout(); }
 bool DatagramSocket::ConsumeWriteTimeout() noexcept { return impl_->timeouts.ConsumeWriteTimeout(); }
 bool DatagramSocket::ConsumePhaseDeadline() noexcept { return impl_->timeouts.ConsumePhaseDeadline(); }
+bool DatagramSocket::ConsumeTimeout() noexcept {
+    bool expired = ConsumeWriteTimeout();
+    expired = ConsumeIdleTimeout() || expired;
+    expired = ConsumePhaseDeadline() || expired;
+    return expired;
+}
 void DatagramSocket::TouchActivity() noexcept { impl_->timeouts.TouchActivity(); }
 bool DatagramSocket::TrySendDirect(
     const udp::endpoint& destination, const common::MultiBuffer& payload) noexcept {
@@ -818,7 +869,7 @@ void DatagramSocket::Cancel() noexcept { impl_->Cancel(); }
 void DatagramSocket::Close() noexcept { impl_->Close(common::ErrorCode::CANCELLED); }
 bool DatagramSocket::IsIPv6() const noexcept { return impl_->ipv6; }
 
-udp::endpoint DatagramSocket::LocalEndpoint() const {
+udp::endpoint DatagramSocket::LocalUdpEndpoint() const {
     IoErrorCode ec;
     auto endpoint = impl_->socket.local_endpoint(ec);
     if (ec) throw IoSystemError(ec);
@@ -827,6 +878,17 @@ udp::endpoint DatagramSocket::LocalEndpoint() const {
 
 std::size_t DatagramSocket::ActiveCount() noexcept {
     return Impl::active_sockets;
+}
+
+void DatagramSocket::BindActiveCountMirror(std::atomic<uint64_t>* mirror) noexcept {
+    Impl::active_sockets_mirror = mirror;
+    Impl::PublishActiveSockets();
+}
+
+void DatagramSocket::UnbindActiveCountMirror(const std::atomic<uint64_t>* mirror) noexcept {
+    if (Impl::active_sockets_mirror == mirror) {
+        Impl::active_sockets_mirror = nullptr;
+    }
 }
 
 }  // namespace transport

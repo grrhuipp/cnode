@@ -6,9 +6,9 @@
 
 namespace app {
 
-// Generic cross-Worker extension lifecycle hooks. Concrete transport/proxy
-// modules self-register during static initialization so Worker and bootstrap
-// never hardcode protocol- or transport-private headers.
+// Generic cross-Worker extension lifecycle hooks. Transport/app meshes are
+// mounted directly, while higher-layer proxy extensions register explicitly
+// through RegisterWorkerExtension so Worker never depends on proxy headers.
 struct WorkerExtension {
     void (*install_mesh)(std::span<net::io_context*>) = nullptr;
     void (*stop_sessions)(net::io_context&) noexcept = nullptr;

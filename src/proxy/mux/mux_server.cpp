@@ -1,7 +1,7 @@
-#include "proxy/mux/mux_server.hpp"
+#include "mux_server.hpp"
 #include "common/mux_codec.hpp"
 #include "app/relay.hpp"
-#include "proxy/inbound_admission.hpp"
+#include "../inbound_process.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "app/stats.hpp"
 #include "common/address_codec.hpp"
@@ -13,7 +13,7 @@
 #include "infra/log.hpp"
 #include "transport/async_stream.hpp"
 #include "transport/link.hpp"
-#include "proxy/mux/xudp.hpp"
+#include "xudp.hpp"
 
 #include <asio/as_tuple.hpp>
 
@@ -821,22 +821,13 @@ net::awaitable<void> RunSubDispatch(
             sub->MarkDispatchDone();
             co_return;
         }
-        // Held for the child's lifetime; a refusal ends only this child.
-        app::InboundSubstreamAdmission admission(stats);
-        if (auto pending = app::InboundSubstreamAdmission::Reserve(environment, sub->ctx);
-            pending && !admission.Hold(co_await std::move(*pending), sub->ctx, environment.stats)) {
+        // A Mux.Cool sub-session is one Xray link; refusal ends only this child.
+        routing::DispatchRequest request{link};
+        request.udp_addressing = routing::UdpAddressing::SingleLink;
+        if (!co_await app::DispatchAdmittedSubstream(
+                environment, dispatcher, io_context, settings.dispatch_policy,
+                std::move(request), sub->ctx, stats, timeouts)) {
             sub->Reject();
-        } else {
-            // A Mux.Cool sub-session is one Xray link.
-            routing::DispatchRequest request{link};
-            request.udp_addressing = routing::UdpAddressing::SingleLink;
-            (void)co_await app::DispatchAuthenticatedInbound(dispatcher,
-                io_context,
-                settings.dispatch_policy,
-                std::move(request),
-                sub->ctx,
-                stats,
-                timeouts);
         }
     } catch (...) {
         LOG_CONN_DEBUG(sub->ctx, "sub-session dispatch failed with an exception");
@@ -1030,9 +1021,9 @@ private:
         common::FrameHeader& hdr) {
         common::Context rejected_ctx;
         rejected_ctx.InitSubstreamFrom(parent_ctx);
-        proxy::BindInboundRequestTarget(
+        app::BindInboundRequestTarget(
             rejected_ctx,
-            proxy::InboundRequestTarget{
+            app::InboundRequestTarget{
                 is_udp ? common::Network::UDP : common::Network::TCP,
                 std::move(hdr.target),
                 std::move(hdr.forwarded)});
@@ -1067,9 +1058,9 @@ private:
                 io_context, sid, reply_queue);
         }
         sub_state->ctx.InitSubstreamFrom(parent_ctx);
-        proxy::BindInboundRequestTarget(
+        app::BindInboundRequestTarget(
             sub_state->ctx,
-            proxy::InboundRequestTarget{
+            app::InboundRequestTarget{
                 is_udp ? common::Network::UDP : common::Network::TCP,
                 std::move(hdr.target),
                 std::move(hdr.forwarded)});

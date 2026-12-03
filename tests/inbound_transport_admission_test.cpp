@@ -8,7 +8,7 @@
 #include "app/group_coordinator.hpp"
 #include "common/session.hpp"
 #include "transport/transport_stack.hpp"
-#include "proxy/inbound_admission.hpp"
+#include "proxy/inbound_process.hpp"
 
 #include <asio/co_spawn.hpp>
 #include <asio/bind_cancellation_slot.hpp>
@@ -86,7 +86,6 @@ public:
     void ShutdownWrite() override {}
     void Cancel() noexcept override { NotifyCancellation(); }
     void Close() override { NotifyClosed(); }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return true; }
 };
 
@@ -110,8 +109,8 @@ public:
         Session() = default;
         Session(const Session&) = delete;
         Session(Session&&) = delete;
-        net::awaitable<tl::expected<proxy::AuthenticatedInbound, common::ErrorCode>>
-        Authenticate(transport::AsyncStream&, proxy::InboundAuthentication authentication,
+        net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
+        Authenticate(transport::AsyncStream&, app::InboundAuthentication authentication,
                      proxy::InboundContext&) {
             co_return std::move(authentication).Bind(common::UserProfile{}, std::nullopt);
         }
@@ -355,7 +354,7 @@ TEST(InboundTransportAdmission, PhysicalSourceIpFloorIsSharedAndTransferredToChi
 }  // namespace
 
 // Replace the external transport builder; the PROXY protocol reader is unused.
-net::awaitable<transport::InboundTransportBuildResult> transport::BuildInboundTransport(app::GroupCoordinator&, net::io_context&,
+net::awaitable<transport::InboundTransportBuildResult> transport::BuildInboundTransport(transport::XHttpSessionCoordinator&, net::io_context&,
     std::unique_ptr<transport::AsyncStream> raw, const transport::StreamSettings&, transport::SslContext*, uint64_t,
     std::shared_ptr<transport::InboundTransportStreamHandler> streams, transport::InboundTransportMetadata* metadata,
     const transport::InboundFallbackContext*) {

@@ -1,4 +1,5 @@
 #include "app/inbound_handler.hpp"
+#include "app/dns.hpp"
 #include "app/inbound_admission.hpp"
 #include "app/rate_limiter.hpp"
 #include "app/request_load.hpp"
@@ -320,27 +321,30 @@ InboundHandler::PrepareAcceptedTCP(
     }
     // The physical reservation above stays held while a REALITY fallback runs
     // inside the transport build.
-    const transport::InboundFallbackContext fallback{
-        .ctx = ctx,
-        .stats = stats,
-        .timeouts = timeouts,
-        .dns_service = dns_service,
-        .relay = +[](net::io_context& relay_io,
-                     transport::Link inbound_link,
-                     transport::Link outbound_link,
-                     common::Context& relay_ctx,
-                     app::StatsShard& relay_stats,
-                     const infra::TimeoutsConfig& relay_timeouts,
-                     common::MultiBuffer first_payload) -> net::awaitable<void> {
+    struct RealityFallbackContext final : transport::InboundFallbackContext {
+        app::StatsShard& stats;
+        RealityFallbackContext(common::Context& session_ctx,
+                               const infra::TimeoutsConfig& session_timeouts,
+                               transport::DnsResolver* resolver,
+                               app::StatsShard& shard) noexcept
+            : InboundFallbackContext(session_ctx, session_timeouts, resolver)
+            , stats(shard) {}
+
+        net::awaitable<void> Relay(
+            net::io_context& relay_io,
+            transport::Link inbound_link,
+            transport::Link outbound_link,
+            common::MultiBuffer first_payload) const override {
             (void)co_await app::DoRelayLink(
-                relay_io, inbound_link, outbound_link, relay_ctx, relay_stats,
+                relay_io, inbound_link, outbound_link, ctx, stats,
                 app::RelayConfig{
-                    .uplink_only = relay_timeouts.UplinkOnlyTimeout(),
-                    .downlink_only = relay_timeouts.DownlinkOnlyTimeout(),
+                    .uplink_only = timeouts.UplinkOnlyTimeout(),
+                    .downlink_only = timeouts.DownlinkOnlyTimeout(),
                 },
                 common::MultiBufferBatch(std::move(first_payload)));
-        },
+        }
     };
+    const RealityFallbackContext fallback{ctx, timeouts, dns_service, stats};
     auto build_result = co_await transport::BuildInboundTransport(
         environment_.coordinator,
         io_context,
@@ -599,17 +603,11 @@ net::awaitable<void> InboundHandler::ProcessLogicalMessageChannel(
     }
     metadata = {};
 
-    InboundSubstreamAdmission accounting(stats);
     try {
-        if (auto pending = InboundSubstreamAdmission::Reserve(environment_, ctx);
-            pending && !accounting.Hold(co_await std::move(*pending), ctx, stats)) {
-            channel->Close();
-            co_return;
-        }
         routing::DispatchRequest request{channel->AsLink()};
         request.udp_addressing = routing::UdpAddressing::PerPacket;
-        (void)co_await DispatchAuthenticatedInbound(
-            dispatcher, io_context, receiver_.dispatch_policy,
+        (void)co_await DispatchAdmittedSubstream(
+            environment_, dispatcher, io_context, receiver_.dispatch_policy,
             std::move(request), ctx, stats, timeouts);
     } catch (...) {
         CountEscapedInboundFailure(ctx, stats);
@@ -705,6 +703,125 @@ std::unique_ptr<transport::QuicListener> NewQuicListener(
     if (worker_count == 0 || worker_id >= worker_count)
         throw std::invalid_argument("invalid QUIC worker topology");
     return registration->create_quic_listener(worker_id, worker_count, io, std::move(environment));
+}
+
+namespace {
+
+struct QuicPhysicalCarrierLease final : transport::QuicCarrierLease {
+    explicit QuicPhysicalCarrierLease(ConnectionLimiter::Reservation value) noexcept
+        : reservation(std::move(value)) {}
+    ConnectionLimiter::Reservation reservation;
+};
+
+struct QuicOnlineSessionLease final : transport::QuicAuthenticatedSessionLease {
+    explicit QuicOnlineSessionLease(UserOnlineSessionGuard value) noexcept
+        : guard(std::move(value)) {}
+    UserOnlineSessionGuard guard;
+};
+
+class InboundQuicCarrierHost final : public transport::QuicCarrierHost {
+public:
+    explicit InboundQuicCarrierHost(DatagramSessionEnvironment value)
+        : environment_(std::move(value)) {
+        if (!environment_.admission || !environment_.prepared || !environment_.handler ||
+            !environment_.dispatcher || !environment_.request_load) {
+            throw std::invalid_argument("incomplete Hysteria listener environment");
+        }
+        settings_ = environment_.prepared->settings
+            ? std::get_if<transport::HysteriaSettings>(environment_.prepared->settings.get())
+            : nullptr;
+        if (!settings_) throw std::invalid_argument("missing Hysteria settings");
+        const auto& security = environment_.handler->ReceiverSettings().stream_settings.prepared_security;
+        ssl_context_ = security ? security->Context() : nullptr;
+        if (!ssl_context_) throw std::invalid_argument("missing prepared Hysteria TLS context");
+    }
+
+    const transport::HysteriaSettings& Settings() const noexcept override { return *settings_; }
+    const transport::SslContext& ServerSslContext() const noexcept override { return *ssl_context_; }
+    std::chrono::seconds HandshakeTimeout() const noexcept override {
+        return environment_.timeouts.HandshakeTimeout();
+    }
+    std::chrono::seconds IdleTimeout() const noexcept override {
+        return environment_.timeouts.IdleTimeout();
+    }
+
+    void PopulateInboundContext(common::Context& ctx) const override {
+        const auto& receiver = environment_.handler->ReceiverSettings();
+        ctx.inbound.tag = receiver.inbound_tag;
+        ctx.inbound.accounting_key = receiver.accounting_key;
+        if (const auto* route_tags = receiver.RouteInboundTags()) {
+            ctx.inbound.tags.reserve(route_tags->size());
+            for (const auto& tag : *route_tags) ctx.inbound.tags.emplace_back(tag);
+        }
+    }
+
+    void OnConnectionAccepted() const noexcept override {
+        environment_.admission->stats.OnConnectionAccepted();
+    }
+    void OnConnectionClosed() const noexcept override {
+        environment_.admission->stats.OnConnectionClosed();
+    }
+    void OnPhysicalConnectionOpened() const noexcept override {
+        environment_.request_load->OnPhysicalConnectionOpened();
+    }
+    void OnPhysicalConnectionClosed() const noexcept override {
+        environment_.request_load->OnPhysicalConnectionClosed();
+    }
+    void OnError() const noexcept override {
+        environment_.admission->stats.OnError();
+    }
+
+    net::awaitable<std::unique_ptr<transport::QuicCarrierLease>>
+    ReserveCarrier(common::Context& ctx) const override {
+        auto reservation = co_await environment_.handler->ReservePhysicalCarrier(ctx);
+        if (!reservation) co_return nullptr;
+        co_return std::make_unique<QuicPhysicalCarrierLease>(std::move(*reservation));
+    }
+
+    net::awaitable<transport::QuicAuthResult> AuthenticateCarrier(
+        net::io_context& io_context,
+        std::shared_ptr<common::Context> session_ctx,
+        const std::array<uint8_t, 32>& credential_hash,
+        const transport::QuicCarrierLease& carrier_lease) const override {
+        const auto& physical = static_cast<const QuicPhysicalCarrierLease&>(carrier_lease);
+        auto admitted = co_await environment_.handler->AdmitHysteriaCarrier(
+            io_context, *environment_.dispatcher, *environment_.request_load,
+            environment_.timeouts, std::move(session_ctx), credential_hash,
+            physical.reservation);
+        transport::QuicAuthResult result;
+        switch (admitted.status) {
+            case PreAuthenticatedCarrierStatus::Admitted:
+                result.status = transport::QuicAuthStatus::Admitted;
+                if (admitted.online_session) {
+                    result.session_lease = std::make_unique<QuicOnlineSessionLease>(
+                        std::move(*admitted.online_session));
+                }
+                result.stream_sink = std::move(admitted.stream_sink);
+                break;
+            case PreAuthenticatedCarrierStatus::AuthFailed:
+                result.status = transport::QuicAuthStatus::AuthFailed;
+                break;
+            case PreAuthenticatedCarrierStatus::DeviceLimited:
+                result.status = transport::QuicAuthStatus::DeviceLimited;
+                break;
+            case PreAuthenticatedCarrierStatus::Limited:
+                result.status = transport::QuicAuthStatus::Limited;
+                break;
+        }
+        co_return result;
+    }
+
+private:
+    DatagramSessionEnvironment environment_;
+    const transport::HysteriaSettings* settings_ = nullptr;
+    const transport::SslContext* ssl_context_ = nullptr;
+};
+
+}  // namespace
+
+std::shared_ptr<const transport::QuicCarrierHost> MakeQuicCarrierHost(
+    DatagramSessionEnvironment environment) {
+    return std::make_shared<const InboundQuicCarrierHost>(std::move(environment));
 }
 
 std::optional<BuildRequest> PrepareBuildRequest(

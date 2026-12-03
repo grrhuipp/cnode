@@ -1,9 +1,8 @@
-#include "transport/xhttp_upload_relay.hpp"
-#include "app/worker_extension.hpp"
+#include "xhttp_upload_relay.hpp"
 
 #include "common/allocator.hpp"
 #include "common/error.hpp"
-#include "transport/xhttp_session.hpp"
+#include "xhttp_session.hpp"
 
 #include <asio/as_tuple.hpp>
 #include <asio/this_coro.hpp>
@@ -31,6 +30,11 @@ constexpr int64_t kStreamWindow = 1024 * 1024;
 constexpr size_t kCreditBatch = 64 * 1024;
 // Concurrent uploads from one Worker toward one other Worker.
 constexpr size_t kMaxUploadSlots = 64 * 1024;
+// Maximum client-driven upload messages queued in one peer backlog before
+// producers apply backpressure instead of growing backlog memory unboundedly.
+constexpr size_t kMaxDataBacklog = 512;
+// Maximum early messages parked for a reserved session token before BindSession.
+constexpr size_t kMaxParkedMessages = 1024;
 
 void FreePayload(RelayMessage& message) noexcept {
     ReleaseWorkerMessage(message);
@@ -73,6 +77,7 @@ struct XHttpUploadRelay::State {
         uint32_t next_generation = 0;
         size_t packet_bytes = 0;
         std::vector<common::SignalChannel*> budget_waiters;
+        std::vector<common::SignalChannel*> backlog_waiters;
         // Session side: stream uploads arriving from this peer.
         std::unordered_map<uint64_t, XHttpRemoteUploadStream*> streams;
         // Session side: streams whose open waits for its session token to
@@ -102,11 +107,18 @@ struct XHttpUploadRelay::State {
 
     void Post(size_t to, RelayMessage message) { endpoint.Post(to, message); }
 
-    // Takes the message into `parked`; the caller's copy no longer owns it.
-    static void Park(common::RingDeque<std::pair<size_t, RelayMessage>>& parked,
-                     size_t from, RelayMessage& message) {
+    void OnBacklogDrained(size_t to) noexcept {
+        for (auto* waiter : links[to].backlog_waiters) common::TrySendNoexcept(*waiter);
+    }
+
+    // Takes the message into `parked` when within cap; returns false on overflow.
+    [[nodiscard]] static bool Park(
+        common::RingDeque<std::pair<size_t, RelayMessage>>& parked,
+        size_t from, RelayMessage& message) {
+        if (parked.size() >= kMaxParkedMessages) return false;
         parked.push_back({from, message});
         message.payload = nullptr;
+        return true;
     }
 
     void Dispatch(size_t from, RelayMessage& message);
@@ -114,13 +126,13 @@ struct XHttpUploadRelay::State {
     void OnStreamOpen(size_t from, RelayMessage& message);
     void OnUploadReply(size_t from, const RelayMessage& message) noexcept;
 
-    // Null session and false: unknown token. Null session and true: parked.
+    // Null session and false: unknown token or park cap reached. Null session and true: parked.
     [[nodiscard]] std::pair<XHttpPacketUpSession*, bool> SessionFor(
         size_t from, RelayMessage& message) {
         const auto found = sessions.find(message.session);
         if (found == sessions.end()) return {nullptr, false};
         if (!found->second.session) {
-            Park(found->second.parked, from, message);
+            if (!Park(found->second.parked, from, message)) return {nullptr, false};
             return {nullptr, true};
         }
         return {found->second.session, false};
@@ -262,7 +274,6 @@ public:
         Wake();
     }
     void CloseAbortive() override { Close(); }
-    int NativeHandle() const override { return -1; }
     bool IsOpen() const override { return !closed_; }
 
 private:
@@ -341,7 +352,14 @@ void XHttpUploadRelay::State::Dispatch(size_t from, RelayMessage& message) {
         if (const auto parked = link.parked_streams.find(key); parked != link.parked_streams.end()) {
             const auto entry = sessions.find(parked->second);
             if (entry != sessions.end() && !entry->second.session) {
-                Park(entry->second.parked, from, message);
+                if (Park(entry->second.parked, from, message)) return;
+                link.parked_streams.erase(parked);
+                common::MaybeShrinkHashContainer(link.parked_streams);
+                FreePayload(message);
+                Post(from, RelayMessage{
+                    .kind = RelayKind::StreamClosed,
+                    .slot = message.slot,
+                    .generation = message.generation});
                 return;
             }
             link.parked_streams.erase(parked);
@@ -569,8 +587,25 @@ net::awaitable<XHttpCommit> XHttpUploadRelay::SendPacket(
     size_t reserved, common::CancellationSource& cancellation) {
     auto& state = *state_;
     auto& link = state.links[owner];
+    while (!state.endpoint.IsPeerClosed(owner) &&
+           state.endpoint.BacklogSize(owner) >= kMaxDataBacklog) {
+        common::SignalChannel backlog_wake(state.io.get_executor(), 1);
+        link.backlog_waiters.push_back(&backlog_wake);
+        struct Unregister {
+            std::vector<common::SignalChannel*>& waiters;
+            common::SignalChannel* wake;
+            ~Unregister() { std::erase(waiters, wake); }
+        } unregister{link.backlog_waiters, &backlog_wake};
+        SlotWait backlog_watch(backlog_wake);
+        if (co_await WaitOnce(backlog_wake, backlog_watch, cancellation)) {
+            payload.clear();
+            state.ReleasePacketBytes(owner, reserved);
+            co_return XHttpCommit::Missing;
+        }
+    }
     const auto index_in_link = state.AllocateSlot(link);
     if (!index_in_link) {
+        payload.clear();
         state.ReleasePacketBytes(owner, reserved);
         co_return XHttpCommit::Rejected;
     }
@@ -643,18 +678,39 @@ net::awaitable<void> XHttpUploadRelay::PumpStream(
             .kind = kind, .slot = *index_in_link, .generation = generation,
             .session = token, .payload = payload});
     };
+    SlotWait watch(wake);
+    const auto wait_backlog_room = [&]() -> net::awaitable<void> {
+        while (!slot.finished && !state.endpoint.IsPeerClosed(owner) &&
+               state.endpoint.BacklogSize(owner) >= kMaxDataBacklog) {
+            link.backlog_waiters.push_back(&wake);
+            struct Unregister {
+                std::vector<common::SignalChannel*>& waiters;
+                common::SignalChannel* wake;
+                ~Unregister() { std::erase(waiters, wake); }
+            } unregister{link.backlog_waiters, &wake};
+            if (co_await WaitOnce(wake, watch, upload.Cancellation())) {
+                throw IoSystemError(io_error::operation_aborted, "xhttp upload cancelled");
+            }
+        }
+    };
     try {
+        co_await wait_backlog_room();
+        if (slot.finished) co_return;
         send(RelayKind::StreamOpen);
     } catch (...) {
         // Never opened: no StreamClosed will come.
         slot.finished = true;
         throw;
     }
-    SlotWait watch(wake);
     try {
         for (;;) {
-            while (slot.credit <= 0 && !slot.finished) {
-                if (co_await WaitOnce(wake, watch, upload.Cancellation())) {
+            while ((slot.credit <= 0 ||
+                    (!state.endpoint.IsPeerClosed(owner) &&
+                     state.endpoint.BacklogSize(owner) >= kMaxDataBacklog)) &&
+                   !slot.finished) {
+                if (state.endpoint.BacklogSize(owner) >= kMaxDataBacklog) {
+                    co_await wait_backlog_room();
+                } else if (co_await WaitOnce(wake, watch, upload.Cancellation())) {
                     throw IoSystemError(io_error::operation_aborted, "xhttp upload cancelled");
                 }
             }
@@ -676,18 +732,12 @@ net::awaitable<void> XHttpUploadRelay::PumpStream(
     }
 }
 
-namespace {
-const bool kXHttpUploadRelayExtensionRegistered = [] {
-    app::RegisterWorkerExtension(app::WorkerExtension{
-        .install_mesh = [](std::span<net::io_context*> contexts) {
-            common::InstallWorkerMesh<XHttpUploadRelay>(contexts);
-        },
-        .stop_mesh = [](net::io_context& io) noexcept {
-            common::StopWorkerMesh<XHttpUploadRelay>(io);
-        },
-    });
-    return true;
-}();
-}  // namespace
+void InstallXHttpWorkerMesh(std::span<net::io_context*> contexts) {
+    common::InstallWorkerMesh<XHttpUploadRelay>(contexts);
+}
+
+void StopXHttpWorkerMesh(net::io_context& io_context) noexcept {
+    common::StopWorkerMesh<XHttpUploadRelay>(io_context);
+}
 
 }  // namespace transport

@@ -14,9 +14,9 @@
 #include <vector>
 
 
-namespace app {
-class DNSWorker;
-}  // namespace app
+namespace transport {
+class DnsResolver;
+}  // namespace transport
 
 namespace api {
 
@@ -162,7 +162,7 @@ public:
 [[nodiscard]] std::unique_ptr<API> CreatePanelClient(
     net::io_context& io_context,
     Config config,
-    app::DNSWorker& dns_service);
+    transport::DnsResolver& dns_service);
 
 }  // namespace api
 

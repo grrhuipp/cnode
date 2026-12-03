@@ -1,5 +1,5 @@
-#include "proxy/anytls/anytls_codec.hpp"
-#include "proxy/handshake_errors.hpp"
+#include "anytls_codec.hpp"
+#include "../handshake_errors.hpp"
 #include "proxy/anytls_padding.hpp"
 #include "common/byte_reader.hpp"
 #include "common/binary_text_codec.hpp"
@@ -461,133 +461,191 @@ WriteAnyTlsBuffersAsFramesWithPadding(transport::AsyncStream& stream,
         stream, scheme.RecordFor(packet_index), cmd, sid, buffers);
 }
 
-net::awaitable<tl::expected<AnyTlsFrameHeader, common::ErrorCode>>
-ReadAnyTlsFrameHeader(transport::AsyncStream& stream) {
-    std::array<uint8_t, kFrameHeaderSize> header{};
-    size_t filled = 0;
-    while (filled < header.size()) {
-        size_t n = 0;
+namespace {
+
+bool TryPullChunk(transport::AsyncStream& stream, common::MultiBuffer& out) noexcept {
+    while (stream.TryReadMultiBuffer(out)) {
+        if (!out.empty()) return true;
+    }
+    return false;
+}
+
+AnyTlsFrameHeader DecodeBufferedHeader(common::MultiBuffer& pending) noexcept {
+    const auto header = pending.PrefixSpan(kFrameHeaderSize);
+    const AnyTlsFrameHeader out{
+        .cmd = header[0],
+        .sid = common::LoadU32BE(header.data() + 1),
+        .length = common::LoadU16BE(header.data() + 5),
+    };
+    pending.DropPrefixBytes(kFrameHeaderSize);
+    return out;
+}
+
+}  // namespace
+
+std::optional<AnyTlsFrameHeader> AnyTlsFrameReader::TryReadHeader() noexcept {
+    while (pending_.byte_size() < kFrameHeaderSize) {
+        common::MultiBuffer chunk;
+        if (!TryPullChunk(stream_, chunk)) return std::nullopt;
         try {
-            n = co_await stream.AsyncRead(
-                net::buffer(header.data() + filled, header.size() - filled));
-        } catch (const IoSystemError& error) {
-            co_return tl::unexpected(
-                proxy::ClassifyExactReadException(stream, error, filled != 0));
+            chunk.MoveTo(pending_, true);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    return DecodeBufferedHeader(pending_);
+}
+
+bool AnyTlsFrameReader::TryReadPayload(
+    uint16_t length,
+    tl::expected<common::MultiBuffer, common::ErrorCode>& out) noexcept {
+    if (length == 0) {
+        out = common::MultiBuffer{};
+        return true;
+    }
+    while (pending_.byte_size() < length) {
+        common::MultiBuffer chunk;
+        if (!TryPullChunk(stream_, chunk)) return false;
+        try {
+            chunk.MoveTo(pending_, true);
         } catch (const std::bad_alloc&) {
+            pending_.clear();
+            out = tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
+            return true;
+        }
+    }
+    common::MultiBuffer payload;
+    if (!pending_.MovePrefixTo(payload, length)) {
+        pending_.clear();
+        out = tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
+        return true;
+    }
+    out = std::move(payload);
+    return true;
+}
+
+bool AnyTlsFrameReader::TryDiscardPayload(uint16_t& remaining) noexcept {
+    remaining = static_cast<uint16_t>(remaining - pending_.DropPrefixBytes(remaining));
+    while (remaining > 0) {
+        common::MultiBuffer chunk;
+        if (!TryPullChunk(stream_, chunk)) return false;
+        const size_t drop = std::min<size_t>(remaining, chunk.byte_size());
+        chunk.DropPrefixBytes(drop);
+        remaining = static_cast<uint16_t>(remaining - drop);
+        if (!chunk.empty()) {
+            try {
+                chunk.MoveTo(pending_, true);
+            } catch (...) {
+                pending_.clear();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+net::awaitable<tl::expected<void, common::ErrorCode>>
+AnyTlsFrameReader::ReadNextChunk(common::MultiBuffer& out, bool started) {
+    if (TryPullChunk(stream_, out)) co_return tl::expected<void, common::ErrorCode>{};
+    pending_.ReleaseIfIdle();
+    try {
+        out = co_await stream_.ReadMultiBuffer();
+    } catch (const IoSystemError& error) {
+        pending_.clear();
+        co_return tl::unexpected(proxy::ClassifyExactReadException(stream_, error, started));
+    } catch (const std::bad_alloc&) {
+        pending_.clear();
+        co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
+    } catch (...) {
+        pending_.clear();
+        throw;
+    }
+    if (out.empty()) {
+        pending_.clear();
+        co_return tl::unexpected(proxy::ClassifyExactReadEof(stream_, started));
+    }
+    co_return tl::expected<void, common::ErrorCode>{};
+}
+
+net::awaitable<tl::expected<void, common::ErrorCode>>
+AnyTlsFrameReader::EnsureBuffered(size_t required, bool mid_frame) {
+    while (pending_.byte_size() < required) {
+        common::MultiBuffer incoming;
+        if (auto ok = co_await ReadNextChunk(incoming, mid_frame || !pending_.empty()); !ok) {
+            co_return ok;
+        }
+        try {
+            incoming.MoveTo(pending_, true);
+        } catch (const std::bad_alloc&) {
+            pending_.clear();
             co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
         }
-        if (n == 0) {
-            co_return tl::unexpected(proxy::ClassifyExactReadEof(stream, filled != 0));
-        }
-        filled += n;
     }
+    co_return tl::expected<void, common::ErrorCode>{};
+}
 
-    AnyTlsFrameHeader out;
-    out.cmd = header[0];
-    out.sid = common::LoadU32BE(header.data() + 1);
-    out.length = common::LoadU16BE(header.data() + 5);
-    co_return out;
+net::awaitable<tl::expected<AnyTlsFrameHeader, common::ErrorCode>>
+AnyTlsFrameReader::ReadHeader() {
+    if (auto fast = TryReadHeader()) co_return *fast;
+    if (auto ok = co_await EnsureBuffered(kFrameHeaderSize, false); !ok) {
+        co_return tl::unexpected(ok.error());
+    }
+    co_return DecodeBufferedHeader(pending_);
 }
 
 net::awaitable<tl::expected<std::string, common::ErrorCode>>
-ReadFrameText(transport::AsyncStream& stream, uint16_t length) {
-    if (length == 0) {
-        co_return std::string{};
+AnyTlsFrameReader::ReadText(uint16_t length) {
+    if (length == 0) co_return std::string{};
+    if (auto ok = co_await EnsureBuffered(length, true); !ok) {
+        co_return tl::unexpected(ok.error());
     }
+    const auto bytes = pending_.PrefixSpan(length);
     std::string text;
     try {
-        text.resize(std::min<size_t>(length, 256));
+        text.assign(reinterpret_cast<const char*>(bytes.data()), length);
     } catch (const std::bad_alloc&) {
+        pending_.clear();
         co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
     }
-    size_t filled = 0;
-    while (filled < length) {
-        if (filled == text.size()) {
-            try {
-                text.resize(std::min<size_t>(length, text.size() * 2));
-            } catch (const std::bad_alloc&) {
-                co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
-            }
-        }
-        const size_t want = std::min<size_t>(length - filled, text.size() - filled);
-        size_t n = 0;
-        try {
-            n = co_await stream.AsyncRead(net::buffer(text.data() + filled, want));
-        } catch (const IoSystemError& error) {
-            co_return tl::unexpected(
-                proxy::ClassifyExactReadException(stream, error, true));
-        } catch (const std::bad_alloc&) {
-            co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
-        }
-        if (n == 0) {
-            co_return tl::unexpected(proxy::ClassifyExactReadEof(stream, true));
-        }
-        filled += n;
-    }
+    pending_.DropPrefixBytes(length);
     co_return text;
 }
 
 net::awaitable<tl::expected<void, common::ErrorCode>>
-DiscardFramePayload(transport::AsyncStream& stream, uint16_t length) {
-    std::array<uint8_t, 512> scratch{};
-    size_t remaining = length;
+AnyTlsFrameReader::DiscardPayload(uint16_t length) {
+    uint16_t remaining = length;
+    if (TryDiscardPayload(remaining)) co_return tl::expected<void, common::ErrorCode>{};
     while (remaining > 0) {
-        const size_t want = std::min(remaining, scratch.size());
-        size_t n = 0;
-        try {
-            n = co_await stream.AsyncRead(net::buffer(scratch.data(), want));
-        } catch (const IoSystemError& error) {
-            co_return tl::unexpected(
-                proxy::ClassifyExactReadException(stream, error, true));
-        } catch (const std::bad_alloc&) {
-            co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
+        common::MultiBuffer incoming;
+        if (auto ok = co_await ReadNextChunk(incoming, true); !ok) co_return ok;
+        const size_t drop = std::min<size_t>(remaining, incoming.byte_size());
+        incoming.DropPrefixBytes(drop);
+        remaining = static_cast<uint16_t>(remaining - drop);
+        if (!incoming.empty()) {
+            try {
+                incoming.MoveTo(pending_, true);
+            } catch (const std::bad_alloc&) {
+                pending_.clear();
+                co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
+            }
         }
-        if (n == 0) {
-            co_return tl::unexpected(proxy::ClassifyExactReadEof(stream, true));
-        }
-        remaining -= n;
     }
     co_return tl::expected<void, common::ErrorCode>{};
 }
 
 net::awaitable<tl::expected<common::MultiBuffer, common::ErrorCode>>
-ReadFramePayload(transport::AsyncStream& stream, uint16_t length) {
-    if (length == 0) {
-        co_return common::MultiBuffer{};
+AnyTlsFrameReader::ReadPayload(uint16_t length) {
+    tl::expected<common::MultiBuffer, common::ErrorCode> fast;
+    if (TryReadPayload(length, fast)) co_return std::move(fast);
+    if (auto ok = co_await EnsureBuffered(length, true); !ok) {
+        co_return tl::unexpected(ok.error());
     }
-    common::BufferGuard buffer{common::Buffer::New()};
-    if (!buffer) {
+    common::MultiBuffer out;
+    if (!pending_.MovePrefixTo(out, length)) {
+        pending_.clear();
         co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
     }
-    size_t filled = 0;
-    while (filled < length) {
-        if (filled == buffer->capacity) {
-            const size_t next_cap = std::min<size_t>(length, buffer->capacity * 2);
-            common::BufferGuard grown{common::Buffer::New(next_cap)};
-            if (!grown) {
-                co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
-            }
-            std::memcpy(grown->data, buffer->data, filled);
-            grown->Produce(filled);
-            buffer = std::move(grown);
-        }
-        const size_t want = std::min<size_t>(length - filled, buffer->Available());
-        size_t n = 0;
-        try {
-            n = co_await stream.AsyncRead(net::buffer(buffer->Tail().data(), want));
-        } catch (const IoSystemError& error) {
-            co_return tl::unexpected(
-                proxy::ClassifyExactReadException(stream, error, true));
-        } catch (const std::bad_alloc&) {
-            co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
-        }
-        if (n == 0) {
-            co_return tl::unexpected(proxy::ClassifyExactReadEof(stream, true));
-        }
-        buffer->Produce(n);
-        filled += n;
-    }
-    co_return common::MultiBuffer{std::move(buffer)};
+    co_return out;
 }
 
 

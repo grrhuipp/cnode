@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include "common/hash.hpp"
 #include "transport/xhttp_session.hpp"
+#include <array>
 #include <cstdlib>
 #include <unordered_map>
 
@@ -33,4 +35,15 @@ TEST(XhttpPacketSessionKey, IsolatesSessionIdsAndInboundNamespaces) {
     EXPECT_EQ(first_it->second, 1);
     EXPECT_EQ(second_it->second, 2);
     EXPECT_EQ(other_it->second, 3);
+
+    const ::transport::XHttpPacketSessionKeyHash hasher{};
+    EXPECT_EQ(hasher(::transport::XHttpPacketSessionKey{"shared-session", "inbound-a"}),
+              hasher(::transport::XHttpPacketSessionKeyRef{"shared-session", "inbound-a"}));
+    EXPECT_NE(hasher(::transport::XHttpPacketSessionKeyRef{"ab", "c"}),
+              hasher(::transport::XHttpPacketSessionKeyRef{"a", "bc"}));
+
+    const std::array<uint8_t, 8> sample{1, 2, 3, 4, 5, 6, 7, 8};
+    EXPECT_EQ(::common::ProcessSipHash24(sample), ::common::ProcessSipHash24(sample));
+    const std::array<uint8_t, 8> flipped{1, 2, 3, 4, 5, 6, 7, 9};
+    EXPECT_NE(::common::ProcessSipHash24(sample), ::common::ProcessSipHash24(flipped));
 }
