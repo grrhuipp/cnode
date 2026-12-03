@@ -144,10 +144,10 @@ struct StoreEntry {
     return !weak.expired() && !weak.owner_before(shared) && !shared.owner_before(weak);
 }
 
-class TicketDirectoryService final : public net::execution_context::service {
+class TicketDirectoryService final : public app::CoordinatorService {
 public:
-    inline static net::execution_context::id id;
-    explicit TicketDirectoryService(net::execution_context& context) : service(context) {}
+    TicketDirectoryService() = default;
+    ~TicketDirectoryService() noexcept override { stores_.clear(); }
 
     VlessEncryptionServerTicketStore& GetOrCreate(
         std::shared_ptr<const VlessEncryptionConfig> config, std::string_view tag) {
@@ -185,7 +185,6 @@ private:
         }
     }
 
-    void shutdown() override { stores_.clear(); }
     std::unordered_map<StoreKey, StoreEntry, StoreKeyHash, StoreKeyEqual> stores_;
 };
 
@@ -205,8 +204,8 @@ net::awaitable<bool> AuthenticateVlessTicket(
             const auto now = Clock::now();
             const auto expires = ticket.issued_at + std::chrono::seconds(ticket.seconds);
             if (ticket.seconds == 0 || expires <= now) return false;
-            auto& store = net::use_service<TicketDirectoryService>(
-                coordinator.Services()).GetOrCreate(std::move(config), tag);
+            auto& store = coordinator.ServiceOf<TicketDirectoryService>()
+                .GetOrCreate(std::move(config), tag);
             store.Store(ticket.ticket, ticket.pfs_key, ticket.seconds, ticket.issued_at);
             return store.BindIdentity(ticket.ticket, identity, now);
         });
@@ -223,8 +222,8 @@ net::awaitable<std::optional<Resumed>> LookupVlessTicket(
     return coordinator.PostCall(
         [&coordinator, config = std::move(config), tag = std::move(owned_tag),
          ticket, nfs = std::move(nfs)]() -> std::optional<Resumed> {
-            auto* store = net::use_service<TicketDirectoryService>(
-                coordinator.Services()).Find(config, tag);
+            auto* store = coordinator.ServiceOf<TicketDirectoryService>()
+                .Find(config, tag);
             return store ? store->Lookup(ticket, nfs, Clock::now()) : std::nullopt;
         });
 }

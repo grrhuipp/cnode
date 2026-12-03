@@ -887,7 +887,7 @@ public:
           reply_queue(main_signal), client_reads(io_context, main_signal) {}
     MuxServerSession(const MuxServerSession&) = delete;
     MuxServerSession& operator=(const MuxServerSession&) = delete;
-    net::awaitable<app::RelayResult> Run() {
+    net::awaitable<common::RelayResult> Run() {
         try {
     if (!client_link.Valid()) {
         client_control.CloseAbortive();
@@ -1436,12 +1436,12 @@ private:
     std::array<uint8_t, 2 + 4 + 1 + common::kMaxBaseEncodedAddressSize + 2> write_frame_{};
     bool running = true;
     bool client_input_done = false;
-    app::RelayResult result;
+    common::RelayResult result;
 };
 
 }  // namespace
 
-net::awaitable<app::RelayResult> ServeMuxInbound(
+net::awaitable<common::RelayResult> ServeMuxInbound(
     net::io_context& io_context,
     transport::Link client_link,
     transport::AsyncStream& client_control,
@@ -1461,7 +1461,7 @@ net::awaitable<app::RelayResult> ServeMuxInbound(
     } catch (...) {
         stats.OnError();
         client_control.CloseAbortive();
-        app::RelayResult result;
+        common::RelayResult result;
         result.error = transport::ClassifyFailure(std::current_exception(), common::ErrorCode::INTERNAL);
         co_return result;
     }

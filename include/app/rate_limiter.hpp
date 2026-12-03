@@ -132,7 +132,6 @@ public:
         std::string_view tag, std::string_view ip,
         std::optional<AuthCredentialKey> credential = std::nullopt);
 private:
-    class Service;
     ConnectionLimiter(const RateLimitConfig& config, std::shared_ptr<GroupCoordinator> coordinator);
     net::awaitable<Admission> ReservePhysical(
         std::string_view tag, std::string_view ip, bool check_ban, bool client_ip);

@@ -7,6 +7,7 @@
 #include "common/hash.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -182,13 +183,32 @@ public:
         const std::optional<AuthCredentialKey>& ip_ban_key,
         std::optional<AuthCredentialKey> credential = std::nullopt,
         uint64_t now = NowSeconds()) {
-        if (ip_ban_key && TracksAuthBan())
-            ip_failures_->Record(*ip_ban_key, cfg_.ip_ban, now);
+        if (ip_ban_key && TracksAuthBan()) {
+            PublishBanWatermark(
+                max_ip_ban_until_,
+                ip_failures_->Record(*ip_ban_key, cfg_.ip_ban, now));
+        }
         if (credential) {
             if (!credential_failures_)
                 credential_failures_ = AllocateZeroedTable<FailureTable>();
-            credential_failures_->Record(*credential, kCredentialBan, now);
+            PublishBanWatermark(
+                max_credential_ban_until_,
+                credential_failures_->Record(*credential, kCredentialBan, now));
         }
+    }
+
+    // Lock-free monotonic steady-clock watermark check (acquire pairs with
+    // release in PublishBanWatermark on the coordinator thread). When false,
+    // no entry in the corresponding failure table can have now < ban_until.
+    [[nodiscard]] bool HasActiveIpBan(uint64_t now = NowSeconds()) const noexcept {
+        if (!TracksAuthBan()) return false;
+        const uint64_t until = max_ip_ban_until_.load(std::memory_order_acquire);
+        return until != 0 && now < until;
+    }
+
+    [[nodiscard]] bool HasActiveCredentialBan(uint64_t now = NowSeconds()) const noexcept {
+        const uint64_t until = max_credential_ban_until_.load(std::memory_order_acquire);
+        return until != 0 && now < until;
     }
 
     [[nodiscard]] RejectReason CheckCredential(
@@ -219,8 +239,8 @@ private:
             return !Banned(now) &&
                 (failures == 0 || now - window_start >= config.window_seconds);
         }
-        void Record(const infra::AuthFailureLimitConfig& config, uint64_t now) noexcept {
-            if (Banned(now)) return; // 拒绝期内既不计数，也不续封。
+        [[nodiscard]] uint64_t Record(const infra::AuthFailureLimitConfig& config, uint64_t now) noexcept {
+            if (Banned(now)) return ban_until; // 拒绝期内既不计数，也不续封。
             if (failures == 0 || now - window_start >= config.window_seconds) {
                 failures = 0;
                 window_start = now;
@@ -229,7 +249,9 @@ private:
                 ban_until = now > std::numeric_limits<uint64_t>::max() - config.ban_seconds
                     ? std::numeric_limits<uint64_t>::max() : now + config.ban_seconds;
                 failures = 0;
+                return ban_until;
             }
+            return 0;
         }
     };
 
@@ -260,15 +282,14 @@ private:
             }
             return RejectReason::NONE;
         }
-        void Record(const AuthCredentialKey& key, const infra::AuthFailureLimitConfig& config,
+        [[nodiscard]] uint64_t Record(const AuthCredentialKey& key, const infra::AuthFailureLimitConfig& config,
                     uint64_t now) noexcept {
             const size_t index = Index(key);
             Slot* reusable = nullptr;
             for (size_t i = 0; i < kProbe; ++i) {
                 auto& slot = slots_[(index + i) & kMask];
                 if (slot.occupied && slot.key == key) {
-                    slot.counter.Record(config, now);
-                    return;
+                    return slot.counter.Record(config, now);
                 }
                 if (!slot.occupied) {
                     if (!reusable) reusable = &slot;
@@ -276,11 +297,11 @@ private:
                 }
                 if (!reusable && slot.counter.Expired(config, now)) reusable = &slot;
             }
-            if (!reusable) return; // 探测窗口已满：该键不被跟踪。
+            if (!reusable) return 0; // 探测窗口已满：该键不被跟踪。
             reusable->key = key;
             reusable->counter = {};
             reusable->occupied = true;
-            reusable->counter.Record(config, now);
+            return reusable->counter.Record(config, now);
         }
     private:
         std::array<Slot, kSlotCount> slots_;
@@ -319,6 +340,14 @@ private:
         return idle;
     }
 
+    static void PublishBanWatermark(std::atomic<uint64_t>& watermark, uint64_t ban_until) noexcept {
+        if (ban_until == 0) return;
+        const uint64_t current = watermark.load(std::memory_order_relaxed);
+        if (ban_until > current) {
+            watermark.store(ban_until, std::memory_order_release);
+        }
+    }
+
     const RateLimitConfig cfg_;
     uint32_t total_ = 0;
     ZeroedTable<ConnectionSlots> connections_;
@@ -326,6 +355,8 @@ private:
     const std::optional<Fingerprint> ip_fingerprint_;
     const Fingerprint credential_fingerprint_;
     ZeroedTable<FailureTable> credential_failures_;
+    std::atomic<uint64_t> max_ip_ban_until_{0};
+    std::atomic<uint64_t> max_credential_ban_until_{0};
 };
 
 }  // namespace app

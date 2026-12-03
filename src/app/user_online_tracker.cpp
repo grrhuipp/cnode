@@ -72,7 +72,7 @@ void ReleaseDeviceCount(OnlineDeviceCounts& devices,
     }
 }
 
-struct DeviceQuota {
+struct DeviceQuota final : CoordinatorService {
     OnlineDeviceCounts devices;
 
     void Release(std::string_view tag, uint64_t user, std::string_view ip) noexcept {
@@ -80,24 +80,18 @@ struct DeviceQuota {
     }
 };
 
-struct DeviceQuotaService final : net::execution_context::service {
-    inline static net::execution_context::id id;
-    explicit DeviceQuotaService(net::execution_context& context)
-        : service(context), quota(std::make_shared<DeviceQuota>()) {}
-    void shutdown() override { quota.reset(); }
-    std::shared_ptr<DeviceQuota> quota;
-};
-
 } // namespace
 
 struct UserOnlineTracker::DeviceReservation final : GroupCoordinator::ReservedOperation {
     GroupCoordinator* coordinator = nullptr;
-    std::shared_ptr<DeviceQuota> quota;
     std::string tag;
     std::string ip;
     uint64_t user = 0;
     bool admitted = false;
-    void Invoke() noexcept { quota->Release(tag, user, ip); }
+    void Invoke() noexcept {
+        if (!coordinator || !coordinator->HasServices()) return;
+        coordinator->ServiceOf<DeviceQuota>().Release(tag, user, ip);
+    }
 };
 
 void UserOnlineTracker::DeviceReservationDeleter::operator()(
@@ -118,9 +112,14 @@ void UserOnlineSessionGuard::Reset() noexcept {
                 quota_reservation_->tag,
                 quota_reservation_->user,
                 quota_reservation_->ip);
+        } else if (local_user_id_ != 0) {
+            tracker->OnUserDisconnected(local_tag_, local_user_id_, local_ip_);
         }
     }
     quota_reservation_.reset();
+    local_tag_.clear();
+    local_ip_.clear();
+    local_user_id_ = 0;
 }
 
 net::awaitable<std::optional<UserOnlineSessionGuard>> UserOnlineTracker::TryConnectSession(
@@ -132,6 +131,18 @@ net::awaitable<std::optional<UserOnlineSessionGuard>> UserOnlineTracker::TryConn
         co_return std::optional<UserOnlineSessionGuard>(std::in_place);
     }
     const auto uid = static_cast<uint64_t>(user_id);
+    if (device_limit == 0) {
+        if (coordinator_.AdmissionClosed()) {
+            throw IoSystemError(net::error::operation_aborted);
+        }
+        (void)AcquireDeviceCount(devices_, tag, uid, client_ip, 0);
+        std::optional<UserOnlineSessionGuard> guard(std::in_place);
+        guard->local_tag_.assign(tag);
+        guard->local_ip_.assign(client_ip);
+        guard->local_user_id_ = uid;
+        guard->Arm(*this);
+        co_return std::move(guard);
+    }
     ReservationPtr reservation(new DeviceReservation());
     reservation->coordinator = &coordinator_;
     reservation->tag.assign(tag);
@@ -139,10 +150,9 @@ net::awaitable<std::optional<UserOnlineSessionGuard>> UserOnlineTracker::TryConn
     reservation->user = uid;
     reservation = co_await coordinator_.PostCall(
         [reservation = std::move(reservation), device_limit]() mutable -> ReservationPtr {
-            reservation->quota = net::use_service<DeviceQuotaService>(
-                reservation->coordinator->Services()).quota;
+            auto& quota = reservation->coordinator->ServiceOf<DeviceQuota>();
             if (!AcquireDeviceCount(
-                    reservation->quota->devices,
+                    quota.devices,
                     reservation->tag,
                     reservation->user,
                     reservation->ip,

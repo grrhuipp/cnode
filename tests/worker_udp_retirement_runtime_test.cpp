@@ -149,7 +149,12 @@ private:
 };
 
 thread_local FixtureState* g_state = nullptr;
-std::unique_ptr<::proxy::Inbound> MakeHandler(
+std::unique_ptr<::proxy::Inbound> MakeTcpHandler(
+    const ::app::AdmissionEnvironment&,
+    const ::app::BuildRequest&) {
+    return std::make_unique<UnexpectedStreamTestInbound>();
+}
+std::unique_ptr<::proxy::PacketInbound> MakeDatagramHandler(
     const ::app::AdmissionEnvironment&,
     const ::app::BuildRequest&) {
     if (!g_state) throw std::logic_error("fixture state not installed on Worker thread");
@@ -161,8 +166,8 @@ void RegisterProtocol() {
             .user_protocol = std::nullopt,
             .datagram_transport =
                 ::app::DatagramTransport::Packet,
-            .create_tcp_handler = MakeHandler,
-            .create_datagram_handler = MakeHandler,
+            .create_tcp_handler = MakeTcpHandler,
+            .create_datagram_handler = MakeDatagramHandler,
         });
         return true;
     }();

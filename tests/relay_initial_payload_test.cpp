@@ -383,7 +383,7 @@ net::awaitable<bool> TestInitialPayload(net::io_context& io, bool controlled, in
     common::Context context;
     const app::RelayConfig config{.uplink_only = 5s, .downlink_only = 5s,
                              .speed_limit = limited ? 1000u : 0u};
-    app::RelayResult result;
+    common::RelayResult result;
     const auto start = std::chrono::steady_clock::now();
     result = co_await app::DoRelayLink(io,
         transport::Link{&link, &link, controlled ? static_cast<transport::AsyncStream*>(&link) : nullptr},

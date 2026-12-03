@@ -1,7 +1,7 @@
 #pragma once
 
-#include "app/relay.hpp"
 #include "common/asio_types.hpp"
+#include "common/relay_result.hpp"
 #include "proxy/inbound_admission.hpp"
 #include "transport/link.hpp"
 
@@ -51,7 +51,7 @@ struct InboundSettings;
 // sub-sessions, so a TCP NEW frame breaks the whole parent connection.
 enum class MuxAllowedNetwork : uint8_t { Any, Udp };
 
-net::awaitable<app::RelayResult> ServeMuxInbound(
+net::awaitable<common::RelayResult> ServeMuxInbound(
     net::io_context& io_context,
     transport::Link client_link,
     transport::AsyncStream& client_control,
@@ -71,7 +71,7 @@ public:
                      MuxAllowedNetwork allowed) noexcept
         : link_(link), control_(control), allowed_(allowed) {}
 
-    net::awaitable<app::RelayResult> Run(InboundContext& context) override {
+    net::awaitable<common::RelayResult> Run(InboundContext& context) override {
         return ServeMuxInbound(
             context.io_context, link_, control_, context.dispatcher,
             context.settings, context.admission, context.session,

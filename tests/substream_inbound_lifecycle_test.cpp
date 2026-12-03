@@ -239,7 +239,7 @@ public:
     std::vector<Observation> observations;
     int overlapping_contexts = 0;
     int changed_contexts = 0;
-    net::awaitable<app::RelayResult> Dispatch(net::io_context& io,
+    net::awaitable<common::RelayResult> Dispatch(net::io_context& io,
         const routing::DispatchPolicy&, routing::DispatchRequest request,
         common::Context& ctx, app::StatsShard&, const infra::TimeoutsConfig&) override {
         const auto link = request.Endpoints();
@@ -284,11 +284,11 @@ public:
             co_await cleanup.async_wait(net::use_awaitable);
         }
         if (failure) std::rethrow_exception(failure);
-        co_return app::RelayResult{};
+        co_return common::RelayResult{};
     }
 };
 
-net::awaitable<app::RelayResult> RunMux(std::unique_ptr<transport::AsyncStream> stream,
+net::awaitable<common::RelayResult> RunMux(std::unique_ptr<transport::AsyncStream> stream,
     routing::Dispatcher& dispatcher, proxy::InboundSettings settings,
     net::io_context& io, const app::AdmissionEnvironment& environment,
     common::Context& context, app::StatsShard& stats, const infra::TimeoutsConfig& timeouts) {
@@ -367,7 +367,7 @@ void RunCase(int mode, bool blocked_writes, bool mux) {
         domain.Shutdown();
     });
     net::co_spawn(domain.Executor(), std::move(request),
-        net::bind_cancellation_slot(cancellation.slot(), [&](std::exception_ptr error, app::RelayResult result) {
+        net::bind_cancellation_slot(cancellation.slot(), [&](std::exception_ptr error, common::RelayResult result) {
             returned = true;
             active_at_return = dispatcher.active;
             finished_at_return = dispatcher.finished;
@@ -490,7 +490,7 @@ TEST(AnyTlsAdmission, DeviceLimitRejectsBeforeSessionFramesOrResponses) {
     net::cancellation_signal cancellation;
     bool returned = false;
     std::exception_ptr failure;
-    app::RelayResult result;
+    common::RelayResult result;
     auto run = [&]() -> net::awaitable<void> {
         auto existing = co_await tracker.TryConnectSession(
             "device-limit", 7, "192.0.2.1", 1);
@@ -604,7 +604,7 @@ void RunHandshakeCase(int mode) {
     });
     net::co_spawn(domain.Executor(), handler.Process(std::make_unique<Stream>(stream), dispatcher,
         settings, io, context, timeouts, 0), net::bind_cancellation_slot(cancellation.slot(),
-        [&](std::exception_ptr error, app::RelayResult result) {
+        [&](std::exception_ptr error, common::RelayResult result) {
             failure = error;
             returned_error = result.error;
             returned = true;
@@ -761,7 +761,7 @@ void RunIdentityCase(int mode) {
         domain.Shutdown();
     });
     net::co_spawn(domain.Executor(), handler.Process(std::make_unique<Stream>(stream), dispatcher,
-        settings, io, context, timeouts, 0), net::bind_cancellation_slot(cancellation.slot(), [&](std::exception_ptr error, app::RelayResult result) {
+        settings, io, context, timeouts, 0), net::bind_cancellation_slot(cancellation.slot(), [&](std::exception_ptr error, common::RelayResult result) {
             returned = true;
             failure = error;
             result_error = result.error;
@@ -833,7 +833,7 @@ public:
     std::vector<uint8_t> bytes;
     std::string host;
     int calls = 0;
-    net::awaitable<app::RelayResult> Dispatch(net::io_context&,
+    net::awaitable<common::RelayResult> Dispatch(net::io_context&,
         const routing::DispatchPolicy&, routing::DispatchRequest request,
         common::Context& ctx, app::StatsShard&, const infra::TimeoutsConfig&) override {
         const auto link = request.Endpoints();
@@ -847,7 +847,7 @@ public:
             data = co_await link.reader->ReadMultiBuffer();
             if (data.byte_size() == 0) break;
         }
-        co_return app::RelayResult{};
+        co_return common::RelayResult{};
     }
 };
 
@@ -927,7 +927,7 @@ void RunParsingCase(int mode) {
     });
     net::co_spawn(execution.Executor(), handler.Process(std::make_unique<Stream>(stream), dispatcher,
         settings, io, context, timeouts, 0), net::bind_cancellation_slot(cancellation.slot(),
-        [&](std::exception_ptr error, app::RelayResult result) {
+        [&](std::exception_ptr error, common::RelayResult result) {
             returned = true;
             failure = error;
             result_error = result.error;
@@ -969,7 +969,7 @@ public:
     bool consume = false;
     int active = 0;
     std::vector<uint8_t> received;
-    net::awaitable<app::RelayResult> Dispatch(net::io_context& io,
+    net::awaitable<common::RelayResult> Dispatch(net::io_context& io,
         const routing::DispatchPolicy&, routing::DispatchRequest request,
         common::Context&, app::StatsShard&, const infra::TimeoutsConfig&) override {
         const auto link = request.Endpoints();
@@ -992,7 +992,7 @@ public:
         cleanup.expires_after(20ms);
         co_await cleanup.async_wait(net::use_awaitable);
         --active;
-        co_return app::RelayResult{};
+        co_return common::RelayResult{};
     }
 };
 
@@ -1047,7 +1047,7 @@ void RunQueueCase(int mode, uint32_t seed = 0) {
     });
     net::co_spawn(domain.Executor(), handler.Process(std::make_unique<Stream>(stream), dispatcher,
         settings, io, context, timeouts, 0), net::bind_cancellation_slot(cancellation.slot(),
-        [&](std::exception_ptr, app::RelayResult) {
+        [&](std::exception_ptr, common::RelayResult) {
             returned = true; active_at_return = dispatcher.active;
         }));
     io.poll();
@@ -1140,7 +1140,7 @@ public:
     std::exception_ptr failure;
     std::vector<Packet> received;
 
-    net::awaitable<app::RelayResult> Dispatch(net::io_context&,
+    net::awaitable<common::RelayResult> Dispatch(net::io_context&,
         const routing::DispatchPolicy&, routing::DispatchRequest request,
         common::Context& ctx, app::StatsShard&, const infra::TimeoutsConfig&) override {
         const auto link = request.Endpoints();
@@ -1160,7 +1160,7 @@ public:
                 }
                 const auto datagram = common::InspectUdpDatagram(packet);
                 EXPECT_TRUE(datagram.Valid());
-                if (!datagram.Valid()) co_return app::RelayResult{};
+                if (!datagram.Valid()) co_return common::RelayResult{};
                 Packet observation{*datagram.target, {}};
                 const auto bytes = packet.FrontSpan();
                 observation.bytes.assign(bytes.begin(), bytes.end());
@@ -1171,7 +1171,7 @@ public:
             failure = std::current_exception();
             throw;
         }
-        co_return app::RelayResult{};
+        co_return common::RelayResult{};
     }
 };
 
@@ -1223,7 +1223,7 @@ void RunMuxUdpCase(int mode) {
     net::co_spawn(domain.Executor(),
         RunMux(std::make_unique<Stream>(stream), dispatcher, settings, io, environment, context, stats, timeouts),
         net::bind_cancellation_slot(cancellation.slot(),
-            [&](std::exception_ptr error, app::RelayResult) { failure = error; returned = true; }));
+            [&](std::exception_ptr error, common::RelayResult) { failure = error; returned = true; }));
     io.poll();
     {
         EXPECT_EQ(dispatcher.active, 1);
@@ -1441,7 +1441,7 @@ TEST(MuxUdpLifecycle, LateUdpKeepWithTargetOnClosedSubSessionDoesNotBreakMuxConn
     net::co_spawn(domain.Executor(),
         RunMux(std::make_unique<Stream>(stream), dispatcher, settings, io, environment, context, stats, timeouts),
         net::bind_cancellation_slot(cancellation.slot(),
-            [&](std::exception_ptr error, app::RelayResult) { failure = error; returned = true; }));
+            [&](std::exception_ptr error, common::RelayResult) { failure = error; returned = true; }));
     io.poll();
     ASSERT_EQ(dispatcher.active, 2);
 

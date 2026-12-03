@@ -18,6 +18,25 @@ struct RealityConfig;
 struct TlsConfig;
 class AutoSignContextRenewal;
 enum class TlsServerTransport;
+
+// Main-control-loop host for auto-signed TLS certificate renewal.
+// Runs CLOCK_REALTIME timerfd waits directly on the supplied io_context
+// without spawning a private background thread.
+class AutoSignRenewalHost {
+public:
+    explicit AutoSignRenewalHost(net::io_context& io_context);
+    ~AutoSignRenewalHost() noexcept;
+    AutoSignRenewalHost(const AutoSignRenewalHost&) = delete;
+    AutoSignRenewalHost& operator=(const AutoSignRenewalHost&) = delete;
+
+    void Start();
+    void RequestStop() noexcept;
+    net::awaitable<void> AsyncJoin();
+
+    struct State;
+private:
+    std::shared_ptr<State> state_;
+};
 // ============================================================================
 // OpenSSL 上下文管理（RAII）
 // ============================================================================

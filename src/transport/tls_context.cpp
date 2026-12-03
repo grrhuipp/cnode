@@ -16,9 +16,15 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <asio/as_tuple.hpp>
+#include <asio/co_spawn.hpp>
+#include <asio/detached.hpp>
+#include <asio/posix/stream_descriptor.hpp>
+#include <asio/post.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
+#include <asio/use_awaitable.hpp>
 #include <fcntl.h>
-#include <poll.h>
-#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -32,14 +38,12 @@
 #include <format>
 #include <limits>
 #include <memory>
-#include <condition_variable>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <vector>
 
 // ============================================================================
@@ -393,160 +397,267 @@ std::unique_ptr<AutoSignCertificate> AutoSignCertificate::Create(std::string_vie
     return material;
 }
 
-class AutoSignRenewalScheduler {
-public:
-    static AutoSignRenewalScheduler& Instance() {
-        static AutoSignRenewalScheduler scheduler;
-        return scheduler;
-    }
-    void Add(const std::shared_ptr<AutoSignContextRenewal>& state) {
-        std::lock_guard lock(mutex_);
-        if (failed_) throw std::runtime_error("auto-sign renewal scheduler stopped");
-        std::erase_if(states_, [](const auto& entry) { return entry.expired(); });
-        // Configuration-controlled registrations only. Refuse overload instead
-        // of retaining an unbounded signing queue or spawning extra threads.
-        if (states_.size() >= kCapacity)
-            throw std::runtime_error("auto-sign context renewal capacity exhausted");
-        states_.push_back(state);
-        Notify();
-    }
-    ~AutoSignRenewalScheduler() {
-        thread_.request_stop();
-        Notify();
-        if (thread_.joinable()) thread_.join();
-        ::close(timer_);
-        ::close(wake_);
-    }
-private:
-    AutoSignRenewalScheduler() {
-        wake_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        timer_ = ::timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
-        if (wake_ < 0 || timer_ < 0) {
-            const auto error = errno;
-            if (wake_ >= 0) ::close(wake_);
-            if (timer_ >= 0) ::close(timer_);
-            throw std::system_error(error, std::generic_category(), "auto-sign event descriptors");
+struct AutoSignRenewalHost::State : std::enable_shared_from_this<AutoSignRenewalHost::State> {
+    explicit State(net::io_context& io_context)
+        : io(io_context)
+        , timer_fd(io_context)
+        , wake_timer(io_context, net::steady_timer::time_point::max())
+        , stopped(io_context, 1) {
+        const int descriptor = ::timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+        if (descriptor < 0) {
+            throw std::system_error(errno, std::generic_category(), "auto-sign timer descriptor");
         }
-        try {
-            thread_ = std::jthread([this](std::stop_token stop) {
-                try {
-                    Run(stop);
-                } catch (const std::exception& error) {
-                    LOG_ERROR("TLS auto-sign renewal scheduler stopped > {}", error.what());
-                    std::lock_guard lock(mutex_);
-                    failed_ = true;
-                }
-            });
-        } catch (...) {
-            ::close(timer_);
-            ::close(wake_);
-            throw;
+        IoErrorCode error;
+        timer_fd.assign(descriptor, error);
+        if (error) {
+            ::close(descriptor);
+            throw IoSystemError(error);
         }
     }
+
+    // May be called from any thread (cold-path SslContext creation).
     void Notify() noexcept {
-        const uint64_t value = 1;
-        while (::write(wake_, &value, sizeof(value)) < 0 && errno == EINTR) {}
-        // EAGAIN means the event counter is already readable.
+        try {
+            net::post(io, [self = shared_from_this()] { self->WakeOnLoop(); });
+        } catch (...) {}
     }
-    void Wait(AutoSignContextRenewal::Clock::time_point next) {
-        if (next <= AutoSignContextRenewal::Clock::now()) return;
-        itimerspec timeout{};
-        if (next != AutoSignContextRenewal::Clock::time_point::max()) {
-            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(next.time_since_epoch());
-            timeout.it_value.tv_sec = seconds.count();
-            timeout.it_value.tv_nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                next.time_since_epoch() - seconds).count();
-        }
-        if (::timerfd_settime(timer_, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
-                              &timeout, nullptr) != 0) {
-            // Linux also reports an unread clock-change cancellation when
-            // rearming; the new timer is armed, but rescan the due set first.
-            if (errno == ECANCELED) return;
-            throw std::system_error(errno, std::generic_category(), "auto-sign timer arm");
-        }
-        pollfd events[]{{wake_, POLLIN, 0}, {timer_, POLLIN, 0}};
-        int ready;
-        do { ready = ::poll(events, 2, -1); } while (ready < 0 && errno == EINTR);
-        if (ready < 0) throw std::system_error(errno, std::generic_category(), "auto-sign event wait");
-        for (const auto& event : events) {
-            if (event.revents & (POLLERR | POLLHUP | POLLNVAL))
-                throw std::runtime_error("auto-sign event descriptor failed");
-            if (event.revents & POLLIN) {
-                uint64_t count;
-                ssize_t bytes;
-                do { bytes = ::read(event.fd, &count, sizeof(count)); } while (bytes < 0 && errno == EINTR);
-                // A real wall-clock discontinuity cancels the absolute timer.
-                // Recompute the nearest certificate's deadline, without polling.
-                if (bytes < 0 && errno != EAGAIN && errno != ECANCELED)
-                    throw std::system_error(errno, std::generic_category(), "auto-sign event read");
-            }
-        }
+
+    void RequestStop() noexcept {
+        if (stop_requested.exchange(true, std::memory_order_acq_rel)) return;
+        try {
+            net::post(io, [self = shared_from_this()] { self->WakeOnLoop(); });
+        } catch (...) {}
     }
-    void Run(std::stop_token stop) {
-        auto wait_retry = kMinimumWaitRetry;
-        using Clock = AutoSignContextRenewal::Clock;
-        while (!stop.stop_requested()) {
-            std::unique_lock lock(mutex_);
+
+    // Main control io_context thread only.
+    void WakeOnLoop() noexcept {
+        woken = true;
+        IoErrorCode ignored;
+        timer_fd.cancel(ignored);
+        wake_timer.cancel();
+    }
+
+    net::io_context& io;
+    net::posix::stream_descriptor timer_fd;
+    net::steady_timer wake_timer;
+    common::SignalChannel stopped;
+    std::atomic<bool> stop_requested{false};
+    bool started = false;
+    bool joined = false;
+    bool woken = false;
+};
+
+namespace {
+
+class AutoSignRenewalRegistry {
+public:
+    static AutoSignRenewalRegistry& Instance() {
+        static AutoSignRenewalRegistry registry;
+        return registry;
+    }
+
+    void Add(const std::shared_ptr<AutoSignContextRenewal>& state) {
+        std::shared_ptr<AutoSignRenewalHost::State> host;
+        {
+            std::lock_guard lock(mutex_);
             std::erase_if(states_, [](const auto& entry) { return entry.expired(); });
-            auto next = Clock::time_point::max();
-            std::shared_ptr<AutoSignContextRenewal> due;
-            const auto now = Clock::now();
-            for (const auto& weak : states_) {
-                if (auto state = weak.lock()) {
-                    const auto attempt_at = state->next_attempt_;
-                    if (attempt_at <= now) {
-                        due = std::move(state);
-                        break;
-                    }
-                    next = std::min(next, attempt_at);
+            // Configuration-controlled registrations only. Refuse overload instead
+            // of retaining an unbounded signing queue.
+            if (states_.size() >= kCapacity)
+                throw std::runtime_error("auto-sign context renewal capacity exhausted");
+            states_.push_back(state);
+            host = active_host_.lock();
+        }
+        if (host) host->Notify();
+    }
+
+    void AttachHost(const std::shared_ptr<AutoSignRenewalHost::State>& host) {
+        {
+            std::lock_guard lock(mutex_);
+            active_host_ = host;
+        }
+        host->Notify();
+    }
+
+    void DetachHost(const AutoSignRenewalHost::State* host) noexcept {
+        std::lock_guard lock(mutex_);
+        if (auto current = active_host_.lock(); current.get() == host) {
+            active_host_.reset();
+        }
+    }
+
+    struct NextWork {
+        std::shared_ptr<AutoSignContextRenewal> due;
+        AutoSignContextRenewal::Clock::time_point next =
+            AutoSignContextRenewal::Clock::time_point::max();
+    };
+
+    [[nodiscard]] NextWork SnapshotNext(
+        AutoSignContextRenewal::Clock::time_point (*attempt_of)(const AutoSignContextRenewal&) noexcept) {
+        std::lock_guard lock(mutex_);
+        std::erase_if(states_, [](const auto& entry) { return entry.expired(); });
+        NextWork work;
+        const auto now = AutoSignContextRenewal::Clock::now();
+        for (const auto& weak : states_) {
+            if (auto state = weak.lock()) {
+                const auto attempt_at = attempt_of(*state);
+                if (attempt_at <= now) {
+                    work.due = std::move(state);
+                    return work;
                 }
+                work.next = std::min(work.next, attempt_at);
             }
-            lock.unlock();
-            if (!due) {
-                // 等待描述符故障可能是暂时的（ENOMEM 等）：退避重试而不是永久停止续签，
-                // 否则证书过期后所有新握手失败。停机请求可立即打断退避。
+        }
+        return work;
+    }
+
+private:
+    static constexpr size_t kCapacity = 4096;
+    std::mutex mutex_;
+    std::weak_ptr<AutoSignRenewalHost::State> active_host_;
+    std::vector<std::weak_ptr<AutoSignContextRenewal>> states_;
+};
+
+}  // namespace
+
+AutoSignRenewalHost::AutoSignRenewalHost(net::io_context& io_context)
+    : state_(std::make_shared<State>(io_context)) {}
+
+AutoSignRenewalHost::~AutoSignRenewalHost() noexcept {
+    if (!state_) return;
+    AutoSignRenewalRegistry::Instance().DetachHost(state_.get());
+    state_->RequestStop();
+}
+
+void AutoSignRenewalHost::Start() {
+    if (state_->started) return;
+    state_->started = true;
+    AutoSignRenewalRegistry::Instance().AttachHost(state_);
+    auto loop = [](std::shared_ptr<State> state) -> net::awaitable<void> {
+        co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
+        using Clock = AutoSignContextRenewal::Clock;
+        constexpr std::chrono::seconds kMinimumWaitRetry{1};
+        constexpr std::chrono::seconds kMaximumWaitRetry{60};
+        auto wait_retry = kMinimumWaitRetry;
+
+        const auto attempt_of = [](const AutoSignContextRenewal& item) noexcept {
+            return item.next_attempt_;
+        };
+
+        while (!state->stop_requested.load(std::memory_order_acquire)) {
+            state->woken = false;
+            auto work = AutoSignRenewalRegistry::Instance().SnapshotNext(attempt_of);
+            if (work.due) {
+                bool renewed = false;
                 try {
-                    Wait(next);
-                    wait_retry = kMinimumWaitRetry;
+                    renewed = work.due->Publish(work.due->Rebuild());
                 } catch (const std::exception& error) {
-                    LOG_ERROR("TLS auto-sign renewal wait failed; retrying in {}s > {}",
-                              wait_retry.count(), error.what());
-                    std::unique_lock retry_lock(mutex_);
-                    (void)retry_wake_.wait_for(retry_lock, stop, wait_retry, [] { return false; });
-                    wait_retry = std::min(wait_retry * 2, kMaximumWaitRetry);
+                    LOG_ERROR("TLS auto-sign renewal failed > {}", error.what());
+                } catch (...) {
+                    LOG_ERROR("TLS auto-sign renewal failed > unknown exception");
+                }
+                const auto minimum_retry = Clock::now() + std::chrono::minutes(1);
+                if (!renewed) {
+                    // Existing connections retain their own SSL_CTX. New handshakes
+                    // fail closed after notAfter if renewal cannot recover.
+                    work.due->next_attempt_ = minimum_retry;
+                    LOG_ERROR("TLS auto-sign renewal unavailable; retrying in one minute");
+                } else if (work.due->next_attempt_ < minimum_retry) {
+                    work.due->next_attempt_ = minimum_retry;
                 }
                 continue;
             }
-            bool renewed = false;
-            try {
-                renewed = due->Publish(due->Rebuild());
-            } catch (const std::exception& error) {
-                LOG_ERROR("TLS auto-sign renewal failed > {}", error.what());
-            } catch (...) {
-                LOG_ERROR("TLS auto-sign renewal failed > unknown exception");
+
+            if (state->woken || state->stop_requested.load(std::memory_order_acquire)) {
+                continue;
             }
-            const auto minimum_retry = Clock::now() + std::chrono::minutes(1);
-            if (!renewed) {
-                // Existing connections retain their own SSL_CTX. New handshakes
-                // fail closed after notAfter if renewal cannot recover.
-                due->next_attempt_ = minimum_retry;
-                LOG_ERROR("TLS auto-sign renewal unavailable; retrying in one minute");
-            } else if (due->next_attempt_ < minimum_retry) {
-                due->next_attempt_ = minimum_retry;
+
+            if (work.next == Clock::time_point::max()) {
+                state->wake_timer.expires_at(net::steady_timer::time_point::max());
+                auto [ec] = co_await state->wake_timer.async_wait(net::as_tuple(net::use_awaitable));
+                (void)ec;
+                continue;
             }
+
+            if (work.next <= Clock::now()) {
+                continue;
+            }
+
+            itimerspec timeout{};
+            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                work.next.time_since_epoch());
+            timeout.it_value.tv_sec = seconds.count();
+            timeout.it_value.tv_nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                work.next.time_since_epoch() - seconds).count();
+            if (::timerfd_settime(state->timer_fd.native_handle(),
+                                  TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
+                                  &timeout, nullptr) != 0) {
+                if (errno == ECANCELED) continue;
+                LOG_ERROR("TLS auto-sign renewal wait failed; retrying in {}s > {}",
+                          wait_retry.count(), std::strerror(errno));
+                state->wake_timer.expires_after(wait_retry);
+                auto [ec] = co_await state->wake_timer.async_wait(net::as_tuple(net::use_awaitable));
+                (void)ec;
+                wait_retry = std::min(wait_retry * 2, kMaximumWaitRetry);
+                continue;
+            }
+
+            auto [ec] = co_await state->timer_fd.async_wait(
+                net::posix::stream_descriptor::wait_read,
+                net::as_tuple(net::use_awaitable));
+            if (ec == net::error::operation_aborted) {
+                continue;
+            }
+            if (ec) {
+                LOG_ERROR("TLS auto-sign renewal wait failed; retrying in {}s > {}",
+                          wait_retry.count(), ec.message());
+                state->wake_timer.expires_after(wait_retry);
+                auto [backoff_ec] = co_await state->wake_timer.async_wait(net::as_tuple(net::use_awaitable));
+                (void)backoff_ec;
+                wait_retry = std::min(wait_retry * 2, kMaximumWaitRetry);
+                continue;
+            }
+
+            uint64_t count = 0;
+            ssize_t bytes = 0;
+            do { bytes = ::read(state->timer_fd.native_handle(), &count, sizeof(count)); }
+            while (bytes < 0 && errno == EINTR);
+            // A real wall-clock discontinuity cancels the absolute timer (ECANCELED).
+            // Recompute the nearest certificate's deadline without polling.
+            if (bytes < 0 && errno != EAGAIN && errno != ECANCELED) {
+                LOG_ERROR("TLS auto-sign renewal wait failed; retrying in {}s > {}",
+                          wait_retry.count(), std::strerror(errno));
+                state->wake_timer.expires_after(wait_retry);
+                auto [backoff_ec] = co_await state->wake_timer.async_wait(net::as_tuple(net::use_awaitable));
+                (void)backoff_ec;
+                wait_retry = std::min(wait_retry * 2, kMaximumWaitRetry);
+                continue;
+            }
+            wait_retry = kMinimumWaitRetry;
         }
-    }
-    static constexpr size_t kCapacity = 4096;
-    static constexpr std::chrono::seconds kMinimumWaitRetry{1};
-    static constexpr std::chrono::seconds kMaximumWaitRetry{60};
-    std::mutex mutex_;
-    std::condition_variable_any retry_wake_;
-    int wake_ = -1;
-    int timer_ = -1;
-    bool failed_ = false;
-    std::vector<std::weak_ptr<AutoSignContextRenewal>> states_;
-    std::jthread thread_;
-};
+
+        AutoSignRenewalRegistry::Instance().DetachHost(state.get());
+        IoErrorCode ignored;
+        state->timer_fd.close(ignored);
+        (void)state->stopped.try_send(IoErrorCode{});
+    };
+
+    net::co_spawn(state_->io, loop(state_), net::detached);
+}
+
+void AutoSignRenewalHost::RequestStop() noexcept {
+    if (!state_) return;
+    AutoSignRenewalRegistry::Instance().DetachHost(state_.get());
+    state_->RequestStop();
+}
+
+net::awaitable<void> AutoSignRenewalHost::AsyncJoin() {
+    co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
+    if (!state_ || !state_->started || state_->joined) co_return;
+    RequestStop();
+    co_await state_->stopped.async_receive(net::use_awaitable);
+    state_->joined = true;
+}
 
 AutoSignContextRenewal::AutoSignContextRenewal(
     bssl::UniquePtr<SSL_CTX> initial, TlsConfig config, TlsServerTransport transport)
@@ -577,7 +688,7 @@ std::shared_ptr<AutoSignContextRenewal> AutoSignContextRenewal::Start(
     bssl::UniquePtr<SSL_CTX> initial, TlsConfig config, TlsServerTransport transport) {
     auto state = std::shared_ptr<AutoSignContextRenewal>(
         new AutoSignContextRenewal(std::move(initial), std::move(config), transport));
-    AutoSignRenewalScheduler::Instance().Add(state);
+    AutoSignRenewalRegistry::Instance().Add(state);
     return state;
 }
 

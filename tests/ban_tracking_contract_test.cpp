@@ -373,3 +373,62 @@ TEST(BanTrackingContract, ReconstructedLimiterStartsWithoutQuotasOrBans) {
         EXPECT_EQ(limiter.CheckCredential(credential, 100), Reason::CREDENTIAL_BANNED);
     }
 }
+
+TEST(BanTrackingContract, ZeroActiveBanShortCircuitsLocallyUntilBanIssued) {
+    net::io_context worker, coordinator_io;
+    auto coordinator = std::make_shared<app::GroupCoordinator>(coordinator_io);
+    app::RateLimitConfig config;
+    config.ip_ban = {.enabled = true, .failure_limit = 1,
+                     .window_seconds = 60, .ban_seconds = 180};
+    auto limiter = app::ConnectionLimiter::Acquire(config, coordinator);
+    const auto credential = Key(99);
+
+    // coordinator_io is never driven here: zero active bans must short-circuit locally.
+    EXPECT_FALSE(limiter->TryReserve({
+        .scope = app::ConnectionLimiter::ReservationScope::Physical,
+        .tag = kTag, .ip = kIP, .check_ban = true}).has_value());
+    bool checked = false;
+    std::exception_ptr failure;
+    net::co_spawn(worker, [&]() -> net::awaitable<void> {
+        EXPECT_FALSE(co_await limiter->IsBanned(kTag, kIP));
+        EXPECT_EQ(co_await limiter->CheckCredential(credential), Reason::NONE);
+        checked = true;
+    }, [&](std::exception_ptr error) { failure = error; });
+    worker.run();
+    ASSERT_FALSE(failure);
+    EXPECT_TRUE(checked);
+
+    // Issue a real IP ban on the coordinator: subsequent queries must observe it.
+    worker.restart();
+    bool ban_observed = false;
+    net::co_spawn(worker, [&]() -> net::awaitable<void> {
+        co_await limiter->OnAuthFailTracked(kTag, kIP);
+        EXPECT_TRUE(co_await limiter->IsBanned(kTag, kIP));
+        auto pending = limiter->TryReserve({
+            .scope = app::ConnectionLimiter::ReservationScope::Physical,
+            .tag = kTag, .ip = kIP, .check_ban = true});
+        EXPECT_TRUE(pending.has_value());
+        if (pending) {
+            const auto admission = co_await std::move(*pending);
+            EXPECT_EQ(admission.reason, Reason::IP_BANNED);
+        }
+        ban_observed = true;
+    }, [&](std::exception_ptr error) { failure = error; });
+    while (!ban_observed && !failure) {
+        worker.poll();
+        coordinator_io.poll();
+    }
+    ASSERT_FALSE(failure);
+    EXPECT_TRUE(ban_observed);
+
+    coordinator->CloseAdmission();
+    bool finalized = false;
+    net::co_spawn(coordinator_io, [&]() -> net::awaitable<void> {
+        co_await coordinator->AsyncJoin();
+        co_await coordinator->Finalize();
+        coordinator->ReleaseServices();
+        finalized = true;
+    }, [&](std::exception_ptr error) { failure = error; });
+    while (!finalized && !failure) coordinator_io.run_one();
+    ASSERT_FALSE(failure);
+}

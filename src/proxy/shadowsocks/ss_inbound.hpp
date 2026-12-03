@@ -16,13 +16,25 @@ public:
             ::proxy::SsCipherInfo cipher_info);
 
     using Session = SsTcpSession;
-    using Inbound::Process;
     const app::AdmissionEnvironment& Environment() const noexcept { return environment_; }
     auto SessionArguments() noexcept {
         return std::tuple{cipher_info_, std::ref(last_matched_index_)};
     }
 
-    // 对应 xray-core proxy/shadowsocks/server.go 的 handleUDPPayload 解码路径。
+private:
+    const ::app::AdmissionEnvironment& environment_;
+    ::proxy::SsCipherInfo cipher_info_;
+    // 上次匹配成功的用户索引，用于优先尝试（大概率命中同一活跃用户）
+    size_t last_matched_index_ = 0;
+};
+
+// 原生 UDP 数据报解码与回包编码处理器（对应 xray-core proxy/shadowsocks/server.go
+// 的 handleUDPPayload 路径），与流式 SsInboundHandler 职责正交。
+class SsPacketInboundHandler final : public ::proxy::PacketInbound {
+public:
+    explicit SsPacketInboundHandler(::proxy::SsCipherInfo cipher_info) noexcept
+        : cipher_info_(cipher_info) {}
+
     [[nodiscard]] tl::expected<
         ::proxy::InboundDatagramResult,
         ::common::ErrorCode> Process(
@@ -33,10 +45,7 @@ public:
     CreateDatagramResponse(const ::proxy::InboundDatagramResult& decoded) override;
 
 private:
-    const ::app::AdmissionEnvironment& environment_;
     ::proxy::SsCipherInfo cipher_info_;
-    // 上次匹配成功的用户索引，用于优先尝试（大概率命中同一活跃用户）
-    size_t last_matched_index_ = 0;
 };
 
 

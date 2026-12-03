@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include "transport/tls_context.hpp"
+#include "transport/tls_stream.hpp"
+#include <asio/co_spawn.hpp>
+#include <asio/detached.hpp>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <ngtcp2/ngtcp2_crypto_boringssl.h>
@@ -8,7 +11,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace {
 using Renewal = ::transport::AutoSignContextRenewal;
@@ -25,23 +27,42 @@ bssl::UniquePtr<SSL_CTX> Context(long validity_seconds) {
         throw std::runtime_error("test SSL_CTX construction failed");
     return context;
 }
+
 ::transport::TlsConfig RenewalConfig(std::string server_name) {
     ::transport::TlsConfig config;
     config.server_name = std::move(server_name);
     return config;
 }
-template<class Predicate> bool Await(Predicate predicate) {
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (!predicate()) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        std::this_thread::sleep_for(1ms);
+
+struct RenewalHarness {
+    net::io_context io;
+    ::transport::AutoSignRenewalHost host{io};
+
+    RenewalHarness() { host.Start(); }
+    ~RenewalHarness() {
+        bool joined = false;
+        net::co_spawn(io, [&]() -> net::awaitable<void> {
+            co_await host.AsyncJoin();
+            joined = true;
+        }, net::detached);
+        while (!joined) io.run_one();
     }
-    return true;
-}
-}
+
+    template <class Predicate>
+    bool Await(Predicate predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!predicate()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            io.run_one_for(5ms);
+        }
+        return true;
+    }
+};
+}  // namespace
 
 class RenewedTlsServer : public testing::TestWithParam<bool> {};
 TEST_P(RenewedTlsServer, PublishesNewSnapshotWithoutMutatingEstablishedConnection) {
+    RenewalHarness harness;
     constexpr long kTenDays = 10L * 24 * 60 * 60;
     auto initial = Context(kTenDays);
     if (GetParam())
@@ -53,7 +74,7 @@ TEST_P(RenewedTlsServer, PublishesNewSnapshotWithoutMutatingEstablishedConnectio
     if (GetParam()) config.alpn = {"h3"};
     auto renewal = Renewal::Start(std::move(initial), std::move(config),
         GetParam() ? ::transport::TlsServerTransport::Quic : ::transport::TlsServerTransport::Stream);
-    ASSERT_TRUE(Await([&] { return renewal->Acquire() != initial_ptr; }));
+    ASSERT_TRUE(harness.Await([&] { return renewal->Acquire() != initial_ptr; }));
     SSL_CTX* replacement = renewal->Acquire();
     ASSERT_NE(replacement, nullptr);
     EXPECT_EQ(SSL_get_SSL_CTX(established.get()), initial_ptr);
@@ -66,6 +87,7 @@ TEST_P(RenewedTlsServer, PublishesNewSnapshotWithoutMutatingEstablishedConnectio
 INSTANTIATE_TEST_SUITE_P(Transports, RenewedTlsServer, testing::Bool());
 
 TEST(AutosignContext, FailedRenewalRetainsValidSnapshotButRejectsExpiredSnapshot) {
+    RenewalHarness harness;
     constexpr long kTenDays = 10L * 24 * 60 * 60;
     auto old = Context(kTenDays);
     SSL_CTX* old_ptr = old.get();
@@ -74,20 +96,21 @@ TEST(AutosignContext, FailedRenewalRetainsValidSnapshotButRejectsExpiredSnapshot
     config.max_version = ::transport::TlsVersion::V1_2;
     auto failing = Renewal::Start(std::move(old), config);
 
-    // The scheduler processes due registrations in order. A later successful
+    // The main-loop host processes due registrations in order. A later successful
     // renewal is a barrier proving the earlier failed renewal was attempted.
     auto barrier_context = Context(kTenDays);
     SSL_CTX* barrier_ptr = barrier_context.get();
     auto barrier = Renewal::Start(std::move(barrier_context), RenewalConfig("renewal.example"));
-    ASSERT_TRUE(Await([&] { return barrier->Acquire() != barrier_ptr; }));
+    ASSERT_TRUE(harness.Await([&] { return barrier->Acquire() != barrier_ptr; }));
     EXPECT_EQ(failing->Acquire(), old_ptr);
     EXPECT_EQ(failing->Acquire(Renewal::Clock::now() + std::chrono::hours(24 * 11)), nullptr);
 }
 
 TEST(AutosignContext, RenewedSnapshotFailsClosedAfterNotAfter) {
+    RenewalHarness harness;
     auto initial = Context(10L * 24 * 60 * 60);
     SSL_CTX* initial_ptr = initial.get();
     auto renewal = Renewal::Start(std::move(initial), RenewalConfig("renewal.example"));
-    ASSERT_TRUE(Await([&] { return renewal->Acquire() != initial_ptr; }));
+    ASSERT_TRUE(harness.Await([&] { return renewal->Acquire() != initial_ptr; }));
     EXPECT_EQ(renewal->Acquire(Renewal::Clock::now() + std::chrono::hours(24 * 366)), nullptr);
 }

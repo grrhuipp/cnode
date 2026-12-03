@@ -91,11 +91,11 @@ public:
         StatsShard& stats,
         const infra::TimeoutsConfig& timeouts,
         uint32_t pressure_idle_timeout,
-        RelayResult& result,
+        common::RelayResult& result,
         common::ErrorCode& cancellation_reason);
 
 private:
-    net::awaitable<RelayResult> Dispatch(
+    net::awaitable<common::RelayResult> Dispatch(
         net::io_context& io_context,
         const routing::DispatchPolicy& policy,
         routing::DispatchRequest request,

@@ -180,7 +180,7 @@ AssociationOutcome RunAssociation(const AssociationScenario& scenario) {
         app::DispatchAuthenticatedInbound(dispatcher, io, policy, std::move(request),
             ctx, stats, timeouts),
         net::bind_cancellation_slot(parent.slot(),
-            [&](std::exception_ptr error, app::RelayResult result) {
+            [&](std::exception_ptr error, common::RelayResult result) {
                 EXPECT_FALSE(error);
                 outcome.error = result.error;
                 done = true;

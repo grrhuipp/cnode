@@ -24,7 +24,7 @@ struct TimeoutsConfig;
 
 namespace proxy {
 
-using OutboundProcessResult = tl::expected<app::RelayResult, common::ErrorCode>;
+using OutboundProcessResult = tl::expected<common::RelayResult, common::ErrorCode>;
 
 // Preparation cannot see the client link, payload, counters or relay callback.
 struct OutboundPrepareContext {

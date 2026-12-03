@@ -415,7 +415,7 @@ void PrepareOutboundLinkControl(
     }, control);
 }
 
-net::awaitable<RelayResult> DoRelayLink(
+net::awaitable<common::RelayResult> DoRelayLink(
     net::io_context& io_context,
     transport::Link inbound,
     transport::Link outbound,
@@ -575,7 +575,7 @@ net::awaitable<RelayResult> DoRelayLink(
         CloseLinkAbortive(outbound.control);
     }
 
-    RelayResult result;
+    common::RelayResult result;
     result.bytes_up = ctx.traffic.bytes_up;
     result.bytes_down = ctx.traffic.bytes_down;
     result.error = state.reason;

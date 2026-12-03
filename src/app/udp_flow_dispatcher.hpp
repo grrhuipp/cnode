@@ -1,9 +1,9 @@
 #pragma once
 
-#include "app/relay.hpp"
 #include "common/asio_types.hpp"
 #include "common/error.hpp"
 #include "common/multi_buffer.hpp"
+#include "common/relay_result.hpp"
 #include "routing/dispatcher.hpp"
 #include "transport/link.hpp"
 
@@ -37,7 +37,7 @@ net::awaitable<void> DispatchUdpFlows(
     StatsShard& stats,
     const infra::TimeoutsConfig& timeouts,
     uint32_t pressure_idle_timeout,
-    RelayResult& result,
+    common::RelayResult& result,
     common::ErrorCode& cancellation_reason);
 
 }  // namespace app

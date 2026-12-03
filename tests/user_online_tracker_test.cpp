@@ -49,4 +49,30 @@ TEST(UserOnlineTracker, ClosedCoordinatorDoesNotBecomeDeviceLimitRejection) {
     }
     EXPECT_EQ(users.OnlineDeviceCount("tag", 42), 0u);
 }
+
+TEST(UserOnlineTracker, UnlimitedDeviceLimitShortCircuitsLocallyWithoutCoordinatorHop) {
+    net::io_context worker, coordinator_io;
+    auto coordinator = std::make_shared<app::GroupCoordinator>(coordinator_io);
+    app::UserOnlineTracker users(*coordinator);
+    // coordinator_io is never driven: device_limit == 0 must complete locally.
+    auto lease_a = RunDeviceAdmission(worker, users.TryConnectSession("tag", 7, "192.0.2.10", 0));
+    ASSERT_TRUE(lease_a);
+    auto lease_b = RunDeviceAdmission(worker, users.TryConnectSession("tag", 7, "192.0.2.11", 0));
+    ASSERT_TRUE(lease_b);
+    EXPECT_EQ(users.OnlineDeviceCount("tag", 7), 2u);
+    auto devices = users.GetOnlineDevices("tag");
+    EXPECT_EQ(devices.size(), 2u);
+    lease_a.reset();
+    EXPECT_EQ(users.OnlineDeviceCount("tag", 7), 1u);
+    lease_b.reset();
+    EXPECT_EQ(users.OnlineDeviceCount("tag", 7), 0u);
+    EXPECT_TRUE(users.GetOnlineDevices("tag").empty());
+    coordinator->CloseAdmission();
+    try {
+        (void)RunDeviceAdmission(worker, users.TryConnectSession("tag", 7, "192.0.2.10", 0));
+        ADD_FAILURE() << "closed coordinator admitted unlimited session";
+    } catch (const IoSystemError& error) {
+        EXPECT_EQ(error.code(), net::error::operation_aborted);
+    }
+}
 }  // namespace

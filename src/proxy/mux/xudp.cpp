@@ -1,4 +1,5 @@
 #include "proxy/mux/xudp.hpp"
+#include "app/worker_extension.hpp"
 
 #include "app/inbound_handler.hpp"
 #include "common/allocator.hpp"
@@ -894,5 +895,21 @@ net::awaitable<void> JoinXudpSessions(net::io_context& io_context) {
         co_await net::use_service<XudpSessionTable>(io_context).Join();
     }
 }
+
+namespace {
+const bool kXudpWorkerExtensionRegistered = [] {
+    app::RegisterWorkerExtension(app::WorkerExtension{
+        .install_mesh = [](std::span<net::io_context*> contexts) {
+            common::InstallWorkerMesh<XudpRelay>(contexts);
+        },
+        .stop_sessions = &StopXudpSessions,
+        .join_sessions = &JoinXudpSessions,
+        .stop_mesh = [](net::io_context& io) noexcept {
+            common::StopWorkerMesh<XudpRelay>(io);
+        },
+    });
+    return true;
+}();
+}  // namespace
 
 }  // namespace proxy

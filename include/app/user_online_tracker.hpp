@@ -99,7 +99,10 @@ public:
 
     UserOnlineSessionGuard(UserOnlineSessionGuard&& other) noexcept
         : tracker_(std::exchange(other.tracker_, nullptr))
-        , quota_reservation_(std::move(other.quota_reservation_)) {}
+        , quota_reservation_(std::move(other.quota_reservation_))
+        , local_tag_(std::move(other.local_tag_))
+        , local_ip_(std::move(other.local_ip_))
+        , local_user_id_(std::exchange(other.local_user_id_, 0)) {}
 
     UserOnlineSessionGuard& operator=(UserOnlineSessionGuard&& other) noexcept {
         if (this == &other) {
@@ -108,6 +111,9 @@ public:
         Reset();
         tracker_ = std::exchange(other.tracker_, nullptr);
         quota_reservation_ = std::move(other.quota_reservation_);
+        local_tag_ = std::move(other.local_tag_);
+        local_ip_ = std::move(other.local_ip_);
+        local_user_id_ = std::exchange(other.local_user_id_, 0);
         return *this;
     }
 
@@ -118,6 +124,9 @@ private:
 
     UserOnlineTracker* tracker_ = nullptr;
     UserOnlineTracker::ReservationPtr quota_reservation_;
+    std::string local_tag_;
+    std::string local_ip_;
+    uint64_t local_user_id_ = 0;
 };
 
 }  // namespace app

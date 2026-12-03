@@ -3,7 +3,8 @@
 #include "app/user_store.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/target_address.hpp"
-#include "proxy/inbound.hpp"
+#include "proxy/expiring_keyed_map.hpp"
+#include "proxy/packet_inbound.hpp"
 #include "proxy/shadowsocks/shadowsocks_protocol.hpp"
 #include "transport/link.hpp"
 
@@ -48,17 +49,18 @@ private:
 };
 
 // Outbound receive-side replay state, scoped by credential and server session ID.
+// Backed by ExpiringKeyedMap for O(1) FIFO expiration and fail-fast SipHash seeding.
 // Rejects new sessions when full instead of reopening a protected replay window.
 class Ss2022UdpReplayCache {
 public:
     static constexpr size_t kMaxSessions = 16384;
     static constexpr auto kRetention = std::chrono::seconds(65);
 
-    Ss2022UdpReplayCache() = default;
+    Ss2022UdpReplayCache() noexcept = default;
     Ss2022UdpReplayCache(const Ss2022UdpReplayCache&) = delete;
     Ss2022UdpReplayCache& operator=(const Ss2022UdpReplayCache&) = delete;
-    Ss2022UdpReplayCache(Ss2022UdpReplayCache&&) = default;
-    Ss2022UdpReplayCache& operator=(Ss2022UdpReplayCache&&) = default;
+    Ss2022UdpReplayCache(Ss2022UdpReplayCache&&) noexcept = default;
+    Ss2022UdpReplayCache& operator=(Ss2022UdpReplayCache&&) noexcept = default;
 
     [[nodiscard]] bool Accept(
         std::span<const uint8_t> authenticated_key,
@@ -68,30 +70,11 @@ public:
             std::chrono::steady_clock::now());
 
 private:
-    struct SessionKey {
-        KeyBytes credential;
-        uint64_t session_id = 0;
+    static constexpr size_t kKeyBytes = 1 + KeyBytes::kMaxSize + 8;
+    using Map = ExpiringKeyedMap<kKeyBytes, Ss2022UdpReplayWindow,
+                                 std::chrono::steady_clock::time_point>;
 
-        [[nodiscard]] bool operator==(const SessionKey& other) const noexcept {
-            return session_id == other.session_id &&
-                credential.size == other.credential.size &&
-                CRYPTO_memcmp(credential.bytes.data(),
-                                          other.credential.bytes.data(),
-                                          credential.size) == 0;
-        }
-    };
-    struct SessionKeyHash {
-        [[nodiscard]] size_t operator()(const SessionKey& key) const noexcept;
-    };
-
-    struct Session {
-        Ss2022UdpReplayWindow window;
-        std::chrono::steady_clock::time_point last_seen;
-    };
-
-    void PruneExpired(std::chrono::steady_clock::time_point now);
-
-    std::unordered_map<SessionKey, Session, SessionKeyHash> sessions_;
+    std::unique_ptr<Map> sessions_;
 };
 
 // The sole SS2022 path/replay authority, retained by the ingress directory

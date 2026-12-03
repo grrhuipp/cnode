@@ -63,7 +63,7 @@ enum class InboundAuthMode : uint8_t {
 class InboundSessionDriver {
 public:
     virtual ~InboundSessionDriver() noexcept = default;
-    virtual net::awaitable<app::RelayResult> Run(InboundContext& context) = 0;
+    virtual net::awaitable<common::RelayResult> Run(InboundContext& context) = 0;
 };
 
 struct InboundPeerClosed {};
@@ -99,7 +99,7 @@ inline constexpr InboundAuthMode kInboundAuthMode = []() consteval {
 // Protocol state and all borrowing wrappers remain at their final address until
 // the dispatcher or the protocol-agnostic session driver has joined.
 template <typename ProtocolSession, typename... Arguments>
-net::awaitable<app::RelayResult> ProcessInbound(
+net::awaitable<common::RelayResult> ProcessInbound(
     std::unique_ptr<transport::AsyncStream> stream,
     InboundContext context,
     Arguments... arguments) {
@@ -141,7 +141,7 @@ net::awaitable<app::RelayResult> ProcessInbound(
             co_return app::RejectInbound(stats, stream.get(), prepared->error());
         auto& plan = **prepared;
         if (std::holds_alternative<InboundPeerClosed>(plan)) {
-            co_return app::RelayResult{};
+            co_return common::RelayResult{};
         }
         if (auto* driver = std::get_if<std::reference_wrapper<InboundSessionDriver>>(&plan)) {
             co_return co_await driver->get().Run(context);
@@ -158,7 +158,7 @@ net::awaitable<app::RelayResult> ProcessInbound(
 }
 
 template <typename Protocol>
-net::awaitable<app::RelayResult> Inbound::Execute(
+net::awaitable<common::RelayResult> Inbound::Execute(
     Inbound& inbound, std::unique_ptr<transport::AsyncStream> stream,
     routing::Dispatcher& dispatcher, InboundSettings settings,
     net::io_context& io_context, common::Context& ctx,

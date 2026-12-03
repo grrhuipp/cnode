@@ -10,6 +10,7 @@
 #include "app/stats.hpp"
 #include "app/tcp_probe_listeners.hpp"
 #include "app/worker.hpp"
+#include "app/worker_extension.hpp"
 #include "app/router.hpp"
 #include "common/allocator.hpp"
 #include "common/asio_types.hpp"
@@ -23,9 +24,6 @@
 #include "controller/controller.hpp"
 #include "transport/timeout_scheduler.hpp"
 #include "transport/tls_stream.hpp"
-#include "transport/xhttp_upload_relay.hpp"
-#include "app/udp_session_relay.hpp"
-#include "proxy/mux/xudp.hpp"
 #include <asio/co_spawn.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/post.hpp>
@@ -266,6 +264,7 @@ struct WorkerPool {
 
 struct BootstrapEnvironment {
     std::unique_ptr<net::io_context> main_ctx;
+    std::unique_ptr<transport::AutoSignRenewalHost> auto_sign_renewal;
     std::unique_ptr<app::DNSWorker> dns_worker;
     std::unique_ptr<geo::GeoDatabase> geo_database;
     std::unique_ptr<ShardedStats> stats;
@@ -428,9 +427,7 @@ void SetupPanels(net::io_context& main_ctx,
     std::vector<net::io_context*> contexts;
     contexts.reserve(workers);
     for (auto& context : pool.io_contexts) contexts.push_back(context.get());
-    common::InstallWorkerMesh<transport::XHttpUploadRelay>(contexts);
-    common::InstallWorkerMesh<UdpSessionRelay>(contexts);
-    common::InstallWorkerMesh<proxy::XudpRelay>(contexts);
+    InstallWorkerExtensions(contexts);
 
     return pool;
 }
@@ -449,6 +446,7 @@ void SetupPanels(net::io_context& main_ctx,
     constexpr int kMainIoConcurrencyHint =
         static_cast<int>(ASIO_CONCURRENCY_HINT_ID | ASIO_CONCURRENCY_HINT_LOCKING_SCHEDULER);
     env.main_ctx = std::make_unique<net::io_context>(kMainIoConcurrencyHint);
+    env.auto_sign_renewal = std::make_unique<transport::AutoSignRenewalHost>(*env.main_ctx);
     env.dns_worker = std::make_unique<app::DNSWorker>(
         *env.main_ctx, MakeDnsServiceConfig(config), common::kWorkerMailboxCapacity);
     // Geo tags are read from the routing rules before they move to the Workers.
@@ -622,6 +620,7 @@ public:
         if (stopping) return;
         stopping = true;
         env.controller->RequestStop();
+        env.auto_sign_renewal->RequestStop();
         env.tcp_probes->RequestStop();
         for (const auto& loop : monitor_loops) loop->RequestStop();
         for (size_t i = 0; i < started_threads; ++i) env.worker_pool.workers[i]->RequestDrain();
@@ -856,6 +855,7 @@ public:
                     }
                 }
                 if (!stopping) {
+                    env.auto_sign_renewal->Start();
                     if (env.enable_controller) env.controller->Start();
                     StartMonitor();
                     for (const auto& inbound : env.inbound_startup) {
@@ -879,6 +879,8 @@ public:
         // Drain data tasks first, retaining bounded control admission and DNS
         // for the final traffic report. Every owner still joins on failure.
         try { co_await env.controller->AsyncJoin(); }
+        catch (...) { RecordFailure(std::current_exception()); }
+        try { co_await env.auto_sign_renewal->AsyncJoin(); }
         catch (...) { RecordFailure(std::current_exception()); }
         try { co_await JoinMonitor(); }
         catch (...) { RecordFailure(std::current_exception()); }

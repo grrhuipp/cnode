@@ -1,4 +1,5 @@
 #include "transport/xhttp_upload_relay.hpp"
+#include "app/worker_extension.hpp"
 
 #include "common/allocator.hpp"
 #include "common/error.hpp"
@@ -674,5 +675,19 @@ net::awaitable<void> XHttpUploadRelay::PumpStream(
         throw;
     }
 }
+
+namespace {
+const bool kXHttpUploadRelayExtensionRegistered = [] {
+    app::RegisterWorkerExtension(app::WorkerExtension{
+        .install_mesh = [](std::span<net::io_context*> contexts) {
+            common::InstallWorkerMesh<XHttpUploadRelay>(contexts);
+        },
+        .stop_mesh = [](net::io_context& io) noexcept {
+            common::StopWorkerMesh<XHttpUploadRelay>(io);
+        },
+    });
+    return true;
+}();
+}  // namespace
 
 }  // namespace transport

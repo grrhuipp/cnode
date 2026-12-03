@@ -29,15 +29,15 @@ constexpr VlessEncryptionPadding kDefaultPaddingLens[] = {
            RAND_bytes(out.data(), static_cast<int>(out.size())) == 1;
 }
 
-[[nodiscard]] uint64_t RandomU64() noexcept {
+[[nodiscard]] std::optional<uint64_t> RandomU64() noexcept {
     uint64_t out = 0;
     if (RAND_bytes(reinterpret_cast<uint8_t*>(&out), sizeof(out)) != 1) {
-        return 0;
+        return std::nullopt;
     }
     return out;
 }
 
-[[nodiscard]] int64_t RandomBetween(int64_t from, int64_t to) noexcept {
+[[nodiscard]] std::optional<int64_t> RandomBetween(int64_t from, int64_t to) noexcept {
     if (from == to) {
         return from;
     }
@@ -47,9 +47,21 @@ constexpr VlessEncryptionPadding kDefaultPaddingLens[] = {
     const uint64_t diff =
         static_cast<uint64_t>(to) - static_cast<uint64_t>(from);
     if (diff == std::numeric_limits<uint64_t>::max()) {
-        return static_cast<int64_t>(RandomU64());
+        const auto value = RandomU64();
+        if (!value) return std::nullopt;
+        return static_cast<int64_t>(*value);
     }
-    return from + static_cast<int64_t>(RandomU64() % (diff + 1));
+    const uint64_t span = diff + 1;
+    // Unbiased rejection sampling: (2^64 - span) % span == 2^64 % span.
+    const uint64_t threshold = (0ULL - span) % span;
+    for (;;) {
+        const auto value = RandomU64();
+        if (!value) return std::nullopt;
+        if (*value >= threshold) {
+            return static_cast<int64_t>(
+                static_cast<uint64_t>(from) + (*value % span));
+        }
+    }
 }
 
 [[nodiscard]] std::optional<uint32_t> PickPaddingValue(
@@ -57,15 +69,22 @@ constexpr VlessEncryptionPadding kDefaultPaddingLens[] = {
     if (padding.probability < 0 || padding.from < 0 || padding.to < 0) {
         return std::nullopt;
     }
-    if (padding.probability == 0 || padding.probability <= RandomBetween(0, 99)) {
+    if (padding.probability == 0) {
         return 0;
     }
-    const int64_t value = RandomBetween(padding.from, padding.to);
-    if (value < 0 ||
-        value > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+    const auto roll = RandomBetween(0, 99);
+    if (!roll) {
         return std::nullopt;
     }
-    return static_cast<uint32_t>(value);
+    if (padding.probability <= *roll) {
+        return 0;
+    }
+    const auto value = RandomBetween(padding.from, padding.to);
+    if (!value || *value < 0 ||
+        *value > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>(*value);
 }
 
 [[nodiscard]] bool IsClientKey(const VlessClientPfsKey& key) noexcept {
@@ -108,16 +127,20 @@ IvSpan(const std::array<uint8_t, kVlessEncryptionIvSize>& iv) noexcept {
     return kMaxNonce;
 }
 
-[[nodiscard]] uint16_t TicketSeconds(
+[[nodiscard]] std::optional<uint16_t> TicketSeconds(
     const VlessEncryptionConfig& config) noexcept {
     if (config.seconds_from <= 0 && config.seconds_to <= 0) {
-        return 0;
+        return static_cast<uint16_t>(0);
     }
     int64_t seconds = 0;
     if (config.seconds_to == 0) {
-        seconds = config.seconds_from * RandomBetween(50, 100) / 100;
+        const auto pct = RandomBetween(50, 100);
+        if (!pct) return std::nullopt;
+        seconds = config.seconds_from * (*pct) / 100;
     } else {
-        seconds = RandomBetween(config.seconds_from, config.seconds_to);
+        const auto chosen = RandomBetween(config.seconds_from, config.seconds_to);
+        if (!chosen) return std::nullopt;
+        seconds = *chosen;
     }
     return static_cast<uint16_t>(std::clamp<int64_t>(seconds, 1, 65535));
 }
@@ -474,7 +497,11 @@ BuildVlessEncryptionServerPfsResponse(
     if (!RandomBytes(response.ticket)) {
         return std::nullopt;
     }
-    response.ticket_seconds = TicketSeconds(config);
+    const auto ticket_seconds = TicketSeconds(config);
+    if (!ticket_seconds) {
+        return std::nullopt;
+    }
+    response.ticket_seconds = *ticket_seconds;
     common::StoreU16BE(response.ticket.data(), response.ticket_seconds);
 
     auto ticket_aead = VlessEncryptionAead::Create(

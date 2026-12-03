@@ -1,38 +1,46 @@
 #include <gtest/gtest.h>
 
 #include "transport/tls_context.hpp"
-#include <openssl/x509.h>
-
+#include "transport/tls_stream.hpp"
+#include <asio/co_spawn.hpp>
+#include <asio/detached.hpp>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
-#include <poll.h>
-#include <sys/syscall.h>
-#include <unistd.h>
+#include <sys/timerfd.h>
 
-// 本测试进程独占：替换 libc poll，以便对续签调度线程的等待注入一次暂时性故障。
-// 其余调用原样经系统调用转发。
+// 本测试进程独占：通过链接期 --wrap=timerfd_settime 对主循环自动续期的绝对时钟
+// 等待注入一次暂时性故障（ENOMEM）。其余调用原样转发给 __real_timerfd_settime。
 namespace {
-std::atomic<int> poll_calls{0};
-std::atomic<int> poll_failures_remaining{0};
+std::atomic<int> timerfd_arm_calls{0};
+std::atomic<int> timerfd_arm_failures_remaining{0};
 }  // namespace
 
-extern "C" int poll(pollfd* fds, nfds_t count, int timeout) {
-    poll_calls.fetch_add(1, std::memory_order_relaxed);
-    int remaining = poll_failures_remaining.load(std::memory_order_relaxed);
-    while (remaining > 0) {
-        if (poll_failures_remaining.compare_exchange_weak(remaining, remaining - 1)) {
-            errno = ENOMEM;
-            return -1;
+extern "C" int __real_timerfd_settime(int fd, int flags,
+                                      const struct itimerspec* new_value,
+                                      struct itimerspec* old_value);
+
+extern "C" int __wrap_timerfd_settime(int fd, int flags,
+                                      const struct itimerspec* new_value,
+                                      struct itimerspec* old_value) {
+    if ((flags & (TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) ==
+        (TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) {
+        timerfd_arm_calls.fetch_add(1, std::memory_order_relaxed);
+        int remaining = timerfd_arm_failures_remaining.load(std::memory_order_relaxed);
+        while (remaining > 0) {
+            if (timerfd_arm_failures_remaining.compare_exchange_weak(remaining, remaining - 1)) {
+                errno = ENOMEM;
+                return -1;
+            }
         }
     }
-    return static_cast<int>(::syscall(SYS_poll, fds, count, timeout));
+    return __real_timerfd_settime(fd, flags, new_value, old_value);
 }
 
 namespace {
@@ -55,22 +63,35 @@ std::shared_ptr<Renewal> StartRenewal(std::string server_name) {
 }
 
 TEST(AutosignScheduler, TransientWaitFailureDoesNotStopRenewal) {
-    poll_failures_remaining = 1;
-    const int calls_before = poll_calls.load();
+    net::io_context io;
+    ::transport::AutoSignRenewalHost host(io);
+    host.Start();
+
+    timerfd_arm_failures_remaining = 1;
+    const int calls_before = timerfd_arm_calls.load();
     auto first = StartRenewal("first.example");
     ASSERT_NE(first->Acquire(), nullptr);
 
-    // The injected failure is consumed, then the scheduler must wait again.
+    // The injected failure is consumed, then the host backs off and arms again.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (poll_calls.load() < calls_before + 2 && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    EXPECT_EQ(poll_failures_remaining.load(), 0);
-    EXPECT_GE(poll_calls.load(), calls_before + 2);
+    while (timerfd_arm_calls.load() < calls_before + 2 &&
+           std::chrono::steady_clock::now() < deadline) {
+        io.run_one_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_EQ(timerfd_arm_failures_remaining.load(), 0);
+    EXPECT_GE(timerfd_arm_calls.load(), calls_before + 2);
 
     std::shared_ptr<Renewal> second;
     EXPECT_NO_THROW(second = StartRenewal("second.example"));
     ASSERT_NE(second, nullptr);
     EXPECT_NE(second->Acquire(), nullptr);
+
+    bool joined = false;
+    net::co_spawn(io, [&]() -> net::awaitable<void> {
+        co_await host.AsyncJoin();
+        joined = true;
+    }, net::detached);
+    while (!joined) io.run_one();
 }
 
 }  // namespace

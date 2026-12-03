@@ -298,7 +298,7 @@ private:
 // Single substream admission + dispatch entry shared by protocol-level
 // multiplexers (Mux, XUDP, AnyTLS). Inherits authenticated carrier identity
 // and quotas without re-reserving online devices.
-inline net::awaitable<RelayResult> DispatchAdmittedSubstream(
+inline net::awaitable<common::RelayResult> DispatchAdmittedSubstream(
     const AdmissionEnvironment& admission,
     routing::Dispatcher& dispatcher,
     net::io_context& io_context,
@@ -310,7 +310,7 @@ inline net::awaitable<RelayResult> DispatchAdmittedSubstream(
     InboundSubstreamAdmission substream(stats);
     if (auto pending = InboundSubstreamAdmission::Reserve(admission, ctx);
         pending && !substream.Hold(co_await std::move(*pending), ctx, stats)) {
-        RelayResult rejected;
+        common::RelayResult rejected;
         rejected.error = common::ErrorCode::BLOCKED;
         co_return rejected;
     }
@@ -327,11 +327,11 @@ inline net::awaitable<RelayResult> DispatchAdmittedSubstream(
     return profile;
 }
 
-[[nodiscard]] inline RelayResult RejectInbound(
+[[nodiscard]] inline common::RelayResult RejectInbound(
     StatsShard& stats, transport::AsyncStream* stream, common::ErrorCode error) noexcept {
     if (stream) stream->CloseAbortive();
     if (error != common::ErrorCode::CANCELLED && error != common::ErrorCode::SOCKET_EOF) stats.OnError();
-    RelayResult result;
+    common::RelayResult result;
     result.error = error;
     return result;
 }

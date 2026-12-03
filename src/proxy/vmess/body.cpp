@@ -1296,10 +1296,7 @@ static HotUserCache& ThreadHotCache() noexcept {
     return cache;
 }
 
-struct HistoryService final : net::execution_context::service {
-    inline static net::execution_context::id id;
-    explicit HistoryService(net::execution_context& context) : service(context) {}
-    void shutdown() override {}
+struct HistoryService final : app::CoordinatorService {
     VmessSessionHistory history;
 };
 
@@ -1401,8 +1398,7 @@ net::awaitable<bool> RegisterSessionIfNew(
     return coordinator.PostCall([&coordinator, key] {
         const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        return net::use_service<HistoryService>(
-            coordinator.Services()).history.AddIfNew(key, now);
+        return coordinator.ServiceOf<HistoryService>().history.AddIfNew(key, now);
     });
 }
 

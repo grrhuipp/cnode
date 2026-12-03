@@ -221,7 +221,7 @@ public:
     AnyTLSDemuxSession(const AnyTLSDemuxSession&) = delete;
     AnyTLSDemuxSession& operator=(const AnyTLSDemuxSession&) = delete;
 
-    net::awaitable<app::RelayResult> Run();
+    net::awaitable<common::RelayResult> Run();
 
     net::awaitable<tl::expected<void, common::ErrorCode>>
     WriteFrameSerialized(uint8_t cmd, uint32_t sid, std::span<const uint8_t> payload,
@@ -429,10 +429,10 @@ private:
         (void)co_await joined.async_receive(net::as_tuple(net::use_awaitable));
     }
 
-    net::awaitable<app::RelayResult> RejectSession(std::string_view message, common::ErrorCode error) {
+    net::awaitable<common::RelayResult> RejectSession(std::string_view message, common::ErrorCode error) {
         (void)co_await WriteFrameSerialized(kCmdAlert, 0,
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(message.data()), message.size()));
-        app::RelayResult result;
+        common::RelayResult result;
         result.error = error;
         co_return result;
     }
@@ -500,10 +500,10 @@ private:
         AnyTLSSubStream& sub, std::chrono::steady_clock::time_point opened_at);
     net::awaitable<void> RunStream(
         std::shared_ptr<AnyTLSSubStream> sub, std::chrono::steady_clock::time_point opened_at);
-    net::awaitable<app::RelayResult> ReadClientSettings(const AnyTlsFrameHeader& header);
+    net::awaitable<common::RelayResult> ReadClientSettings(const AnyTlsFrameHeader& header);
     [[nodiscard]] bool TryOpenClientStream(const AnyTlsFrameHeader& header, common::AwaitableTaskGroup& tasks);
-    net::awaitable<app::RelayResult> RejectOrRefuseClientStream(const AnyTlsFrameHeader& header);
-    net::awaitable<app::RelayResult> ReadFrames(common::AwaitableTaskGroup& tasks);
+    net::awaitable<common::RelayResult> RejectOrRefuseClientStream(const AnyTlsFrameHeader& header);
+    net::awaitable<common::RelayResult> ReadFrames(common::AwaitableTaskGroup& tasks);
 
     std::unique_ptr<transport::AsyncStream> stream_;
     routing::Dispatcher& dispatcher_;
@@ -699,8 +699,8 @@ net::awaitable<void> AnyTLSDemuxSession::RunStream(
     RemoveStream(sub->Sid());
 }
 
-net::awaitable<app::RelayResult> AnyTLSDemuxSession::Run() {
-    app::RelayResult result;
+net::awaitable<common::RelayResult> AnyTLSDemuxSession::Run() {
+    common::RelayResult result;
     auto read_frames = [&](common::AwaitableTaskGroup& tasks) -> net::awaitable<void> {
         try {
             result = co_await ReadFrames(tasks);
@@ -727,8 +727,8 @@ net::awaitable<app::RelayResult> AnyTLSDemuxSession::Run() {
     co_return result;
 }
 
-net::awaitable<app::RelayResult> AnyTLSDemuxSession::ReadClientSettings(const AnyTlsFrameHeader& header) {
-    app::RelayResult result;
+net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadClientSettings(const AnyTlsFrameHeader& header) {
+    common::RelayResult result;
             if (header.sid != 0 || session_version_)
                 co_return co_await RejectSession("invalid or repeated client settings", common::ErrorCode::PROTOCOL_INVALID_COMMAND);
             bool update_padding = false;
@@ -789,9 +789,9 @@ bool AnyTLSDemuxSession::TryOpenClientStream(
     return true;
 }
 
-net::awaitable<app::RelayResult> AnyTLSDemuxSession::RejectOrRefuseClientStream(
+net::awaitable<common::RelayResult> AnyTLSDemuxSession::RejectOrRefuseClientStream(
     const AnyTlsFrameHeader& header) {
-    app::RelayResult result;
+    common::RelayResult result;
     const auto sid = header.sid;
     std::string_view rejection;
     if (!session_version_) rejection = "client did not send its settings";
@@ -816,8 +816,8 @@ net::awaitable<app::RelayResult> AnyTLSDemuxSession::RejectOrRefuseClientStream(
     co_return result;
 }
 
-net::awaitable<app::RelayResult> AnyTLSDemuxSession::ReadFrames(common::AwaitableTaskGroup& tasks) {
-    app::RelayResult result;
+net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadFrames(common::AwaitableTaskGroup& tasks) {
+    common::RelayResult result;
     auto resolve_handshake_error = [&](common::ErrorCode error) noexcept {
         return !session_version_
             ? proxy::ResolveHandshakeReadFailure(*stream_, error)
@@ -979,7 +979,7 @@ struct AnyTlsInboundSession final : InboundSessionDriver {
         return std::ref(static_cast<InboundSessionDriver&>(*this));
     }
 
-    net::awaitable<app::RelayResult> Run(InboundContext&) override {
+    net::awaitable<common::RelayResult> Run(InboundContext&) override {
         return demux->Run();
     }
 

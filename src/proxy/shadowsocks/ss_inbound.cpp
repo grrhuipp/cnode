@@ -513,7 +513,7 @@ proxy::SsInboundHandler::SsInboundHandler(
 
 
 tl::expected<::proxy::InboundDatagramResult, ::common::ErrorCode>
-proxy::SsInboundHandler::Process(
+proxy::SsPacketInboundHandler::Process(
     const proxy::InboundDatagramRequest& request) {
     const auto tag = request.tag;
 
@@ -562,7 +562,7 @@ proxy::SsInboundHandler::Process(
 }
 
 tl::expected<std::shared_ptr<proxy::InboundDatagramResponse>, common::ErrorCode>
-proxy::SsInboundHandler::CreateDatagramResponse(
+proxy::SsPacketInboundHandler::CreateDatagramResponse(
     const proxy::InboundDatagramResult& decoded) {
     proxy::KeyBytes key;
     if (!key.assign(std::span(decoded.session_owner.bytes).first(decoded.session_owner.size))) {
@@ -600,7 +600,7 @@ const bool kSsInboundRegistered = [] {
         ::app::DatagramTransport::Packet;
 
 
-    const auto create_handler =
+    reg.create_tcp_handler =
         [](const ::app::AdmissionEnvironment& environment,
            const ::app::BuildRequest& req) -> std::unique_ptr<::proxy::Inbound> {
             const auto* settings = GetSettings(req);
@@ -611,8 +611,16 @@ const bool kSsInboundRegistered = [] {
                 environment,
                 settings->cipher);
         };
-    reg.create_tcp_handler = create_handler;
-    reg.create_datagram_handler = create_handler;
+    reg.create_datagram_handler =
+        [](const ::app::AdmissionEnvironment&,
+           const ::app::BuildRequest& req) -> std::unique_ptr<::proxy::PacketInbound> {
+            const auto* settings = GetSettings(req);
+            if (!settings) {
+                return nullptr;
+            }
+            return std::make_unique<::proxy::SsPacketInboundHandler>(
+                settings->cipher);
+        };
 
     reg.prepare_settings =
         [](std::string_view tag, const ::infra::InboundProtocolSettings& config,

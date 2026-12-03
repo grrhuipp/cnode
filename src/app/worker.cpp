@@ -1,4 +1,5 @@
 #include "app/worker.hpp"
+#include "app/worker_extension.hpp"
 #include "app/group_coordinator.hpp"
 #include "app/prepared_inbound.hpp"
 #include "app/rate_limiter.hpp"
@@ -15,13 +16,10 @@
 #include "infra/log.hpp"
 #include "app/user_store.hpp"
 #include "app/udp_ingress.hpp"
-#include "app/udp_session_relay.hpp"
-#include "proxy/mux/xudp.hpp"
 #include "app/dns.hpp"
 #include "transport/datagram_socket.hpp"
 #include "transport/tcp_stream.hpp"
 #include "transport/async_delay.hpp"
-#include "transport/xhttp_session.hpp"
 #include "app/router.hpp"
 #include "common/defaults.hpp"
 #include "common/error.hpp"
@@ -383,7 +381,7 @@ struct app::Worker::ListenerState {
     [[nodiscard]] bool StartUdpListening(
         app::Worker& worker,
         const app::PortBinding& binding,
-        std::unique_ptr<proxy::Inbound> handler,
+        std::unique_ptr<proxy::PacketInbound> handler,
         const SlotPtr& slot);
     [[nodiscard]] bool StartQuicListening(app::Worker& worker,
         const app::PortBinding& binding, const SlotPtr& slot);
@@ -645,8 +643,8 @@ net::awaitable<void> Worker::DrainRuntimeTask() {
         IoErrorCode ec;
         co_await listeners.changed.async_wait(net::redirect_error(net::use_awaitable, ec));
     }
-    // XUDP flows outlive the connections that started them.
-    co_await proxy::JoinXudpSessions(io_context_);
+    // Drain cross-Worker extension sessions (e.g. XUDP flows outliving parents).
+    co_await JoinWorkerExtensionSessions(io_context_);
 }
 
 net::awaitable<void> Worker::AsyncDrain() {
@@ -687,7 +685,7 @@ void Worker::BeginStopOnWorker() noexcept {
         if (task->stream) task->stream->Cancel();
         task->signal.emit(net::cancellation_type::all);
     }
-    proxy::StopXudpSessions(io_context_);
+    StopWorkerExtensionSessions(io_context_);
 }
 
 net::awaitable<void> Worker::StopRuntimeTask() {
@@ -708,12 +706,10 @@ net::awaitable<void> Worker::StopRuntimeTask() {
         runtime_->outbound_tasks->Cancel();
         co_await runtime_->outbound_tasks->AsyncJoin();
     }
-    // Every connection and listener of this Worker has ended; its relay
-    // endpoints stop.
-    common::StopWorkerMesh<transport::XHttpUploadRelay>(io_context_);
-    common::StopWorkerMesh<UdpSessionRelay>(io_context_);
-    common::StopWorkerMesh<proxy::XudpRelay>(io_context_);
-    co_await transport::JoinXHttpClientTasks(io_context_);
+    // Every connection and listener of this Worker has ended; stop registered
+    // cross-Worker extension meshes and join their residual tasks.
+    StopWorkerExtensionMeshes(io_context_);
+    co_await JoinWorkerExtensionTasks(io_context_);
     co_await transport::TimeoutScheduler::AsyncReleaseForIoContext(io_context_);
     UserStore::ClearWorkerView();
     runtime_.reset();
@@ -1463,7 +1459,7 @@ bool Worker::ListenerState::StartQuicListening(
 bool Worker::ListenerState::StartUdpListening(
     Worker& worker,
     const PortBinding& binding,
-    std::unique_ptr<proxy::Inbound> handler, const SlotPtr& slot) {
+    std::unique_ptr<proxy::PacketInbound> handler, const SlotPtr& slot) {
     // TCP and UDP listeners both remain local to the Worker that bound them.
     if (HasBindingConflict(worker, binding, false, slot.get())) return false;
 

@@ -1,4 +1,5 @@
 #include "transport/xhttp_session.hpp"
+#include "app/worker_extension.hpp"
 
 #include "transport/http1_handshake.hpp"
 #include "app/group_coordinator.hpp"
@@ -605,13 +606,20 @@ net::awaitable<common::ErrorCode> SendXHttp1ClientRequest(
 
 // Coordinator-owned metadata only. Each admitted record reserves its own
 // retirement node: noexcept close cannot lose an event to mailbox exhaustion.
-class XHttpSessionDirectory final : public net::execution_context::service {
+class XHttpSessionDirectory final : public app::CoordinatorService {
     using Key = XHttpPacketSessionKey;
 
 public:
-    static net::execution_context::id id;
-    explicit XHttpSessionDirectory(net::execution_context& context)
-        : net::execution_context::service(context) {}
+    XHttpSessionDirectory() = default;
+    ~XHttpSessionDirectory() noexcept override {
+        // Domains retain their coordinator until session destructors finish.
+        // Coordinator shutdown therefore has no concurrent producers.
+        incoming_->closed.store(true, std::memory_order_release);
+        DrainRetirements();
+        entries_.clear();
+        first_ = last_ = nullptr;
+        active_ = ended_ = 0;
+    }
 
     // An upload waiting on its own Worker for the downlink to claim the session.
     struct OwnerWaiter final : std::enable_shared_from_this<OwnerWaiter> {
@@ -818,16 +826,6 @@ private:
         record.previous = record.next = nullptr;
     }
 
-    void shutdown() override {
-        // Domains retain their coordinator until session destructors finish.
-        // Coordinator shutdown therefore has no concurrent producers.
-        incoming_->closed.store(true, std::memory_order_release);
-        DrainRetirements();
-        entries_.clear();
-        first_ = last_ = nullptr;
-        active_ = ended_ = 0;
-    }
-
     static constexpr size_t kMaxActive = 64 * 1024;
     std::unordered_map<Key, std::shared_ptr<Record>, XHttpPacketSessionKeyHash, XHttpPacketSessionKeyEq> entries_;
     std::shared_ptr<Incoming> incoming_ = std::make_shared<Incoming>();
@@ -836,8 +834,6 @@ private:
     size_t active_ = 0;
     size_t ended_ = 0;
 };
-
-net::execution_context::id XHttpSessionDirectory::id;
 
 void XHttpSessionDirectory::Record::Retire(bool only_reserved) noexcept {
     auto current = state.load(std::memory_order_acquire);
@@ -1421,7 +1417,7 @@ XHttpRequestMeta ParseXHttpRequestMeta(std::string_view base_path,
 namespace {
 
 XHttpSessionDirectory& SessionDirectory(app::GroupCoordinator& coordinator) {
-    return net::use_service<XHttpSessionDirectory>(coordinator.Services());
+    return coordinator.ServiceOf<XHttpSessionDirectory>();
 }
 
 // Removes a waiter that left; runs on the coordinator without allocating.
@@ -2045,5 +2041,16 @@ net::awaitable<TransportBuildResult> DoXHttp1ClientRequest(
     co_return MakeHttp1BodyStream(
         std::move(stream), response.framing, false, response.head.TakeReadAheadMultiBuffer());
 }
+
+namespace {
+const bool kXHttpClientTasksExtensionRegistered = [] {
+    app::RegisterWorkerExtension(app::WorkerExtension{
+        .join_tasks = [](net::io_context& io) -> net::awaitable<void> {
+            return JoinXHttpClientTasks(io);
+        },
+    });
+    return true;
+}();
+}  // namespace
 
 }  // namespace transport

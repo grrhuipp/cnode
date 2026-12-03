@@ -398,7 +398,7 @@ public:
     void Deactivate() noexcept { active_ = false; }
     [[nodiscard]] common::ErrorCode Failure() const noexcept { return failed_; }
 
-    void RecordResult(const RelayResult& child) noexcept {
+    void RecordResult(const common::RelayResult& child) noexcept {
         aggregate_.bytes_up = child.bytes_up >
             std::numeric_limits<uint64_t>::max() - aggregate_.bytes_up
             ? std::numeric_limits<uint64_t>::max()
@@ -414,7 +414,7 @@ public:
     // their last active flow fails.
     void CompleteFlow(
         const std::shared_ptr<UdpRouteFlow>& flow,
-        const RelayResult& child) noexcept {
+        const common::RelayResult& child) noexcept {
         const bool end_link =
             addressing_ == routing::UdpAddressing::SingleLink &&
             flows_.size() == 1 &&
@@ -439,7 +439,7 @@ public:
         }
     }
 
-    [[nodiscard]] const RelayResult& Aggregate() const noexcept {
+    [[nodiscard]] const common::RelayResult& Aggregate() const noexcept {
         return aggregate_;
     }
 
@@ -629,7 +629,7 @@ private:
     std::unordered_map<UdpFlowKey, std::shared_ptr<UdpRouteFlow>, UdpFlowKeyHash>
         flows_;
     std::unordered_map<QuicAliasKey, QuicAliasEntry, QuicAliasKeyHash> aliases_;
-    RelayResult aggregate_;
+    common::RelayResult aggregate_;
     size_t total_queued_bytes_ = 0;
     uint32_t cid_lengths_ = 0;
     bool active_ = true;
@@ -739,7 +739,7 @@ net::awaitable<void> DispatchUdpFlows(
     StatsShard& stats,
     const infra::TimeoutsConfig& timeouts,
     uint32_t pressure_idle_timeout,
-    RelayResult& result,
+    common::RelayResult& result,
     common::ErrorCode& cancellation_reason) {
     const transport::Link parent_link = request.Endpoints();
     if (!parent_link.Valid()) {
@@ -762,7 +762,7 @@ net::awaitable<void> DispatchUdpFlows(
         uint32_t pressure_idle_timeout,
         std::shared_ptr<UdpAssociationState> state,
         std::shared_ptr<UdpRouteFlow> flow) -> net::awaitable<void> {
-        RelayResult child_result;
+        common::RelayResult child_result;
         common::ErrorCode child_cancellation = common::ErrorCode::OK;
         try {
             co_await dispatcher->DispatchFlow(

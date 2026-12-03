@@ -35,8 +35,10 @@ private:
 };
 
 // One registration per prepared configuration, not per Worker or handshake.
-// A single bounded background scheduler signs and publishes immutable contexts.
+// The main control loop (AutoSignRenewalHost) signs and publishes immutable contexts.
 // 续期只按启动时的 TlsConfig 快照重建同一种自签服务端上下文。
+
+class AutoSignRenewalHost;
 
 class AutoSignContextRenewal {
 public:
@@ -46,7 +48,7 @@ public:
         TlsServerTransport transport = TlsServerTransport::Stream);
     [[nodiscard]] SSL_CTX* Acquire(Clock::time_point now = Clock::now()) const noexcept;
 private:
-    friend class AutoSignRenewalScheduler;
+    friend class AutoSignRenewalHost;
     struct Snapshot {
         bssl::UniquePtr<SSL_CTX> context;
         Clock::time_point expires;
@@ -54,9 +56,9 @@ private:
     static_assert(std::atomic<const Snapshot*>::is_always_lock_free);
     AutoSignContextRenewal(bssl::UniquePtr<SSL_CTX> initial, TlsConfig config,
                            TlsServerTransport transport);
-    // Construction (before scheduler registration) or the scheduler thread only.
+    // Construction (before registration) or the main control loop only.
     bool Publish(bssl::UniquePtr<SSL_CTX> context);
-    // Runs on the scheduler thread only; null when signing or setup fails.
+    // Runs on the main control loop only; null when signing or setup fails.
     [[nodiscard]] bssl::UniquePtr<SSL_CTX> Rebuild() const;
     // Atomic invariant: Publish() constructs an immutable Snapshot at a fixed
     // heap address owned by history_, then publishes it with
@@ -67,7 +69,7 @@ private:
     std::atomic<const Snapshot*> current_{nullptr};
     const TlsConfig config_;
     const TlsServerTransport transport_;
-    // Scheduler-thread state, like history_; handed over by registration.
+    // Main-control-loop state, like history_; handed over by registration.
     Clock::time_point next_attempt_ = Clock::time_point::min();
 };
 

@@ -143,19 +143,19 @@ public:
     unsigned dispatched = 0;
     unsigned packets_read = 0;
     const ::transport::MultiBufferReader* last_reader = nullptr;
-    ::net::awaitable<::app::RelayResult> Dispatch(
+    ::net::awaitable<::common::RelayResult> Dispatch(
         ::net::io_context&, const ::routing::DispatchPolicy&,
         ::routing::DispatchRequest request, ::common::Context&, ::app::StatsShard&,
         const ::infra::TimeoutsConfig&) override {
         const auto link = request.Endpoints();
         ++dispatched;
         EXPECT_NE(link.reader, nullptr);
-        if (!link.reader) co_return ::app::RelayResult{};
+        if (!link.reader) co_return ::common::RelayResult{};
         last_reader = link.reader;
         auto payload = co_await link.reader->ReadMultiBuffer();
         EXPECT_TRUE(IsDecodedPayload(payload)) << "rebuilt native request did not receive exactly its decoded first packet";
         ++packets_read;
-        co_return ::app::RelayResult{};
+        co_return ::common::RelayResult{};
     }
 };
 

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "common/defaults.hpp"
-#include "common/error.hpp"
 #include "common/multi_buffer.hpp"
+#include "common/relay_result.hpp"
 #include "transport/link.hpp"
 #include "app/stats.hpp"
 
@@ -26,16 +26,6 @@ struct RelayConfig {
     uint64_t speed_limit = 0;              // bytes/s，0 = 不限速
 };
 
-// ============================================================================
-// Relay 结果
-// ============================================================================
-struct RelayResult : common::ResultStatus {
-    uint64_t bytes_up = 0;
-    uint64_t bytes_down = 0;
-    bool client_closed_first = false;
-    bool close_side_known = false;
-};
-
 inline constexpr auto kRelayCloseGraceTimeout = std::chrono::seconds(1);
 
 // Applies steady-state relay timeouts to an outbound link's control plane and
@@ -47,7 +37,7 @@ void PrepareOutboundLinkControl(
 // Symmetric bidirectional relay between two transport::Link endpoints.
 // Either side may omit control (std::monostate) for split/logical inputs;
 // cancellation sources and close grace timers still cover both directions.
-net::awaitable<RelayResult> DoRelayLink(
+net::awaitable<common::RelayResult> DoRelayLink(
     net::io_context& io_context,
     transport::Link inbound,
     transport::Link outbound,

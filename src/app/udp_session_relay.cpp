@@ -1,4 +1,5 @@
 #include "app/udp_session_relay.hpp"
+#include "app/worker_extension.hpp"
 
 #include "app/udp_ingress.hpp"
 
@@ -149,5 +150,19 @@ void UdpSessionRelay::Receive(size_t from, UdpRelayMessage& message) noexcept {
     }
     }
 }
+
+namespace {
+const bool kUdpSessionRelayExtensionRegistered = [] {
+    RegisterWorkerExtension(WorkerExtension{
+        .install_mesh = [](std::span<net::io_context*> contexts) {
+            common::InstallWorkerMesh<UdpSessionRelay>(contexts);
+        },
+        .stop_mesh = [](net::io_context& io) noexcept {
+            common::StopWorkerMesh<UdpSessionRelay>(io);
+        },
+    });
+    return true;
+}();
+}  // namespace
 
 }  // namespace app

@@ -273,7 +273,7 @@ void ExerciseDispatch(Case which, bool controlled, common::ErrorCode reason = co
     bool done = false;
     bool triggered = false;
     std::exception_ptr failure;
-    app::RelayResult result;
+    common::RelayResult result;
     net::cancellation_signal parent;
     net::steady_timer trigger(io);
     if (which == Case::Sniff || which == Case::Handshake || which == Case::RoutingDns ||
@@ -293,7 +293,7 @@ void ExerciseDispatch(Case which, bool controlled, common::ErrorCode reason = co
                    : routing::DispatchRequest(transport::Link{reader, reader, nullptr}),
         ctx, stats, timeouts);
     net::co_spawn(io, std::move(request), net::bind_cancellation_slot(parent.slot(),
-        [&](std::exception_ptr error, app::RelayResult value) { failure = error; result = value; done = true; }));
+        [&](std::exception_ptr error, common::RelayResult value) { failure = error; result = value; done = true; }));
     io.run_for(180ms);
     const bool completed_in_budget = done;
     if (!done) {
@@ -413,13 +413,13 @@ void ExerciseSiblingIsolation(bool controlled) {
     int first_active_on_completion = -1;
     size_t load_on_first_completion = 0;
     net::cancellation_signal cancel_first, cancel_second;
-    app::RelayResult result_a, result_b;
+    common::RelayResult result_a, result_b;
     const auto link_a = transport::Link{first.get(), first.get(), nullptr};
     const auto link_b = transport::Link{second.get(), second.get(), nullptr};
     net::co_spawn(io, app::DispatchAuthenticatedInbound(dispatcher, io, policy_a,
         controlled ? routing::DispatchRequest(std::move(first)) : routing::DispatchRequest(link_a),
         ctx_a, stats, timeouts),
-        net::bind_cancellation_slot(cancel_first.slot(), [&](std::exception_ptr error, app::RelayResult result) {
+        net::bind_cancellation_slot(cancel_first.slot(), [&](std::exception_ptr error, common::RelayResult result) {
             EXPECT_FALSE(error);
             first_done = true;
             result_a = result;
@@ -429,7 +429,7 @@ void ExerciseSiblingIsolation(bool controlled) {
     net::co_spawn(io, app::DispatchAuthenticatedInbound(dispatcher, io, policy_b,
         controlled ? routing::DispatchRequest(std::move(second)) : routing::DispatchRequest(link_b),
         ctx_b, stats, timeouts),
-        net::bind_cancellation_slot(cancel_second.slot(), [&](std::exception_ptr error, app::RelayResult result) {
+        net::bind_cancellation_slot(cancel_second.slot(), [&](std::exception_ptr error, common::RelayResult result) {
             EXPECT_FALSE(error);
             second_done = true;
             result_b = result;

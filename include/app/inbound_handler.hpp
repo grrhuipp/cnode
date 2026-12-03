@@ -7,6 +7,7 @@
 #include "routing/dispatcher.hpp"
 #include "infra/config_types.hpp"
 #include "proxy/inbound.hpp"
+#include "proxy/packet_inbound.hpp"
 #include "transport/proxy_protocol.hpp"
 #include "transport/stream_settings.hpp"
 #include "transport/transport_security.hpp"
@@ -110,7 +111,7 @@ enum class TcpListenerMode : uint8_t {
 struct DatagramHandlerBuildResult {
     DatagramHandlerBuildStatus status =
         DatagramHandlerBuildStatus::Unsupported;
-    std::unique_ptr<::proxy::Inbound> handler;
+    std::unique_ptr<::proxy::PacketInbound> handler;
 };
 
 // Worker-owned capabilities, borrowed by every inbound entry point.
@@ -170,7 +171,7 @@ struct ProxyRegistration {
         const BuildRequest& req) = nullptr;
 
     // 创建 UDP 入站处理器（可选）
-    std::unique_ptr<::proxy::Inbound> (*create_datagram_handler)(
+    std::unique_ptr<::proxy::PacketInbound> (*create_datagram_handler)(
         const AdmissionEnvironment& environment,
         const BuildRequest& req) = nullptr;
     std::unique_ptr<transport::QuicListener> (*create_quic_listener)(

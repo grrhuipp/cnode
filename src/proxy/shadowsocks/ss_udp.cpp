@@ -711,70 +711,49 @@ void Ss2022UdpReplayWindow::Advance(size_t distance) noexcept {
     }
 }
 
-size_t Ss2022UdpReplayCache::SessionKeyHash::operator()(
-    const SessionKey& key) const noexcept {
-    static const std::array<uint64_t, 2> kSeed = [] {
-        std::array<uint64_t, 2> seed{};
-        (void)RAND_bytes(reinterpret_cast<uint8_t*>(seed.data()), sizeof(seed));
-        return seed;
-    }();
-    std::array<uint8_t, KeyBytes::kMaxSize + 1 + sizeof(uint64_t)> buf{};
-    const size_t cred_len = std::min(key.credential.size, KeyBytes::kMaxSize);
-    std::memcpy(buf.data(), key.credential.bytes.data(), cred_len);
-    buf[cred_len] = static_cast<uint8_t>(cred_len);
-    common::StoreU64BE(buf.data() + cred_len + 1, key.session_id);
-    const size_t hash = static_cast<size_t>(
-        SIPHASH_24(kSeed.data(), buf.data(), cred_len + 1 + sizeof(uint64_t)));
-    OPENSSL_cleanse(buf.data(), cred_len);
-    return hash;
-}
-
 bool Ss2022UdpReplayCache::Accept(
     std::span<const uint8_t> authenticated_key,
     std::span<const uint8_t, 8> session_id,
     uint64_t packet_id,
     std::chrono::steady_clock::time_point now) {
-    SessionKey key;
-    if (authenticated_key.empty() || !key.credential.assign(authenticated_key)) return false;
-    key.session_id = common::LoadU64BE(session_id.data());
-    auto it = sessions_.find(key);
-    if (it != sessions_.end()) {
-        if (now - it->second.last_seen < kRetention) {
-            if (!it->second.window.Accept(packet_id)) {
+    if (authenticated_key.empty() || authenticated_key.size() > KeyBytes::kMaxSize) {
+        return false;
+    }
+    Map::Key key{};
+    key[0] = static_cast<uint8_t>(authenticated_key.size());
+    std::memcpy(key.data() + 1, authenticated_key.data(), authenticated_key.size());
+    std::memcpy(key.data() + 1 + KeyBytes::kMaxSize, session_id.data(), session_id.size());
+    struct KeyCleaner {
+        Map::Key& k;
+        ~KeyCleaner() noexcept { OPENSSL_cleanse(k.data(), k.size()); }
+    } cleaner{key};
+
+    if (!sessions_) {
+        sessions_ = std::make_unique<Map>(kMaxSessions);
+    }
+    if (auto* entry = sessions_->Find(key)) {
+        if (now < entry->expires_at) {
+            if (!entry->value.Accept(packet_id)) {
                 return false;
             }
-            it->second.last_seen = now;
+            sessions_->Rearm(*entry, now + kRetention);
             return true;
         }
-        sessions_.erase(it);
+        sessions_->Erase(key);
     }
 
-    if (sessions_.size() >= kMaxSessions) {
-        PruneExpired(now);
-        if (sessions_.size() >= kMaxSessions) {
+    if (sessions_->size() >= kMaxSessions) {
+        sessions_->Prune(now);
+        if (sessions_->size() >= kMaxSessions) {
             return false;
         }
     }
 
-    Session session;
-    session.last_seen = now;
-    if (!session.window.Accept(packet_id)) {
+    Ss2022UdpReplayWindow window;
+    if (!window.Accept(packet_id)) {
         return false;
     }
-    sessions_.emplace(key, std::move(session));
-    return true;
-}
-
-void Ss2022UdpReplayCache::PruneExpired(
-    std::chrono::steady_clock::time_point now) {
-    for (auto it = sessions_.begin(); it != sessions_.end();) {
-        if (now - it->second.last_seen >= kRetention) {
-            it = sessions_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    common::MaybeShrinkHashContainer(sessions_);
+    return sessions_->Insert(key, now + kRetention, std::move(window)) != nullptr;
 }
 
 const InboundDatagramAssociationPolicy& Ss2022UdpAssociation::Policy() noexcept {

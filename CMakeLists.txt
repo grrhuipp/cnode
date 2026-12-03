@@ -118,6 +118,7 @@ set(CNODE_CORE_SOURCES
     src/app/user_store.cpp
     src/app/outbound_handler.cpp
     src/app/worker.cpp
+    src/app/worker_extension.cpp
     src/app/group_coordinator.cpp
     src/app/session_owner_directory.cpp
     src/app/prepared_inbound.cpp
@@ -272,6 +273,8 @@ target_compile_definitions(cnode_shadowsocks_stream_crypto_test PRIVATE
     CNODE_TEST_ALLOCATOR CNODE_WRAP_MALLOC)
 target_link_options(cnode_shadowsocks_stream_crypto_test PRIVATE
     -Wl,--wrap=malloc -Wl,--wrap=EVP_AEAD_CTX_new)
+target_link_options(cnode_autosign_scheduler_wait_test PRIVATE
+    -Wl,--wrap=timerfd_settime)
 foreach(target IN ITEMS cnode_anytls_outbound_lifecycle_test cnode_anytls_padding_test
                         cnode_xhttp_upload_stream_slot_test
                         cnode_awaitable_batch_test cnode_awaitable_task_group_test

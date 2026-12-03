@@ -497,7 +497,7 @@ net::awaitable<void> InboundHandler::DispatchNativeAssociation(
         // Every native datagram names its destination.
         routing::DispatchRequest dispatch{association_link};
         dispatch.udp_addressing = routing::UdpAddressing::PerPacket;
-        const RelayResult result = co_await DispatchAuthenticatedInbound(
+        const common::RelayResult result = co_await DispatchAuthenticatedInbound(
             dispatcher, io_context, policy, std::move(dispatch),
             ctx, admission.stats, timeouts);
         if (result.error != common::ErrorCode::OK) {

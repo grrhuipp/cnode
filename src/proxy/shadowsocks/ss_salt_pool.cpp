@@ -27,10 +27,7 @@ Ss2022SaltAdmission Ss2022SaltPool::Admit(
 }
 
 namespace {
-struct SaltPoolService final : net::execution_context::service {
-    inline static net::execution_context::id id;
-    explicit SaltPoolService(net::execution_context& context) : service(context) {}
-    void shutdown() override {}
+struct SaltPoolService final : app::CoordinatorService {
     Ss2022SaltPool pool;
 };
 }  // namespace
@@ -40,7 +37,7 @@ net::awaitable<Ss2022SaltAdmission> AdmitSs2022RequestSalt(
     // Copy the small key, not a borrowed worker-side buffer, into owner work.
     try {
         co_return co_await coordinator.PostCall([&coordinator, salt] {
-            return net::use_service<SaltPoolService>(coordinator.Services()).pool.Admit(
+            return coordinator.ServiceOf<SaltPoolService>().pool.Admit(
                 salt.span(), Ss2022SaltPool::Clock::now());
         });
     } catch (const app::WorkerMailboxFull&) {

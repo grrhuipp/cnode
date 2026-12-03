@@ -67,8 +67,8 @@ void ApplySniffOverride(
     }
 }
 
-[[nodiscard]] RelayResult MakeRelayError(common::ErrorCode error) noexcept {
-    RelayResult result;
+[[nodiscard]] common::RelayResult MakeRelayError(common::ErrorCode error) noexcept {
+    common::RelayResult result;
     result.error = error;
     return result;
 }
@@ -76,7 +76,7 @@ void ApplySniffOverride(
 // Dispatch 顶层唯一的失败收尾，必须在 catch 处理块内调用：错误码只经
 // ClassifyFailure 分类；请求取消且已有更具体的结果时保留原结果。
 void FinishDispatchFailure(common::Context& ctx, StatsShard& stats,
-                           RelayResult& result, const char* detail) noexcept {
+                           common::RelayResult& result, const char* detail) noexcept {
     const common::ErrorCode error = transport::ClassifyFailure(
         std::current_exception(), common::ErrorCode::INTERNAL);
     if (error != common::ErrorCode::CANCELLED || result.error == common::ErrorCode::OK) {
@@ -161,7 +161,7 @@ net::awaitable<bool> SniffRemainingPayload(
     common::Context& ctx,
     StatsShard& stats,
     common::MultiBufferBatch& outbound_first_payload,
-    RelayResult& result,
+    common::RelayResult& result,
     common::ErrorCode& cancellation_reason,
     const net::cancellation_state& sniff_cancellation) {
     using net::experimental::awaitable_operators::operator||;
@@ -334,7 +334,7 @@ DefaultDispatcher::DefaultDispatcher(
     , dns_service_(dns_service)
     , request_load_(request_load) {}
 
-net::awaitable<RelayResult> DefaultDispatcher::Dispatch(
+net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
     net::io_context& io_context,
     const routing::DispatchPolicy& policy,
     routing::DispatchRequest request,
@@ -343,7 +343,7 @@ net::awaitable<RelayResult> DefaultDispatcher::Dispatch(
     const infra::TimeoutsConfig& timeouts) {
     app::RequestLoadState::DispatchScope load_scope(request_load_);
     const uint32_t pressure_idle_timeout = request_load_.PressureIdleTimeout();
-    RelayResult result;
+    common::RelayResult result;
     common::ErrorCode cancellation_reason = common::ErrorCode::OK;
     struct RequestCancellation final : common::CancellationSubscription {
         net::cancellation_slot parent_slot;
@@ -457,7 +457,7 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     StatsShard& stats,
     const infra::TimeoutsConfig& timeouts,
     uint32_t pressure_idle_timeout,
-    RelayResult& result,
+    common::RelayResult& result,
     common::ErrorCode& cancellation_reason) {
     const transport::Link inbound_link = request.Endpoints();
     if (!inbound_link.Valid()) {
@@ -603,7 +603,7 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
         result = MakeRelayError(process_error);
         co_return;
     }
-    RelayResult relay_result = std::move(*outbound_process);
+    common::RelayResult relay_result = std::move(*outbound_process);
 
     if (relay_result.error != common::ErrorCode::OK) {
         LOG_CONN_DEBUG(ctx, "relay ended > {} up={}B down={}B closer={} target={}",

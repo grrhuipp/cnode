@@ -45,16 +45,16 @@ public:
 std::unique_ptr<::proxy::Inbound> CreateInboundHandler(
     const ::app::AdmissionEnvironment&,
     const ::app::BuildRequest&) {
-    return std::make_unique<DummyDatagramHandler>();
+    return std::make_unique<UnexpectedStreamTestInbound>();
 }
 
-std::unique_ptr<::proxy::Inbound> FailDatagramHandler(
+std::unique_ptr<::proxy::PacketInbound> FailDatagramHandler(
     const ::app::AdmissionEnvironment&,
     const ::app::BuildRequest&) {
     return nullptr;
 }
 
-std::unique_ptr<::proxy::Inbound> CreateDatagramHandler(
+std::unique_ptr<::proxy::PacketInbound> CreateDatagramHandler(
     const ::app::AdmissionEnvironment&,
     const ::app::BuildRequest&) {
     return std::make_unique<DummyDatagramHandler>();

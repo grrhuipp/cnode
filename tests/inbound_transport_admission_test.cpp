@@ -129,9 +129,9 @@ private:
 };
 
 class Dispatcher final : public routing::Dispatcher {
-    net::awaitable<app::RelayResult> Dispatch(net::io_context&, const routing::DispatchPolicy&,
+    net::awaitable<common::RelayResult> Dispatch(net::io_context&, const routing::DispatchPolicy&,
         routing::DispatchRequest, common::Context&,
-        app::StatsShard&, const infra::TimeoutsConfig&) override { co_return app::RelayResult{}; }
+        app::StatsShard&, const infra::TimeoutsConfig&) override { co_return common::RelayResult{}; }
 };
 
 net::awaitable<Reason> ReserveClientIp(app::ConnectionLimiter& limiter, std::string_view ip,

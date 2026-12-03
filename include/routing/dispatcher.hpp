@@ -1,7 +1,7 @@
 #pragma once
 
 #include "common/asio_types.hpp"
-#include "app/relay.hpp"
+#include "common/relay_result.hpp"
 #include "common/domain_name.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/constants.hpp"
@@ -92,7 +92,7 @@ struct DispatchPolicy;
 class DispatchRequest;
 }
 namespace app {
-net::awaitable<app::RelayResult> DispatchAuthenticatedInbound(
+net::awaitable<common::RelayResult> DispatchAuthenticatedInbound(
     routing::Dispatcher&, net::io_context&, const routing::DispatchPolicy&,
     routing::DispatchRequest, common::Context&, app::StatsShard&,
     const infra::TimeoutsConfig&);
@@ -197,11 +197,11 @@ public:
     virtual ~Dispatcher() noexcept = default;
 
 private:
-    friend net::awaitable<app::RelayResult> app::DispatchAuthenticatedInbound(
+    friend net::awaitable<common::RelayResult> app::DispatchAuthenticatedInbound(
         Dispatcher&, net::io_context&, const DispatchPolicy&, DispatchRequest,
         common::Context&, app::StatsShard&, const infra::TimeoutsConfig&);
 
-    virtual net::awaitable<app::RelayResult> Dispatch(
+    virtual net::awaitable<common::RelayResult> Dispatch(
         net::io_context& io_context,
         const DispatchPolicy& policy,
         DispatchRequest request,
@@ -215,7 +215,7 @@ private:
 namespace app {
 // All authenticated stream, child-stream and native datagram requests cross
 // this boundary. It returns the actual dispatcher coroutine, without a frame.
-inline net::awaitable<app::RelayResult> DispatchAuthenticatedInbound(
+inline net::awaitable<common::RelayResult> DispatchAuthenticatedInbound(
     routing::Dispatcher& dispatcher, net::io_context& io,
     const routing::DispatchPolicy& policy, routing::DispatchRequest request,
     common::Context& ctx, app::StatsShard& stats,

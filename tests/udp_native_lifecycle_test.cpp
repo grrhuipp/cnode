@@ -103,7 +103,7 @@ public:
         gate.expires_after(10s);
     }
 
-    ::net::awaitable<::app::RelayResult> Dispatch(
+    ::net::awaitable<::common::RelayResult> Dispatch(
         ::net::io_context&, const ::routing::DispatchPolicy& policy,
         ::routing::DispatchRequest request, ::common::Context& context, ::app::StatsShard&,
         const ::infra::TimeoutsConfig&) override {
@@ -116,7 +116,7 @@ public:
         if (!context.inbound.tags.empty()) EXPECT_EQ(context.inbound.tags.front(), "route-tag");
         EXPECT_LT(dispatches, sessions.size());
         EXPECT_NE(link.reader, nullptr);
-        if (dispatches >= sessions.size() || !link.reader) co_return ::app::RelayResult{};
+        if (dispatches >= sessions.size() || !link.reader) co_return ::common::RelayResult{};
         sessions[dispatches++] = static_cast<Ingress::ClientSession*>(link.reader);
         auto payload = co_await link.reader->ReadMultiBuffer();
         EXPECT_EQ(payload.byte_size(), 1u);
@@ -131,7 +131,7 @@ public:
         auto [ec] = co_await gate.async_wait(
             ::net::as_tuple(::net::use_awaitable));
         (void)ec;
-        co_return ::app::RelayResult{};
+        co_return ::common::RelayResult{};
     }
 
 
@@ -586,7 +586,7 @@ protected:
     ::proxy::SsCipherInfo cipher{};
     ::proxy::KeyBytes key;
     ::proxy::Ss2022UdpSessionState encoder;
-    std::unique_ptr<::proxy::SsInboundHandler> handler;
+    std::unique_ptr<::proxy::SsPacketInboundHandler> handler;
     ::proxy::InboundDatagramAssociationIndex index;
     ::proxy::InboundDatagramRequest request{
         .tag = "protocol-association", .payload = {}, .associations = &index,
@@ -606,7 +606,7 @@ protected:
         ::app::UserSet users = ::app::PreparedShadowsocksUsers{std::move(user)};
         ::app::UserStore::InstallWorkerView(::app::UserStore::PrepareWorkerView(
             ::app::UserStore::PrepareUsers("protocol-association", users)));
-        handler = std::make_unique<::proxy::SsInboundHandler>(admission, cipher);
+        handler = std::make_unique<::proxy::SsPacketInboundHandler>(cipher);
         ASSERT_TRUE(::proxy::Init2022UdpSessionState(encoder, cipher, key));
     }
     void TearDown() override {

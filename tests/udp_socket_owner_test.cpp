@@ -129,12 +129,12 @@ struct UdpReplyPeer final {
 // Uplink fixtures deliver only to pre-created rows; starting a job is a failure.
 class NoDispatch final : public ::routing::Dispatcher {
 public:
-    ::net::awaitable<::app::RelayResult> Dispatch(
+    ::net::awaitable<::common::RelayResult> Dispatch(
         ::net::io_context&, const ::routing::DispatchPolicy&,
         ::routing::DispatchRequest, ::common::Context&, ::app::StatsShard&,
         const ::infra::TimeoutsConfig&) override {
         ADD_FAILURE() << "uplink fixture started an unexpected native job";
-        co_return ::app::RelayResult{};
+        co_return ::common::RelayResult{};
     }
 };
 
@@ -1176,7 +1176,7 @@ TEST_P(UdpHandlerReplacementTest, ReplacementResultDoesNotDisturbSocketSessionOr
         {.socket = callback_state, .response = response_context, .owner = &worker},
         reply_endpoint_a,
         default_owner, udp_budget, udp_budget.AcquireAssociation());
-    std::unique_ptr<::proxy::Inbound> replacement;
+    std::unique_ptr<::proxy::PacketInbound> replacement;
     if (GetParam()) replacement = std::make_unique<DummyDatagramHandler>(&uplink_script);
     EXPECT_EQ(worker.ReplaceHandler(std::move(replacement)), GetParam());
     EXPECT_FALSE(owner_session->Closed()) << "UDP handler replacement closed a live client session";

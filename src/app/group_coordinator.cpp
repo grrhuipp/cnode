@@ -39,6 +39,16 @@ GroupCoordinator::~GroupCoordinator() {
     if (reserved_->started.load(std::memory_order_relaxed) && !reserved_->joined)
         common::FailRuntime("group-coordinator", "reserved controls were not joined");
     DrainReserved();
+    ReleaseServices();
+}
+
+void GroupCoordinator::ReleaseServices() noexcept {
+    {
+        const std::lock_guard lock(limiter_mutex_);
+        connection_limiter_.reset();
+    }
+    services_active_ = false;
+    while (!services_.empty()) services_.pop_back();
 }
 
 void GroupCoordinator::EnsureStarted() {
@@ -62,11 +72,20 @@ uint32_t GroupCoordinator::WorkerCount() const noexcept {
 }
 
 
+// Atomic invariant (Treiber stack + empty-to-non-empty eventfd doorbell):
+// - Producers push with acq_rel CAS and write(eventfd, 1) ONLY when transitioning
+//   incoming from nullptr to non-null (previous == nullptr).
+// - ArmReserved drains eventfd BEFORE DrainReserved(), which exchanges incoming
+//   with nullptr using acq_rel until empty.
+// Therefore any push linearized after the final empty exchange observes
+// previous == nullptr and writes eventfd AFTER the consumer's read(eventfd),
+// guaranteeing zero lost wakeups while suppressing redundant syscalls under burst.
 void GroupCoordinator::PostReservedNode(ReservedOperation* node) noexcept {
     auto* previous = reserved_->incoming.load(std::memory_order_relaxed);
     do { node->next = previous; }
     while (!reserved_->incoming.compare_exchange_weak(previous, node,
-        std::memory_order_release, std::memory_order_relaxed));
+        std::memory_order_acq_rel, std::memory_order_relaxed));
+    if (previous != nullptr) return;
     const uint64_t one = 1;
     ssize_t written;
     do { written = ::write(reserved_->event.native_handle(), &one, sizeof(one)); }
@@ -77,7 +96,7 @@ void GroupCoordinator::PostReservedNode(ReservedOperation* node) noexcept {
 
 void GroupCoordinator::DrainReserved() noexcept {
     for (;;) {
-        auto* batch = reserved_->incoming.exchange(nullptr, std::memory_order_acquire);
+        auto* batch = reserved_->incoming.exchange(nullptr, std::memory_order_acq_rel);
         if (!batch) return;
         ReservedOperation* fifo = nullptr;
         while (batch) {

@@ -155,9 +155,9 @@ private:
 };
 
 class Dispatcher final : public routing::Dispatcher {
-    net::awaitable<app::RelayResult> Dispatch(net::io_context&, const routing::DispatchPolicy&,
+    net::awaitable<common::RelayResult> Dispatch(net::io_context&, const routing::DispatchPolicy&,
         routing::DispatchRequest, common::Context&,
-        app::StatsShard&, const infra::TimeoutsConfig&) override { co_return app::RelayResult{}; }
+        app::StatsShard&, const infra::TimeoutsConfig&) override { co_return common::RelayResult{}; }
 };
 
 class AdmissionProbe final : public proxy::Inbound {
@@ -433,6 +433,16 @@ TEST(InboundAdmission, BanOnlyReservationsRequireAnAttributedNonemptyAddress) {
     RunFixture({.ip_ban = {.enabled = true, .failure_limit = 1, .window_seconds = 60, .ban_seconds = 60}},
         [](net::io_context&, const app::AdmissionEnvironment& environment)
         -> net::awaitable<void> {
+        // With zero active bans, ban-only reservations short-circuit locally.
+        for (auto scope : {app::ConnectionLimiter::ReservationScope::Physical,
+                           app::ConnectionLimiter::ReservationScope::ClientIp,
+                           app::ConnectionLimiter::ReservationScope::Logical}) {
+            EXPECT_FALSE(environment.limiter.TryReserve({
+                .scope = scope, .tag = "test", .ip = "192.0.2.1", .check_ban = true}));
+        }
+        // Once any IP ban is active, ban-only reservations still require both
+        // check_ban and a non-empty attributed address.
+        co_await environment.limiter.OnAuthFailTracked("test", "192.0.2.2");
         for (auto scope : {app::ConnectionLimiter::ReservationScope::Physical,
                            app::ConnectionLimiter::ReservationScope::ClientIp,
                            app::ConnectionLimiter::ReservationScope::Logical}) {
@@ -444,6 +454,12 @@ TEST(InboundAdmission, BanOnlyReservationsRequireAnAttributedNonemptyAddress) {
             if (!pending) co_return;
             auto admission = co_await std::move(*pending);
             EXPECT_EQ(admission.reason, app::ConnectionLimiter::RejectReason::NONE);
+            auto banned = environment.limiter.TryReserve({
+                .scope = scope, .tag = "test", .ip = "192.0.2.2", .check_ban = true});
+            EXPECT_TRUE(banned);
+            if (!banned) co_return;
+            EXPECT_EQ((co_await std::move(*banned)).reason,
+                      app::ConnectionLimiter::RejectReason::IP_BANNED);
         }
     });
 }

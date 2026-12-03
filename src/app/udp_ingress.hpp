@@ -12,7 +12,7 @@
 #include "app/user_online_tracker.hpp"
 #include "routing/dispatcher.hpp"
 #include "infra/config_types.hpp"
-#include "proxy/inbound.hpp"
+#include "proxy/packet_inbound.hpp"
 #include "transport/timeout_scheduler.hpp"
 #include "transport/link.hpp"
 
@@ -388,7 +388,7 @@ public:
     };
 
 
-    UdpIngress(std::string_view tag, std::unique_ptr<::proxy::Inbound> proxy,
+    UdpIngress(std::string_view tag, std::unique_ptr<::proxy::PacketInbound> proxy,
                UdpAssociationReclaimer& reclaimer, UdpResourceBudget& budget,
                net::io_context& io_context);
     ~UdpIngress() noexcept;
@@ -400,8 +400,8 @@ public:
 
     // Keep Worker-local sockets stable while replacing cold-path protocol state.
     [[nodiscard]] bool ReplaceHandler(
-        std::unique_ptr<::proxy::Inbound> proxy) noexcept;
-    [[nodiscard]] bool StageHandler(std::unique_ptr<::proxy::Inbound> proxy,
+        std::unique_ptr<::proxy::PacketInbound> proxy) noexcept;
+    [[nodiscard]] bool StageHandler(std::unique_ptr<::proxy::PacketInbound> proxy,
                                     const BuildRequest& configuration) noexcept;
     void FinishHandler(bool commit, const DatagramSessionEnvironment& previous) noexcept;
     void ReleasePreviousHandler() noexcept;
@@ -467,9 +467,9 @@ private:
                             std::chrono::steady_clock::time_point now) noexcept;
     void RetireNativeJob(ClientSession& session) noexcept;
     static net::awaitable<void> RunNativeDispatch(ClientSessionPtr session);
-    [[nodiscard]] proxy::Inbound& HandlerFor(const UdpDatagramContext& datagram) noexcept;
+    [[nodiscard]] proxy::PacketInbound& HandlerFor(const UdpDatagramContext& datagram) noexcept;
     [[nodiscard]] bool ProcessDatagramWith(const UdpDatagramContext& datagram,
-                                           proxy::Inbound& proxy);
+                                           proxy::PacketInbound& proxy);
     void ProcessDecoded(const UdpDatagramContext& datagram,
         proxy::InboundDatagramResult decoded,
         std::chrono::steady_clock::time_point now,
@@ -511,10 +511,10 @@ private:
     template <typename Pred>
     void CloseMatchingJobs(Pred&& match) noexcept;
     std::string tag_;
-    std::unique_ptr<::proxy::Inbound> proxy_;
-    std::unique_ptr<::proxy::Inbound> staged_proxy_;
+    std::unique_ptr<::proxy::PacketInbound> proxy_;
+    std::unique_ptr<::proxy::PacketInbound> staged_proxy_;
     const BuildRequest* staged_configuration_ = nullptr;
-    std::unique_ptr<::proxy::Inbound> previous_proxy_;
+    std::unique_ptr<::proxy::PacketInbound> previous_proxy_;
     DatagramSessionEnvironment previous_environment_;
     UdpAssociationReclaimer& reclaimer_;
     UdpResourceBudget& budget_;

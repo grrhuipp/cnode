@@ -558,7 +558,7 @@ void UdpIngress::ClientSession::CloseWithError(common::ErrorCode error) noexcept
 
 UdpIngress::UdpIngress(
     std::string_view tag,
-    std::unique_ptr<::proxy::Inbound> proxy,
+    std::unique_ptr<::proxy::PacketInbound> proxy,
     UdpAssociationReclaimer& reclaimer,
     UdpResourceBudget& budget,
     net::io_context& io_context)
@@ -606,7 +606,7 @@ UdpIngress::ResourceStats UdpIngress::GetResourceStats() const noexcept {
 }
 
 bool UdpIngress::ReplaceHandler(
-    std::unique_ptr<::proxy::Inbound> proxy) noexcept {
+    std::unique_ptr<::proxy::PacketInbound> proxy) noexcept {
     if (!proxy) {
         return false;
     }
@@ -614,7 +614,7 @@ bool UdpIngress::ReplaceHandler(
     return true;
 }
 
-bool UdpIngress::StageHandler(std::unique_ptr<::proxy::Inbound> proxy,
+bool UdpIngress::StageHandler(std::unique_ptr<::proxy::PacketInbound> proxy,
                               const BuildRequest& configuration) noexcept {
     if (!proxy || previous_proxy_) return false;
     staged_proxy_ = std::move(proxy);
@@ -639,7 +639,7 @@ void UdpIngress::ReleasePreviousHandler() noexcept {
     previous_environment_ = {};
 }
 
-proxy::Inbound& UdpIngress::HandlerFor(const UdpDatagramContext& datagram) noexcept {
+proxy::PacketInbound& UdpIngress::HandlerFor(const UdpDatagramContext& datagram) noexcept {
     if (staged_proxy_ && datagram.environment.prepared.get() == staged_configuration_)
         return *staged_proxy_;
     if (previous_proxy_ && datagram.environment.prepared == previous_environment_.prepared)
@@ -786,7 +786,7 @@ void UdpIngress::ProcessDatagram(const UdpDatagramContext& datagram) {
     (void)ProcessDatagramWith(datagram, HandlerFor(datagram));
 }
 
-bool UdpIngress::ProcessDatagramWith(const UdpDatagramContext& datagram, proxy::Inbound& decoder) {
+bool UdpIngress::ProcessDatagramWith(const UdpDatagramContext& datagram, proxy::PacketInbound& decoder) {
     const std::string_view tag = datagram.receiver->inbound_tag.empty()
         ? std::string_view(tag_) : std::string_view(datagram.receiver->inbound_tag);
 

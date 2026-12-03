@@ -19,11 +19,10 @@ struct SessionOwnerKeyHash {
 };
 
 // Coordinator-owned: which Worker runs each cross-connection session.
-class SessionOwnerDirectory final : public net::execution_context::service {
+class SessionOwnerDirectory final : public CoordinatorService {
 public:
-    static net::execution_context::id id;
-    explicit SessionOwnerDirectory(net::execution_context& context)
-        : net::execution_context::service(context) {}
+    SessionOwnerDirectory() = default;
+    ~SessionOwnerDirectory() noexcept override { entries_.clear(); }
 
     // The current owner of `key`, and whether this claim made `candidate` it.
     SessionClaim Claim(const SessionOwnerKey& key, SessionOwner candidate,
@@ -45,16 +44,12 @@ public:
     }
 
 private:
-    void shutdown() override { entries_.clear(); }
-
     static constexpr size_t kCapacity = 256 * 1024;
     std::unordered_map<SessionOwnerKey, SessionOwner, SessionOwnerKeyHash> entries_;
 };
 
-net::execution_context::id SessionOwnerDirectory::id;
-
 SessionOwnerDirectory& Directory(GroupCoordinator& coordinator) {
-    return net::use_service<SessionOwnerDirectory>(coordinator.Services());
+    return coordinator.ServiceOf<SessionOwnerDirectory>();
 }
 
 }  // namespace

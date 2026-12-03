@@ -1,36 +1,8 @@
 #include "app/rate_limiter.hpp"
 #include "app/connection_limiter_core.hpp"
 
-#include <mutex>
 #include <stdexcept>
 #include <utility>
-
-// 每个协调器服务域至多发布一个限流器；各 Worker 在冷路径 Acquire 同一实例。
-class app::ConnectionLimiter::Service final : public net::execution_context::service {
-public:
-    inline static net::execution_context::id id;
-    explicit Service(net::execution_context& context) : service(context) {}
-    std::shared_ptr<app::ConnectionLimiter> Acquire(
-        const app::RateLimitConfig& config, std::shared_ptr<app::GroupCoordinator> coordinator) {
-        const std::lock_guard lock(mutex_);
-        if (auto existing = published_.lock()) {
-            if (existing->coordinator_ != coordinator)
-                throw std::logic_error("connection limiter coordinator mismatch");
-            return existing;
-        }
-        auto limiter = std::shared_ptr<app::ConnectionLimiter>(
-            new app::ConnectionLimiter(config, std::move(coordinator)));
-        published_ = limiter;
-        return limiter;
-    }
-private:
-    void shutdown() override {
-        const std::lock_guard lock(mutex_);
-        published_.reset();
-    }
-    std::mutex mutex_;
-    std::weak_ptr<app::ConnectionLimiter> published_;
-};
 
 namespace app {
 
@@ -67,8 +39,11 @@ void ConnectionLimiter::Return::Invoke() noexcept {
 std::shared_ptr<ConnectionLimiter> ConnectionLimiter::Acquire(
     const RateLimitConfig& config, std::shared_ptr<GroupCoordinator> coordinator) {
     if (!coordinator) throw std::invalid_argument("missing admission coordinator");
-    auto& services = coordinator->Services();
-    return net::use_service<Service>(services).Acquire(config, std::move(coordinator));
+    auto* target = coordinator.get();
+    return target->AcquireConnectionLimiter([&config, coordinator = std::move(coordinator)]() mutable {
+        return std::shared_ptr<ConnectionLimiter>(
+            new ConnectionLimiter(config, std::move(coordinator)));
+    });
 }
 
 ConnectionLimiter::ConnectionLimiter(
@@ -83,20 +58,22 @@ ConnectionLimiter::~ConnectionLimiter() = default;
 
 std::optional<net::awaitable<ConnectionLimiter::Admission>> ConnectionLimiter::TryReserve(
     ReservationRequest request) {
-    const bool tracks_ban = request.check_ban && core_->TracksAuthBan() && !request.ip.empty();
+    const bool ban_configured = request.check_ban && core_->TracksAuthBan() && !request.ip.empty();
+    const bool has_active_ban = ban_configured && core_->HasActiveIpBan();
+    const bool tracks_ban = has_active_ban || (ban_configured && coordinator_->AdmissionClosed());
     const bool tracks_connections =
         core_->TracksGlobalConnections() || core_->TracksIpConnections();
     if (request.scope == ReservationScope::Physical ||
         request.scope == ReservationScope::PhysicalClientIp) {
         if (!tracks_connections && !tracks_ban) return std::nullopt;
-        return ReservePhysical(request.tag, request.ip, request.check_ban,
+        return ReservePhysical(request.tag, request.ip, has_active_ban,
             request.scope == ReservationScope::PhysicalClientIp && core_->TracksIpConnections());
     }
     const bool logical = request.scope == ReservationScope::Logical;
     const bool tracks_family = logical && request.family && core_->TracksGlobalConnections();
     if (!tracks_family && !core_->TracksIpConnections() && !tracks_ban)
         return std::nullopt;
-    return Reserve(std::move(request.family), request.tag, request.ip, request.check_ban, logical);
+    return Reserve(std::move(request.family), request.tag, request.ip, has_active_ban, logical);
 }
 
 // 只要跟踪任一连接配额，物理连接就持有族节点，供子流与握手后确定的转发地址
@@ -149,6 +126,15 @@ AuthCredentialKey ConnectionLimiter::FingerprintCredential(
 
 net::awaitable<ConnectionLimiter::RejectReason> ConnectionLimiter::CheckCredential(
     AuthCredentialKey credential) {
+    if (!core_->HasActiveCredentialBan()) {
+        if (coordinator_->AdmissionClosed()) {
+            return []() -> net::awaitable<RejectReason> {
+                throw IoSystemError(net::error::operation_aborted);
+                co_return RejectReason::NONE;
+            }();
+        }
+        return []() -> net::awaitable<RejectReason> { co_return RejectReason::NONE; }();
+    }
     return coordinator_->PostCall(
         [self = shared_from_this(), credential] {
             return self->core_->CheckCredential(credential);
@@ -156,6 +142,17 @@ net::awaitable<ConnectionLimiter::RejectReason> ConnectionLimiter::CheckCredenti
 }
 
 net::awaitable<bool> ConnectionLimiter::IsBanned(std::string_view tag, std::string_view ip) {
+    if (!core_->TracksAuthBan() || ip.empty())
+        return []() -> net::awaitable<bool> { co_return false; }();
+    if (!core_->HasActiveIpBan()) {
+        if (coordinator_->AdmissionClosed()) {
+            return []() -> net::awaitable<bool> {
+                throw IoSystemError(net::error::operation_aborted);
+                co_return false;
+            }();
+        }
+        return []() -> net::awaitable<bool> { co_return false; }();
+    }
     const auto ban_key = core_->ComputeIpBanKey(tag, ip);
     if (!ban_key)
         return []() -> net::awaitable<bool> { co_return false; }();
