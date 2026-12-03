@@ -431,6 +431,7 @@ void SetupPanels(net::io_context& main_ctx,
     infra::Config config,
     bool test_mode) {
     transport::TlsStream::InitializeIo();
+    infra::PreparePanelTlsMaterials(config);
     BootstrapEnvironment env;
     const bool enable_test_mode =
         test_mode || (config.panels.empty() && config.static_inbounds.empty());
@@ -1046,6 +1047,11 @@ int RunFromCommandLine(int argc, char* argv[]) {
     }
     const infra::Config& config = *config_opt;
 
+    if (!infra::ValidateConfig(config)) {
+        infra::Log::WriteConsole(infra::LogLevel::ERROR, "Invalid configuration");
+        return 1;
+    }
+
     if (!infra::Log::Init(config.log, config.workers)) {
         infra::Log::WriteConsole(infra::LogLevel::ERROR, "Failed to initialize logging");
         return 1;
@@ -1065,11 +1071,6 @@ int RunFromCommandLine(int argc, char* argv[]) {
     } else if (raised.current_soft != raised.previous_soft) {
         LOG_CONSOLE("Process descriptor limit raised: soft_limit={} -> {}",
                     raised.previous_soft, raised.current_soft);
-    }
-    if (!infra::ValidateConfig(config)) {
-        infra::Log::WriteConsole(infra::LogLevel::ERROR, "Invalid configuration");
-        infra::Log::Shutdown();
-        return 1;
     }
 
     int result = 1;

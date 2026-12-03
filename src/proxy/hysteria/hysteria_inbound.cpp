@@ -1,7 +1,7 @@
 #include "proxy/inbound_admission.hpp"
 #include "proxy/handshake_errors.hpp"
 #include "transport/hysteria_wire.hpp"
-#include "transport/hysteria_ingress.hpp"
+#include "transport/quic_listener.hpp"
 #include "app/inbound_handler.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/session.hpp"
@@ -172,7 +172,9 @@ PrepareSettings(transport::HysteriaVersion version, const infra::InboundProtocol
 std::unique_ptr<::proxy::Inbound> CreateInbound(
     const app::AdmissionEnvironment& environment,
     const app::BuildRequest& request) {
-    const auto* settings = transport::GetSettings(request);
+    const auto* settings = request.settings
+        ? std::get_if<transport::HysteriaSettings>(request.settings.get())
+        : nullptr;
     if (!settings) return nullptr;
     return std::make_unique<HysteriaInbound>(environment, settings->version);
 }
@@ -193,11 +195,7 @@ app::ProxyRegistration Registration() {
     registration.user_protocol = app::UserProtocol::Hysteria;
     registration.datagram_transport = app::DatagramTransport::Quic;
     registration.traits = {.mailbox_email_defaults_to_tag = true, .requires_tls = true};
-    registration.create_quic_listener = [](
-        uint32_t worker_id, uint32_t worker_count, net::io_context& io,
-        app::DatagramSessionEnvironment environment) -> std::unique_ptr<transport::QuicListener> {
-        return std::make_unique<transport::HysteriaIngress>(worker_id, worker_count, io, std::move(environment));
-    };
+    registration.create_quic_listener = &transport::CreateHysteriaListener;
     registration.create_tcp_handler = &CreateInbound;
     registration.build_users = &BuildUsers;
     return registration;

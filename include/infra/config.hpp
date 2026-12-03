@@ -109,6 +109,9 @@ struct Config {
 [[nodiscard]] std::optional<Config> LoadConfig(const std::filesystem::path& path);
 [[nodiscard]] std::optional<Config> ParseConfig(const object& source);
 [[nodiscard]] bool ValidateConfig(const Config& config);
+// Cold-path preparation: loads and validates configured panel TLS PEM files
+// from disk after pure Sans-I/O JSON parsing and semantic validation succeed.
+void PreparePanelTlsMaterials(Config& config);
 [[nodiscard]] std::vector<std::string> GetUsedGeoIPTags(const RoutingConfig& routing);
 [[nodiscard]] std::vector<std::string> GetUsedGeoSiteTags(const RoutingConfig& routing);
 

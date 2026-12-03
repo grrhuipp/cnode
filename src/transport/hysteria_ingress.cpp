@@ -3100,5 +3100,11 @@ void UdpSessionStream::WakeReader() noexcept {
     (void)signal_.try_send(IoErrorCode{});
 }
 
+std::unique_ptr<QuicListener> CreateHysteriaListener(
+    uint32_t worker_id, uint32_t worker_count, net::io_context& io,
+    app::DatagramSessionEnvironment environment) {
+    return std::make_unique<HysteriaIngress>(
+        worker_id, worker_count, io, std::move(environment));
+}
 
 }  // namespace transport

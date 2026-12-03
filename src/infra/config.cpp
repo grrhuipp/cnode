@@ -2014,6 +2014,14 @@ std::shared_ptr<const transport::TlsPemMaterial> LoadValidatedPanelTlsPem(
 
 }  // namespace
 
+void PreparePanelTlsMaterials(Config& config) {
+    for (auto& panel : config.panels) {
+        if (panel.TLSEnable && !panel.TLSCert.empty() && !panel.TLSKey.empty() && !panel.TLSPem) {
+            panel.TLSPem = LoadValidatedPanelTlsPem(panel.TLSCert, panel.TLSKey);
+        }
+    }
+}
+
 PanelNodeIds PanelNodeIds::Parse(const infra::value& value) {
     if (!value.is_array()) {
         throw std::invalid_argument("Panel NodeIDs must be an array");
@@ -2210,9 +2218,6 @@ PanelConfig PanelConfig::FromJson(const object& j) {
     cfg.TLSEnable = JsonBoolOr(j, "tlsEnable", cfg.TLSEnable);
     cfg.TLSCert   = JsonStringOr(j, "tlsCert", cfg.TLSCert);
     cfg.TLSKey    = JsonStringOr(j, "tlsKey", cfg.TLSKey);
-    if (cfg.TLSEnable && !cfg.TLSCert.empty() && !cfg.TLSKey.empty()) {
-        cfg.TLSPem = LoadValidatedPanelTlsPem(cfg.TLSCert, cfg.TLSKey);
-    }
     return cfg;
 }
 
@@ -2277,10 +2282,6 @@ bool PanelConfig::Validate() const {
     if (TLSEnable) {
         if (TLSCert.empty() != TLSKey.empty()) {
             LOG_PANEL_ERROR(log_context, "Panel TLSCert and TLSKey must be configured together");
-            return false;
-        }
-        if (!TLSPem && !TLSCert.empty()) {
-            LOG_PANEL_ERROR(log_context, "Panel TLS material was not prepared during configuration loading");
             return false;
         }
     }

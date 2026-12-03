@@ -49,6 +49,7 @@ struct PreparedOutboundCreator {
     std::shared_ptr<const OutboundProtocolSettings> settings;
     CreateFn create_fn = nullptr;
 
+    PreparedOutboundCreator() noexcept = default;
     PreparedOutboundCreator(
         std::shared_ptr<const OutboundProtocolSettings> s,
         CreateFn fn) noexcept

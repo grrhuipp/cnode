@@ -1,4 +1,5 @@
 #include "common/address_codec.hpp"
+#include "common/bounded_stream_input.hpp"
 #include "common/byte_reader.hpp"
 #include "common/awaitable_task_group.hpp"
 
@@ -49,8 +50,7 @@ struct AnyTlsOutboundHandler::ClientSession {
     public:
         explicit LogicalStream(net::any_io_executor executor)
             : syn_signal_(executor, 1)
-            , payload_signal_(executor, 1)
-            , payload_space_signal_(std::move(executor), 1) {}
+            , input_(std::move(executor), kMaxLogicalQueuedPayloadBytes) {}
 
         ~LogicalStream() noexcept {
             Close(common::ErrorCode::CANCELLED);
@@ -60,38 +60,20 @@ struct AnyTlsOutboundHandler::ClientSession {
         LogicalStream& operator=(const LogicalStream&) = delete;
 
         [[nodiscard]] bool TryPushPayload(common::MultiBuffer& mb) {
-            const size_t bytes = mb.byte_size();
-            if (bytes == 0 || closed_) {
-                mb.clear();
-                return true;
-            }
-            if (queued_payload_.byte_size() + bytes > kMaxLogicalQueuedPayloadBytes) {
-                return false;
-            }
-            mb.MoveTo(queued_payload_, true);
-            WakePayloadReader();
-            return true;
+            return input_.TryPush(mb);
         }
 
         net::awaitable<void> PushPayloadSlow(common::MultiBuffer mb) {
-            const size_t bytes = mb.byte_size();
             // The physical reader owns this payload while capacity is used
             // by the logical queue. Awaiting consumption also stops TLS reads.
-            while (!closed_ && queued_payload_.byte_size() + bytes > kMaxLogicalQueuedPayloadBytes) {
-                auto [ec] = co_await payload_space_signal_.async_receive(
-                    net::as_tuple(net::use_awaitable));
-                if (ec) co_return;
-            }
-            if (closed_) co_return;
-            mb.MoveTo(queued_payload_, true);
-            WakePayloadReader();
+            return input_.PushSlow(std::move(mb));
         }
 
         common::CancellationSource& Cancellation() noexcept { return cancellation_; }
 
         void CheckWrite() const {
-            if (error_ != common::ErrorCode::OK) throw transport::LinkError(error_);
-            if (closed_) throw transport::WriteClosed();
+            if (input_.Error() != common::ErrorCode::OK) throw transport::LinkError(input_.Error());
+            if (input_.Closed()) throw transport::WriteClosed();
         }
 
         void CloseRemote() noexcept {
@@ -100,8 +82,8 @@ struct AnyTlsOutboundHandler::ClientSession {
         }
 
         bool BeginLocalClose() noexcept {
-            if (closed_) return false;
-            queued_payload_.clear();
+            if (input_.Closed()) return false;
+            input_.ClearQueued();
             Close();
             return true;
         }
@@ -109,18 +91,17 @@ struct AnyTlsOutboundHandler::ClientSession {
         bool RemoteClosed() const noexcept { return remote_closed_; }
 
         void Close(common::ErrorCode error = common::ErrorCode::OK) noexcept {
-            if (closed_ && (error_ != common::ErrorCode::OK || error == common::ErrorCode::OK)) return;
+            if (input_.Closed() && (input_.Error() != common::ErrorCode::OK || error == common::ErrorCode::OK)) return;
             // Publish the terminal state before cancellation can re-enter us.
             // An error after FIN discards unread bytes; the first error wins.
-            closed_ = true;
-            error_ = error;
             if (error != common::ErrorCode::OK) {
-                queued_payload_.clear();
-                cancellation_.Stop(error);
+                if (input_.Abort(error)) {
+                    cancellation_.Stop(error);
+                }
+            } else {
+                input_.CloseEof();
             }
             WakeOpenWaiter();
-            WakePayloadReader();
-            WakePayloadWriter();
         }
 
         void AckSyn() noexcept {
@@ -156,37 +137,24 @@ struct AnyTlsOutboundHandler::ClientSession {
             co_return tl::expected<void, common::ErrorCode>{};
         }
 
+        [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
+            return input_.TryRead(out);
+        }
+
         net::awaitable<common::MultiBuffer> ReadMultiBuffer() {
-            while (queued_payload_.empty() && !closed_) {
-                auto [ec] = co_await payload_signal_.async_receive(
-                    net::as_tuple(net::use_awaitable));
-                if (ec) {
-                    throw transport::LinkError(common::ErrorCode::CANCELLED);
-                }
+            auto payload = co_await input_.Read();
+            if (!payload) {
+                throw transport::LinkError(payload.error());
             }
-            if (!queued_payload_.empty()) {
-                auto payload = std::move(queued_payload_);
-                queued_payload_.ReleaseIfIdle();
-                WakePayloadWriter();
-                co_return payload;
-            }
-            queued_payload_.ReleaseIfIdle();
-            if (error_ == common::ErrorCode::OK) {
-                co_return common::MultiBuffer{};
-            }
-            throw transport::LinkError(error_);
+            co_return std::move(*payload);
         }
 
     private:
-        void WakePayloadWriter() noexcept {
-            (void)payload_space_signal_.try_send(IoErrorCode{});
-        }
-
         std::optional<common::ErrorCode> OpenResult() const noexcept {
-            if (error_ != common::ErrorCode::OK) return error_;
+            if (input_.Error() != common::ErrorCode::OK) return input_.Error();
             // Clean FIN may precede the ACK. Relay still owns delivery of
             // queued bytes and completion of both application directions.
-            if (closed_ || syn_acked_) return common::ErrorCode::OK;
+            if (input_.Closed() || syn_acked_) return common::ErrorCode::OK;
             return std::nullopt;
         }
 
@@ -194,17 +162,9 @@ struct AnyTlsOutboundHandler::ClientSession {
             (void)syn_signal_.try_send(IoErrorCode{});
         }
 
-        void WakePayloadReader() noexcept {
-            (void)payload_signal_.try_send(IoErrorCode{});
-        }
-
         common::CancellationSource cancellation_;
         common::SignalChannel syn_signal_;
-        common::SignalChannel payload_signal_;
-        common::SignalChannel payload_space_signal_;
-        common::MultiBuffer queued_payload_;
-        common::ErrorCode error_ = common::ErrorCode::OK;
-        bool closed_ = false;
+        common::BoundedStreamInput input_;
         bool remote_closed_ = false;
         bool syn_acked_ = false;
     };
@@ -1184,6 +1144,12 @@ struct AnyTlsOutboundHandler::Session final : OutboundSession {
             if (idle_timeout > std::chrono::seconds::zero()) {
                 last_activity = Clock::now();
             }
+        }
+
+        [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+            if (!logical.TryReadMultiBuffer(out)) return false;
+            TouchActivity();
+            return true;
         }
 
         net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {

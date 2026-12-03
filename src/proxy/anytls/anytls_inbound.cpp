@@ -6,6 +6,7 @@
 #include "common/awaitable_task_group.hpp"
 
 #include "proxy/anytls/anytls_codec.hpp"
+#include "common/bounded_stream_input.hpp"
 #include "proxy/anytls_padding.hpp"
 #include "proxy/uot/uot.hpp"
 #include "transport/async_write_gate.hpp"
@@ -59,7 +60,7 @@ public:
 
     bool RemoteClosed() const noexcept { return remote_closed_; }
     bool IsClosed() const noexcept { return write_closed_; }
-    bool HasQueuedInput() const noexcept { return !queued_input_.empty(); }
+    bool HasQueuedInput() const noexcept { return input_.HasQueued(); }
 
     void CheckWrite() const {
         if (cancelled_) throw transport::LinkError(common::ErrorCode::CANCELLED);
@@ -69,8 +70,7 @@ public:
     AnyTLSSubStream(net::io_context& io_context,
                     AnyTLSDemuxSession& session,
                     uint32_t sid)
-        : input_signal_(net::any_io_executor(io_context.get_executor()), 1)
-        , input_space_signal_(net::any_io_executor(io_context.get_executor()), 1)
+        : input_(net::any_io_executor(io_context.get_executor()), kMaxSubStreamQueuedPayloadBytes)
         , session_(session)
         , sid_(sid) {}
 
@@ -88,46 +88,17 @@ public:
     common::Context ctx;
 
     [[nodiscard]] bool TryPushInput(common::MultiBuffer& mb) {
-        const size_t bytes = mb.byte_size();
-        if (cancelled_ || input_done_ || bytes == 0 ||
-            bytes > kMaxSubStreamQueuedPayloadBytes) {
-            mb.clear();
-            return true;
-        }
-        if (queued_input_.byte_size() + bytes > kMaxSubStreamQueuedPayloadBytes) {
-            return false;
-        }
-        mb.MoveTo(queued_input_, true);
-        WakeInputReader();
-        return true;
+        return input_.TryPush(mb, true);
     }
 
     net::awaitable<void> PushInputSlow(common::MultiBuffer mb) {
-        const size_t bytes = mb.byte_size();
-        while (!cancelled_ &&
-               !input_done_ &&
-               queued_input_.byte_size() + bytes > kMaxSubStreamQueuedPayloadBytes) {
-            auto [ec] = co_await input_space_signal_.async_receive(
-                net::as_tuple(net::use_awaitable));
-            if (ec) {
-                mb.clear();
-                co_return;
-            }
-        }
-        if (cancelled_ || input_done_) {
-            mb.clear();
-            co_return;
-        }
-        mb.MoveTo(queued_input_, true);
-        WakeInputReader();
+        return input_.PushSlow(std::move(mb));
     }
 
     void CloseRemote() {
         remote_closed_ = true;
         write_closed_ = true;
-        input_done_ = true;
-        WakeInputReader();
-        WakeInputWriter();
+        input_.CloseEof();
     }
 
     void Cancel() noexcept {
@@ -136,35 +107,21 @@ public:
         }
         cancelled_ = true;
         cancellation_.Stop();
-        input_done_ = true;
-        queued_input_.clear();
-        WakeInputReader();
-        WakeInputWriter();
+        input_.Abort(common::ErrorCode::CANCELLED);
+    }
+
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        return input_.TryRead(out);
     }
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-        while (!cancelled_) {
-            if (!queued_input_.empty()) {
-                auto input = std::move(queued_input_);
-                queued_input_.ReleaseIfIdle();
-                WakeInputWriter();
-                co_return input;
-            }
-            queued_input_.ReleaseIfIdle();
-            if (input_done_) {
-                co_return common::MultiBuffer{};
-            }
-            auto [ec] = co_await input_signal_.async_receive(
-                net::as_tuple(net::use_awaitable));
-            if (ec) {
-                throw IoSystemError(
-                    io_error::operation_aborted,
-                    "AnyTLS substream input cancelled");
-            }
+        auto result = co_await input_.Read();
+        if (!result) {
+            throw IoSystemError(
+                io_error::operation_aborted,
+                "AnyTLS substream cancelled");
         }
-        throw IoSystemError(
-            io_error::operation_aborted,
-            "AnyTLS substream cancelled");
+        co_return std::move(*result);
     }
 
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override;
@@ -173,21 +130,9 @@ public:
 
 private:
     common::CancellationSource cancellation_;
-
-    void WakeInputReader() noexcept {
-        (void)input_signal_.try_send(IoErrorCode{});
-    }
-
-    void WakeInputWriter() noexcept {
-        (void)input_space_signal_.try_send(IoErrorCode{});
-    }
-
-    common::SignalChannel input_signal_;
-    common::SignalChannel input_space_signal_;
+    common::BoundedStreamInput input_;
     AnyTLSDemuxSession& session_; // Run joins all users before destroying the session.
     uint32_t sid_ = 0;
-    common::MultiBuffer queued_input_;
-    bool input_done_ = false;
     bool cancelled_ = false;
     bool write_closed_ = false;
     bool remote_closed_ = false;
@@ -534,10 +479,8 @@ net::awaitable<void> AnyTLSSubStream::WriteBuffers(std::span<const net::const_bu
 net::awaitable<void> AnyTLSSubStream::AsyncShutdownWrite() {
     if (write_closed_) co_return;
     write_closed_ = true;
-    input_done_ = true;
-    queued_input_.clear();
-    WakeInputReader();
-    WakeInputWriter();
+    input_.ClearQueued();
+    input_.CloseEof();
     if (auto result = co_await session_.WriteFrameSerialized(kCmdFIN, sid_, {}, this); !result)
         throw transport::LinkError(result.error());
 }

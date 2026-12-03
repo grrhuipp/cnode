@@ -26,4 +26,15 @@ public:
     virtual void RequestStop() noexcept = 0;
     virtual net::awaitable<void> AsyncJoin() = 0;
 };
+
+enum class HysteriaVersion : uint8_t;
+struct StreamSettings;
+
+// Cold-path Hysteria QUIC listener factory and server security preparation
+// (implemented in src/transport/hysteria_ingress.cpp).
+void PrepareHysteriaServerSecurity(HysteriaVersion version, StreamSettings& stream_settings);
+[[nodiscard]] std::unique_ptr<QuicListener> CreateHysteriaListener(
+    uint32_t worker_id, uint32_t worker_count, net::io_context& io,
+    app::DatagramSessionEnvironment environment);
+
 } // namespace transport
