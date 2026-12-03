@@ -8,6 +8,7 @@
 #include "app/user_store.hpp"
 #include "app/group_coordinator.hpp"
 #include "app/stats.hpp"
+#include "app/tcp_probe_listeners.hpp"
 #include "app/worker.hpp"
 #include "app/router.hpp"
 #include "common/allocator.hpp"
@@ -269,8 +270,10 @@ struct BootstrapEnvironment {
     std::unique_ptr<geo::GeoDatabase> geo_database;
     std::unique_ptr<ShardedStats> stats;
     WorkerPool worker_pool;
+    std::unique_ptr<TcpProbeListeners> tcp_probes;
     std::unique_ptr<controller::Controller> controller;
     std::vector<PreparedInbound> inbound_startup;
+    UserStore::PublishedSnapshot startup_users;
     bool enable_controller = false;
 };
 
@@ -454,44 +457,28 @@ void SetupPanels(net::io_context& main_ctx,
     const WorkerRuntimeConfig worker_runtime_config =
         MakeWorkerRuntimeConfig(config, config.routing, std::move(outbounds),
                                 env.geo_database.get());
-    // Every source and protocol payload is prepared before one RCU publication
-    // through the core shared with panel nodes. Workers do not exist yet: each
-    // captures the committed snapshot when it is constructed below. These
-    // borrowed references stay in this call.
-    std::vector<UserStore::UserUpdate> user_updates;
-    user_updates.reserve(inbounds.size());
-    for (const auto& inbound : inbounds) {
-        user_updates.push_back({inbound.binding.tag, *inbound.users});
+    if (!inbounds.empty()) {
+        std::vector<UserStore::UserUpdate> updates;
+        updates.reserve(inbounds.size());
+        for (const auto& inbound : inbounds) {
+            updates.push_back({inbound.binding.tag, *inbound.users});
+        }
+        env.startup_users = UserStore::PrepareUsers(updates);
+        for (auto& inbound : inbounds) inbound.users.reset();
     }
-    std::optional<PreparedUserPublication> user_publication;
-    if (!user_updates.empty()) {
-        user_publication = PrepareUserPublication(
-            UserStore::PrepareUsers(user_updates), 0);
-        user_publication->Commit();
-    }
-    for (auto& inbound : inbounds) {
-        inbound.users.reset();
-    }
-    try {
-        env.worker_pool = CreateWorkerPool(
-            worker_runtime_config, *env.stats, *env.dns_worker, *env.main_ctx);
-        env.controller = std::make_unique<controller::Controller>(
-            *env.main_ctx, env.worker_pool.workers);
+    env.worker_pool = CreateWorkerPool(
+        worker_runtime_config, *env.stats, *env.dns_worker, *env.main_ctx);
+    env.tcp_probes = std::make_unique<TcpProbeListeners>(*env.main_ctx);
+    env.controller = std::make_unique<controller::Controller>(
+        *env.main_ctx, env.worker_pool.workers, *env.tcp_probes);
 
-        SetupPanels(*env.main_ctx, *env.controller, config, *env.dns_worker);
-        if (enable_test_mode) {
-            LOG_CONSOLE("Test mode enabled: port={}", common::kTestPort);
-        }
-        env.inbound_startup = std::move(inbounds);
-        env.enable_controller = !config.panels.empty();
-        return env;
-    } catch (...) {
-        if (user_publication) {
-            UserStore::CommitSnapshot(
-                std::move(user_publication->rollback.previous));
-        }
-        throw;
+    SetupPanels(*env.main_ctx, *env.controller, config, *env.dns_worker);
+    if (enable_test_mode) {
+        LOG_CONSOLE("Test mode enabled: port={}", common::kTestPort);
     }
+    env.inbound_startup = std::move(inbounds);
+    env.enable_controller = !config.panels.empty();
+    return env;
 }
 
 size_t ReadResidentMemoryBytes() noexcept {
@@ -558,20 +545,35 @@ void ReportMonitorExit(std::string_view name, std::exception_ptr failure) {
     }
 }
 
-net::awaitable<void> StartWorkerInbounds(
-    Worker& worker,
-    std::span<const PreparedInbound> inbounds) {
-    worker.StartRuntime();
-
-    for (const auto& inbound : inbounds) {
-        const auto failure = co_await InstallInbound(worker, inbound);
-        if (failure != InboundInstallFailure::None) {
+net::awaitable<void> StartStaticInbound(
+    BootstrapEnvironment& env, const PreparedInbound& inbound, const bool& stopping) {
+    auto users = std::move(env.startup_users);
+    auto publication = std::make_shared<Publication>();
+    const WorkerPublication candidate{.tag = inbound.binding.tag, .inbound = &inbound};
+    const auto& workers = env.worker_pool.workers;
+    env.tcp_probes->ReserveRequired(inbound.binding);
+    PublicationPreparation prepared{};
+    std::exception_ptr failure;
+    try {
+        prepared = co_await PreparePublicationOnWorkers(
+            workers, publication, candidate, users, stopping);
+        ThrowIfStopping(stopping);
+        if (prepared.failure != InboundInstallFailure::None) {
             throw std::runtime_error(std::format(
-                "static inbound startup failed worker={} tag={} port={} stage={}",
-                worker.Id(), inbound.binding.tag, inbound.binding.port,
-                InboundInstallFailureName(failure)));
+                "static inbound startup failed tag={} port={} stage={}",
+                inbound.binding.tag, inbound.binding.port,
+                InboundInstallFailureName(prepared.failure)));
         }
+        publication->Commit(std::move(users));
+    } catch (...) {
+        failure = std::current_exception();
     }
+    if (!stopping) {
+        co_await FinishPublicationOnWorkers(
+            env.main_ctx->get_executor(), workers, !failure, stopping);
+        env.tcp_probes->Finish({}, inbound.binding, prepared.quic_families, !failure);
+    }
+    if (failure) std::rethrow_exception(failure);
 }
 
 template <typename StopFn>
@@ -620,6 +622,7 @@ public:
         if (stopping) return;
         stopping = true;
         env.controller->RequestStop();
+        env.tcp_probes->RequestStop();
         for (const auto& loop : monitor_loops) loop->RequestStop();
         for (size_t i = 0; i < started_threads; ++i) env.worker_pool.workers[i]->RequestDrain();
         stop_event.cancel();
@@ -841,10 +844,17 @@ public:
         const auto& workers = env.worker_pool.workers;
         if (!stopping) {
             try {
-                co_await PostToEachWorkerInOrder(workers, stopping,
-                    [this](Worker& worker, size_t) {
-                        return worker.PostTask(StartWorkerInbounds(worker, env.inbound_startup));
+                co_await PostToEachWorker(env.main_ctx->get_executor(), workers, stopping,
+                    [](Worker& worker, size_t) {
+                        return worker.PostCall([&worker] { worker.StartRuntime(); });
                     });
+                for (bool required_tcp : {true, false}) {
+                    for (const auto& inbound : env.inbound_startup) {
+                        if ((inbound.binding.tcp_listener == TcpListenerMode::Required) == required_tcp) {
+                            co_await StartStaticInbound(env, inbound, stopping);
+                        }
+                    }
+                }
                 if (!stopping) {
                     if (env.enable_controller) env.controller->Start();
                     StartMonitor();
@@ -1038,7 +1048,7 @@ int RunFromCommandLine(int argc, char* argv[]) {
     }
     const infra::Config& config = *config_opt;
 
-    if (!infra::Log::Init(config.log)) {
+    if (!infra::Log::Init(config.log, config.workers)) {
         infra::Log::WriteConsole(infra::LogLevel::ERROR, "Failed to initialize logging");
         return 1;
     }

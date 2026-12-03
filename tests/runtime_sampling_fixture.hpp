@@ -38,7 +38,7 @@ public:
           worker(0, io, Configuration(), totals, dns, coordinator.Get()),
           destination(io, {net::ip::address_v4::loopback(), 0}), protocol_(protocol) {}
 
-    void Start() {
+    net::awaitable<void> Start() {
         worker.StartRuntime();
         infra::OutboundSourceConfig outbound;
         outbound.tag = "sampling-direct";
@@ -46,7 +46,6 @@ public:
         outbound.settings = infra::FreedomSettings{.domain_strategy = proxy::DomainStrategy::UseIP};
         auto prepared = app::PrepareOutboundConfig(outbound);
         Require(prepared.has_value(), "Freedom preparation failed");
-        worker.AddOutbound(std::move(*prepared));
 
         transport::StreamSettings stream_settings;
         auto request = app::PrepareBuildRequest("vless", "sampling", infra::InboundProtocolSettings{},
@@ -58,21 +57,29 @@ public:
         auto credentials = app::BuildUsers(*request, users);
         Require(credentials.has_value(), "VLESS user preparation failed");
         using Store = app::UserStore;
-        worker.InstallUserView(Store::PrepareWorkerView(Store::PrepareUsers("sampling", *credentials)));
+        auto users_view = Store::PrepareWorkerView(Store::PrepareUsers("sampling", *credentials));
         request->protocol = protocol_;
         app::ReceiverSettings receiver{
             .inbound_tag = "sampling", .inbound_tags = {}, .protocol = std::string(protocol_),
             .stream_settings = {},
             .dispatch_policy = {{}, routing::ForceOutbound{"sampling-direct"}},
             .proxy_protocol = transport::ProxyProtocolMode::Off};
-        Require(worker.RegisterInbound(std::move(*request), std::move(receiver)), "VLESS registration failed");
         tcp::acceptor reservation(io, {net::ip::address_v4::loopback(), 0});
         port = reservation.local_endpoint().port();
         reservation.close();
         const auto listen = transport::InboundListen::Parse("127.0.0.1");
         Require(listen.has_value(), "loopback listen parsing failed");
-        Require(worker.AddListener(app::PortBinding{.port = port, .protocol = std::string(protocol_), .tag = "sampling", .listen = *listen}),
-                "VLESS listener failed");
+        const app::PreparedInbound inbound{
+            .binding = {.port = port, .protocol = std::string(protocol_), .tag = "sampling", .listen = *listen},
+            .receiver = std::move(receiver), .build_request = std::move(*request)};
+        const app::WorkerPublication candidate{
+            .tag = inbound.binding.tag, .inbound = &inbound, .outbound = &*prepared};
+        auto publication = std::make_shared<app::Publication>();
+        const auto result = worker.PreparePublication(publication, candidate, std::move(users_view));
+        const bool ready = result.failure == app::InboundInstallFailure::None;
+        if (ready) publication->Commit();
+        co_await worker.FinishPublication(ready);
+        Require(ready, "VLESS listener failed");
     }
 
     net::awaitable<void> Open() {
@@ -137,7 +144,7 @@ public:
         auto task = [&]() -> net::awaitable<void> {
             std::exception_ptr failure;
             try {
-                Start();
+                co_await Start();
                 co_await function();
             } catch (...) { failure = std::current_exception(); }
             co_await Stop();

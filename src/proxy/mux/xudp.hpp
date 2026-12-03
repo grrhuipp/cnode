@@ -6,16 +6,18 @@
 #include "common/worker_mesh.hpp"
 #include "transport/link.hpp"
 
+#include <asio/steady_timer.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace app {
+class InboundHandler;
 struct AdmissionEnvironment;
 struct StatsShard;
 }  // namespace app
@@ -87,7 +89,7 @@ enum class XudpRelayKind : uint8_t {
 struct XudpRelayMessage {
     XudpRelayKind kind = XudpRelayKind::Attach;
     uint32_t slot = 0;
-    uint32_t generation = 0;
+    uint64_t generation = 0;
     uint64_t token = 0;
     common::Buffer* payload = nullptr;
 };
@@ -100,8 +102,18 @@ inline void ReleaseWorkerMessage(XudpRelayMessage& message) noexcept {
 // Worker to flows of other Workers, and serves this Worker's flows to theirs.
 // Every member runs on the owning io_context's thread.
 class XudpRelay final {
+    // The pair has two roles in each direction. Per client slot, at most the
+    // current Attach/Detach and the preceding generation's trailing Detach
+    // can be pending; at most Attached/Detached can be pending in the reverse
+    // role. The single FIFO reserves all five without reducing data capacity
+    // when control traffic is idle.
+    static constexpr size_t kClientSlotsPerPeer = 1024;
+    static constexpr size_t kDatagramWatermark = 1280;
+    static constexpr size_t kRingSlots = 8192;
+    static_assert(kRingSlots >= 5 * kClientSlotsPerPeer + kDatagramWatermark);
+
 public:
-    using Mesh = common::WorkerMesh<XudpRelayMessage, 256>;
+    using Mesh = common::WorkerMesh<XudpRelayMessage, kRingSlots, true>;
 
     XudpRelay(net::io_context& io_context, std::shared_ptr<Mesh> mesh, size_t index);
     ~XudpRelay();
@@ -115,18 +127,18 @@ public:
     // ---- Flow Worker side --------------------------------------------------
     [[nodiscard]] uint64_t ReserveToken(XudpSession& session);
     void ReleaseToken(uint64_t token) noexcept;
-    void BindAttachment(uint32_t from, uint32_t slot, uint32_t generation, XudpSession& session);
-    void ForgetAttachment(uint32_t from, uint32_t slot, uint32_t generation) noexcept;
-    void SendAttached(uint32_t to, uint32_t slot, uint32_t generation) noexcept;
-    void SendReply(uint32_t to, uint32_t slot, uint32_t generation,
+    void BindAttachment(uint32_t from, uint32_t slot, uint64_t generation, XudpSession& session);
+    void ForgetAttachment(uint32_t from, uint32_t slot, uint64_t generation) noexcept;
+    void SendAttached(uint32_t to, uint32_t slot, uint64_t generation) noexcept;
+    void SendReply(uint32_t to, uint32_t slot, uint64_t generation,
                    common::MultiBuffer datagram) noexcept;
-    void SendDetached(uint32_t to, uint32_t slot, uint32_t generation) noexcept;
+    void SendDetached(uint32_t to, uint32_t slot, uint64_t generation) noexcept;
 
     // ---- Client Worker side ------------------------------------------------
     struct Attachment {
         uint32_t owner = 0;
         uint32_t slot = 0;
-        uint32_t generation = 0;
+        uint64_t generation = 0;
     };
     // Asks flow `token` of `owner` to take `client`.
     [[nodiscard]] Attachment Open(uint32_t owner, uint64_t token, XudpClient& client);
@@ -140,24 +152,30 @@ public:
     void Close(const Attachment& attachment) noexcept;
 
     void Receive(size_t from, XudpRelayMessage& message) noexcept;
+    void ReceivePeerClosed(size_t from) noexcept;
 
 private:
     struct ClientSlot {
-        uint32_t generation = 0;
-        bool busy = false;
+        uint64_t generation = 0;  // zero while on the free list
+        uint32_t next_free = UINT32_MAX;
         bool attached = false;
         bool detached = false;
         // The sub-session ended; the slot waits for the flow Worker's
         // Detached before it is reused.
         bool closed = false;
         XudpClient* client = nullptr;
-        // Frame-local channel of a coroutine waiting for the acknowledgement.
-        common::SignalChannel* wake = nullptr;
+        // Frame-local timer whose cancellation posts an already allocated wait.
+        net::steady_timer* wake = nullptr;
+    };
+    struct PeerSlots {
+        std::vector<ClientSlot> slots;
+        uint32_t free = UINT32_MAX;
+        size_t live = 0;
     };
     struct AttachmentKey {
         uint32_t from;
         uint32_t slot;
-        uint32_t generation;
+        uint64_t generation;
         bool operator==(const AttachmentKey&) const = default;
     };
     struct AttachmentKeyHash {
@@ -165,17 +183,19 @@ private:
     };
 
     void ReceiveAttach(uint32_t from, const XudpRelayMessage& message) noexcept;
-    void FreeSlot(uint32_t index) noexcept;
-    [[nodiscard]] ClientSlot* SlotFor(uint32_t slot, uint32_t generation) noexcept;
+    void DetachClient(uint32_t owner, uint32_t slot, uint64_t generation) noexcept;
+    void FreeSlot(uint32_t owner, uint32_t slot) noexcept;
+    [[nodiscard]] ClientSlot* SlotFor(uint32_t owner, uint32_t slot, uint64_t generation) noexcept;
+    [[nodiscard]] bool SendControl(uint32_t to, XudpRelayMessage message) noexcept;
 
     std::unordered_map<uint64_t, XudpSession*> tokens_;
     std::unordered_map<AttachmentKey, XudpSession*, AttachmentKeyHash> attachments_;
-    std::deque<ClientSlot> slots_;
-    std::vector<uint32_t> free_slots_;
+    std::vector<PeerSlots> peers_;
+    size_t live_slots_ = 0;
     uint64_t next_token_ = 0;
-    uint32_t next_generation_ = 0;
+    uint64_t next_generation_ = 0;
     // Last: destroyed first, before the maps its receiver touches.
-    common::WorkerMeshEndpoint<XudpRelay, XudpRelayMessage, 256> endpoint_;
+    common::WorkerMeshEndpoint<XudpRelay, XudpRelayMessage, kRingSlots, false> endpoint_;
 
     friend class XudpSession;
 };
@@ -189,6 +209,7 @@ struct XudpDispatchEnvironment {
     const app::AdmissionEnvironment& admission;
     app::StatsShard& stats;
     const infra::TimeoutsConfig& timeouts;
+    const app::InboundHandler* inbound_owner;
 };
 
 // Carries one UDP sub-session that holds Global ID `global_id`: attaches it

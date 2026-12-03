@@ -329,23 +329,13 @@ private:
                    !state.closed &&
                    stream.IsOpen();
         };
-        Http1MessageHead head;
+        Http1ResponseHead response;
         while (true) {
             bool retry = false;
             std::exception_ptr aborted;
             try {
-                const auto res = co_await ReadHttp1MessageHead(stream, head);
-                if (!res) {
-                    co_return false;
-                }
-                const std::string_view status_line = ExtractStartLine(head.Text());
-                if (HasStatusCode(status_line, "100") ||
-                    HasStatusCode(status_line, "103")) {
-                    continue;
-                }
-                if (!HasStatusCode(status_line, "200")) {
-                    co_return false;
-                }
+                const auto read = co_await ReadHttp1ResponseHead(stream, response);
+                if (!read || response.status != 200) co_return false;
                 break;
             } catch (const IoSystemError& e) {
                 if (!should_retry(e)) {
@@ -360,9 +350,11 @@ private:
                 std::rethrow_exception(aborted);
             }
         }
-        // Connection: close forbids a following response. Discard read-ahead
-        // and subsequent wire bytes, including optional chunk framing.
-        head.storage = common::BufferGuard{};
+        const auto* length = std::get_if<Http1BodyContentLength>(&response.framing);
+        if (length && length->bytes == 0) co_return true;
+        // This connection is never reused. Discard padding on the wire,
+        // including read-ahead and any chunk framing, until the peer closes.
+        response.head = {};
         while (true) {
             bool retry = false;
             std::exception_ptr aborted;
@@ -392,12 +384,13 @@ private:
     common::CancellationSource drain_cancellation_;
 };
 
-// `close_connection` announces that the server ends the connection after this
-// response (RFC 9112 9.6); otherwise an HTTP/1.1 connection persists.
+enum class XHttpResponseBody { Empty, Chunked, UntilClose };
+
+// `close_connection` announces the end of the connection after this response.
 net::awaitable<bool> SendXHttpResponseHeaders(
     AsyncStream& stream,
     const XHttpConfig& xhttp_cfg,
-    bool chunked_body,
+    XHttpResponseBody body,
     bool close_connection) {
     const bool add_sse = !xhttp_cfg.no_sse_header &&
                          !FindHttpHeader(xhttp_cfg.headers, "Content-Type");
@@ -408,9 +401,9 @@ net::awaitable<bool> SendXHttpResponseHeaders(
                     "Cache-Control: no-store\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Access-Control-Allow-Methods: GET, POST\r\n");
-    if (chunked_body) {
+    if (body == XHttpResponseBody::Chunked) {
         response.append("Transfer-Encoding: chunked\r\n");
-    } else {
+    } else if (body == XHttpResponseBody::Empty) {
         response.append("Content-Length: 0\r\n");
     }
     if (close_connection) {
@@ -522,31 +515,10 @@ net::awaitable<std::optional<common::MultiBuffer>> ReadXHttpPacketBody(
 // RFC 9112 9.3: an HTTP/1.1 request leaves its connection open unless it
 // carries the "close" option in any Connection field line (9.6); earlier
 // versions are not kept alive.
-[[nodiscard]] bool RequestKeepsConnection(std::string_view request_line,
+[[nodiscard]] bool RequestKeepsConnection(std::string_view version,
                                           std::string_view request) {
-    return request_line.ends_with(" HTTP/1.1") &&
+    return version == "HTTP/1.1" &&
            !HeaderListContainsTokenCI(request, "Connection", "close");
-}
-
-// RFC 9112 6.1-6.3 framing of an XHTTP upload body. Exactly one is accepted:
-// a single Content-Length field holding 1*DIGIT, or a single Transfer-Encoding
-// field naming only "chunked". Both together (6.1), repeated or invalid
-// lengths (6.3) and other codings are ambiguous or unsupported here; without
-// either the body is empty (6.3) and carries no upload. All are refused.
-[[nodiscard]] std::optional<Http1ReadFraming> XHttpUploadFraming(std::string_view request) {
-    const size_t transfer_encodings = CountHeadersCI(request, "Transfer-Encoding");
-    const size_t content_lengths = CountHeadersCI(request, "Content-Length");
-    if (transfer_encodings == 1 && content_lengths == 0 &&
-        common::EqualsAsciiCI(common::TrimAscii(ExtractHeaderValueCI(request, "Transfer-Encoding")), "chunked")) {
-        return Http1BodyChunked{};
-    }
-    if (content_lengths == 1 && transfer_encodings == 0) {
-        if (const auto length = ParseU64Decimal(
-                common::TrimAscii(ExtractHeaderValueCI(request, "Content-Length")))) {
-            return Http1BodyContentLength{.bytes = *length};
-        }
-    }
-    return std::nullopt;
 }
 
 [[nodiscard]] bool IsBodyFramingOrHostHeader(std::string_view key) {
@@ -1723,7 +1695,7 @@ net::awaitable<tl::expected<bool, common::ErrorCode>> ExecuteXHttp1UploadRequest
                 !co_await session->AwaitDownlink(*body)) {
                 co_return tl::unexpected(common::ErrorCode::TIMEOUT);
             }
-            if (!co_await SendXHttpResponseHeaders(*body, xhttp_cfg, false, true)) {
+            if (!co_await SendXHttpResponseHeaders(*body, xhttp_cfg, XHttpResponseBody::Empty, true)) {
                 co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
             }
             LOG_CONN_TRACE(conn_id, "XHTTP server packet-up payload accepted seq={}",
@@ -1736,7 +1708,7 @@ net::awaitable<tl::expected<bool, common::ErrorCode>> ExecuteXHttp1UploadRequest
         if (!read_ahead.empty()) {
             stream->PrependReadMultiBuffer(std::move(read_ahead));
         }
-        const size_t body_bytes = content_length->bytes;
+        const uint64_t body_bytes = content_length->bytes;
         head_storage = common::BufferGuard{};
         // A packet this server cannot take is answered and dropped without
         // closing: pipelined requests behind it may belong to other sessions.
@@ -1785,7 +1757,7 @@ net::awaitable<tl::expected<bool, common::ErrorCode>> ExecuteXHttp1UploadRequest
         }
         target = XHttpUploadTarget{};
         const bool wrote_response = rejection.empty()
-            ? co_await SendXHttpResponseHeaders(*stream, xhttp_cfg, false, !keep_alive)
+            ? co_await SendXHttpResponseHeaders(*stream, xhttp_cfg, XHttpResponseBody::Empty, !keep_alive)
             : co_await SendEmptyHttp1Response(*stream, rejection, !keep_alive);
         if (!wrote_response) {
             co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
@@ -1823,6 +1795,7 @@ net::awaitable<tl::expected<bool, common::ErrorCode>> ExecuteXHttp1UploadRequest
         "HTTP/1.1 200 OK\r\n"
         "X-Accel-Buffering: no\r\n"
         "Cache-Control: no-store\r\n"
+        "Connection: close\r\n"
         "\r\n";
     if (!co_await WriteFullToStream(*stream, kResponse)) {
         co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
@@ -1895,7 +1868,9 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
         if (!received_request) co_return tl::unexpected(received_request.error());
         auto* head = &received_request->head;
         const auto request = head->Text();
-        const auto request_line = received_request->start_line;
+        const bool http11 = received_request->line.version == "HTTP/1.1";
+        const auto streaming_response = http11 ? XHttpResponseBody::Chunked
+                                               : XHttpResponseBody::UntilClose;
         const auto method = received_request->line.method;
         const auto meta = ParseXHttpRequestMeta(
             xhttp_cfg.normalized_path, received_request->line.target, method);
@@ -1907,6 +1882,9 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
         if (!XHttpKindAllowed(meta.kind, xhttp_cfg))
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
         if (meta.kind == XHttpRequestMeta::Kind::PacketDown) {
+            if (received_request->MayHaveBody()) {
+                co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
+            }
             if (!stream_handler) {
                 co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
             }
@@ -1917,7 +1895,7 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
             }
             XHttpDownlinkClaim claim(*session);
             if (!claim) co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-            if (!co_await SendXHttpResponseHeaders(*stream, xhttp_cfg, true, false)) {
+            if (!co_await SendXHttpResponseHeaders(*stream, xhttp_cfg, streaming_response, !http11)) {
                 co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
             }
             // This physical GET becomes the dedicated downlink of a logical
@@ -1927,7 +1905,7 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
             stream_handler->OnInboundTransportReady(*stream);
 
             auto downlink = MakeHttp1BodyStream(
-                std::move(stream), Http1BodyUntilClose{}, true, head->TakeReadAheadMultiBuffer());
+                std::move(stream), Http1BodyContentLength{0}, http11);
             LOG_CONN_DEBUG(conn_id, "XHTTP server split downlink ready session={} mode={}",
                           PublicHttpTargetForLog(meta.session_id),
                           xhttp_cfg.AcceptsStreamUp() ? "stream-up" : "packet-up");
@@ -1942,16 +1920,17 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
             co_return std::unique_ptr<AsyncStream>{};
         }
 
-        // Every other request kind carries an upload in its body.
-        const auto body_framing = XHttpUploadFraming(request);
+        // An upload requires explicit framing; a missing field is valid
+        // HTTP with an empty body, but is not an XHTTP upload.
+        const auto& body_framing = received_request->body_framing;
         if (!body_framing) {
-            LOG_CONN_DEBUG(conn_id, "XHTTP server H1 upload requires exactly one valid body framing");
+            LOG_CONN_DEBUG(conn_id, "XHTTP server H1 upload requires a body framing field");
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         }
 
-        const bool expect_100_continue =
+        const bool expect_100_continue = http11 &&
             HeaderListContainsTokenCI(request, "Expect", "100-continue");
-        const bool keep_alive = RequestKeepsConnection(request_line, request);
+        const bool keep_alive = RequestKeepsConnection(received_request->line.version, request);
         if (meta.kind == XHttpRequestMeta::Kind::PacketUp ||
             meta.kind == XHttpRequestMeta::Kind::StreamUp) {
             common::MultiBuffer read_ahead = head->TakeReadAheadMultiBuffer();
@@ -1982,16 +1961,16 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
         }
 
         // StreamOne: one request carries both directions, its body as the
-        // uplink and the chunked response body as the downlink.
+        // uplink and the response body as the downlink.
         if (expect_100_continue &&
             !co_await WriteFullToStream(*stream, kContinueResponse)) {
             co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
         }
-        if (!co_await SendXHttpResponseHeaders(*stream, xhttp_cfg, true, false)) {
+        if (!co_await SendXHttpResponseHeaders(*stream, xhttp_cfg, streaming_response, !http11)) {
             co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
         }
         auto body = MakeHttp1BodyStream(
-            std::move(stream), *body_framing, true, head->TakeReadAheadMultiBuffer());
+            std::move(stream), *body_framing, http11, head->TakeReadAheadMultiBuffer());
         LOG_CONN_DEBUG(conn_id, "XHTTP server H1 stream-one ready");
         if (!stream_handler) {
             co_return body;
@@ -2049,12 +2028,11 @@ net::awaitable<TransportBuildResult> DoXHttp1ClientRequest(
             executor, services, std::move(body));
     }
 
-    Http1MessageHead head;
-    if (auto read = co_await ReadHttp1MessageHead(*stream, head); !read) {
+    Http1ResponseHead response;
+    if (auto read = co_await ReadHttp1ResponseHead(*stream, response); !read) {
         co_return tl::unexpected(read.error());
     }
-    const std::string_view response = head.Text();
-    if (!HasStatusCode(ExtractStartLine(response), "200")) {
+    if (response.status != 200) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
     if (kind == XHttpClientRequestKind::PacketUp) {
@@ -2062,14 +2040,10 @@ net::awaitable<TransportBuildResult> DoXHttp1ClientRequest(
         co_return std::unique_ptr<AsyncStream>{};
     }
 
-    Http1ReadFraming read_framing = Http1BodyUntilClose{};
-    if (HeaderContainsTokenCI(ExtractHeaderValueCI(response, "Transfer-Encoding"), "chunked")) {
-        read_framing = Http1BodyChunked{};
-    }
     LOG_CONN_DEBUG(conn_id, "XHTTP client H1 downlink ready path={}",
                   PublicHttpTargetForLog(EffectiveHttpPath(cfg.path)));
     co_return MakeHttp1BodyStream(
-        std::move(stream), read_framing, false, head.TakeReadAheadMultiBuffer());
+        std::move(stream), response.framing, false, response.head.TakeReadAheadMultiBuffer());
 }
 
 }  // namespace transport

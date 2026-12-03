@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 
 #include "allocation_hook.hpp"
+#include "app/prepared_inbound.hpp"
 #include "app/user_store.hpp"
 #include <array>
 #include <new>
+#include <string>
+#include <vector>
 
 namespace {
 thread_local std::ptrdiff_t fail_after = -1;
@@ -144,6 +147,7 @@ TEST_F(UserStoreBatch, ShadowsocksReplacementAndClearPreserveRetiredCredentials)
     user.profile.user_id = 7;
     user.psk_hash.fill(0x11);
     Commit(UserStore::PrepareUsers("ss-hash", UserSet{PreparedShadowsocksUsers{user}}));
+    const auto pinned = UserStore::PinWorkerView();
     const auto old = UserStore::ShadowsocksUsers("ss-hash");
     ASSERT_EQ(old.size(), 1);
     user.psk_hash.fill(0x22);
@@ -154,6 +158,78 @@ TEST_F(UserStoreBatch, ShadowsocksReplacementAndClearPreserveRetiredCredentials)
     EXPECT_EQ(current[0].psk_hash[0], 0x22);
     Commit(UserStore::PrepareClearUsers(UserProtocol::Shadowsocks, "ss-hash"));
     EXPECT_TRUE(UserStore::ShadowsocksUsers("ss-hash").empty());
+    const auto retired_lookup = UserStore::ShadowsocksUsers("ss-hash", &pinned);
+    ASSERT_EQ(retired_lookup.size(), 1);
+    EXPECT_EQ(retired_lookup[0].psk_hash[0], 0x11);
     EXPECT_EQ(old[0].psk_hash[0], 0x11);
+}
+
+TEST_F(UserStoreBatch, StagedReplacementAndRemovalBecomeVisibleTogether) {
+    const UserSet old_users = PreparedTrojanUsers{PreparedTrojanUser{
+        .password_hash = "old", .profile = {.user_id = 101, .email = {}}}};
+    const UserSet next_users = PreparedVlessUsers{PreparedVlessUser{
+        .profile = {.user_id = 202, .email = {}}}};
+    Commit(UserStore::PrepareUsers("previous", old_users));
+    const auto old_credential = UserStore::FindTrojanUser("previous", "old");
+    ASSERT_TRUE(old_credential);
+    const auto original_revision = UserStore::CredentialRevision(UserProtocol::Trojan, "previous");
+    const UserStore::UserUpdate addition{"candidate", next_users};
+    const auto candidate = UserStore::PrepareUsers(
+        std::span(&addition, 1), UserStore::UserRemoval{UserProtocol::Trojan, "previous"});
+
+    Publication abandoned;
+    UserStore::StageWorkerView(UserStore::PrepareWorkerView(candidate), abandoned);
+    EXPECT_TRUE(UserStore::FindTrojanUser("previous", "old"));
+    EXPECT_FALSE(UserStore::FindVlessUser("candidate", {}));
+    UserStore::FinishWorkerView(false);
+    EXPECT_EQ(UserStore::CredentialRevision(UserProtocol::Trojan, "previous"), original_revision);
+
+    Publication update;
+    UserStore::StageWorkerView(UserStore::PrepareWorkerView(candidate), update);
+    EXPECT_FALSE(UserStore::FindVlessUser("candidate", {}));
+    update.Commit();
+    EXPECT_FALSE(UserStore::FindTrojanUser("previous", "old"));
+    EXPECT_EQ(UserStore::CredentialRevision(UserProtocol::Trojan, "previous"), 0);
+    const auto new_credential = UserStore::FindVlessUser("candidate", {});
+    ASSERT_TRUE(new_credential);
+    EXPECT_EQ(new_credential->profile.user_id, 202);
+    UserStore::FinishWorkerView(true);
+    EXPECT_FALSE(UserStore::FindTrojanUser("previous", "old"));
+    EXPECT_EQ(UserStore::FindVlessUser("candidate", {}), new_credential);
+    EXPECT_EQ(old_credential->profile.user_id, 101);
+}
+
+TEST_F(UserStoreBatch, SingleTagUpdateFitsSmallAllocationBudgetWithManyOtherTags) {
+    const UserSet old_users = PreparedVmessUsers{PreparedVmessUser{
+        .profile = {.user_id = 101, .email = {}}}};
+    const UserSet next_users = PreparedVmessUsers{PreparedVmessUser{
+        .profile = {.user_id = 202, .email = {}}}};
+    std::vector<std::string> tags;
+    std::vector<UserStore::UserUpdate> updates;
+    tags.reserve(1024);
+    updates.reserve(1024);
+    for (size_t i = 0; i < 1024; ++i) {
+        tags.push_back("worker-account/" + std::to_string(i));
+        updates.push_back({tags.back(), old_users});
+    }
+    Commit(UserStore::PrepareUsers(updates));
+    const auto original_count = UserStore::TotalUsers();
+    UserStore::PublishedSnapshot candidate;
+    fail_after = 96;
+    try {
+        candidate = UserStore::PrepareUsers(tags[0], next_users);
+    } catch (...) {
+        fail_after = -1;
+        throw;
+    }
+    fail_after = -1;
+    Commit(std::move(candidate));
+    const auto updated = UserStore::VmessUsers(tags[0]);
+    const auto untouched = UserStore::VmessUsers(tags[1]);
+    ASSERT_EQ(updated.size(), 1);
+    ASSERT_EQ(untouched.size(), 1);
+    EXPECT_EQ(updated[0].profile.user_id, 202);
+    EXPECT_EQ(untouched[0].profile.user_id, 101);
+    EXPECT_EQ(UserStore::TotalUsers(), original_count);
 }
 }  // namespace

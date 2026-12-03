@@ -5,6 +5,8 @@
 #include "common/asio_types.hpp"
 #include "transport/inbound_listen.hpp"
 #include <cstdint>
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <span>
@@ -20,9 +22,14 @@ struct InboundUserSpec;
 struct StaticInboundConfig;
 
 }  // namespace infra
+namespace common {
+struct DetectRule;
+}  // namespace common
+
 namespace app {
 
 class Worker;
+struct PreparedOutboundConfig;
 
 // ============================================================================
 // PortBinding - 端口绑定描述（Worker 独立监听时传递）
@@ -62,9 +69,35 @@ struct PreparedInbound {
     std::vector<infra::StaticInboundConfig> sources, bool enable_test_mode);
 
 
-// ============================================================================
-// Worker inbound installation — shared by static startup and panel nodes.
-// ============================================================================
+// All candidate resources are ready before the controller releases this gate.
+// Workers only read it while transitioning; after finalization their local
+// published resources are the sole steady-state read path.
+class Publication final {
+public:
+    [[nodiscard]] bool Committed() const noexcept {
+        return committed_.load(std::memory_order_acquire);
+    }
+    // Read only after an acquire observation of Committed().
+    [[nodiscard]] auto RetirementDeadline() const noexcept { return retirement_deadline_; }
+    void Commit(UserStore::PublishedSnapshot users = {}) noexcept {
+        if (users) UserStore::CommitSnapshot(std::move(users));
+        retirement_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        committed_.store(true, std::memory_order_release);
+    }
+
+private:
+    std::atomic<bool> committed_{false};
+    std::chrono::steady_clock::time_point retirement_deadline_;
+};
+
+struct WorkerPublication {
+    std::string_view tag;
+    std::string_view previous_tag;
+    const PreparedInbound* inbound = nullptr;
+    const PreparedOutboundConfig* outbound = nullptr;
+    std::optional<std::shared_ptr<const std::vector<common::DetectRule>>> rules;
+};
+
 enum class InboundInstallFailure : uint8_t {
     None,
     Register,
@@ -73,56 +106,27 @@ enum class InboundInstallFailure : uint8_t {
 };
 
 [[nodiscard]] std::string_view InboundInstallFailureName(InboundInstallFailure failure) noexcept;
-
-// Runs on `worker`'s executor: register the handler, open any required TCP
-// listener, start the UDP/QUIC listener, then attach any best-effort TCP
-// probe listener. Stops at the first failed required stage; the caller owns
-// removal of the partially installed tag.
-[[nodiscard]] net::awaitable<InboundInstallFailure> InstallInbound(
-    Worker& worker, const PreparedInbound& inbound);
-
-// ============================================================================
-// 用户发布：静态启动与面板共用候选准备、提交及回滚凭据。
-// ============================================================================
-
-// Rollback credentials of one publication, allocated before any Worker can
-// install the candidate.
-struct UserPublicationRollback {
-    UserStore::PublishedSnapshot previous;
-    std::vector<UserStore::WorkerView> worker_views;
+struct PublicationPreparation {
+    InboundInstallFailure failure = InboundInstallFailure::None;
+    uint8_t quic_families = 0;
 };
 
-// 一次发布的候选与回滚凭据。全部在任何 Worker 变更与提交之前分配完成。
-struct PreparedUserPublication {
-    UserStore::PublishedSnapshot candidate;
-    std::vector<UserStore::WorkerView> candidate_views;
-    UserPublicationRollback rollback;
-    void Commit();
-};
 
-// 捕获当前已提交快照作为回滚点，并为候选与回滚各准备 `worker_count` 份 Worker
-// 视图；只分配，不改动 UserStore 或任何 Worker。静态启动在 Worker 构造前以
-// worker_count = 0 调用并经 Commit 提交候选，之后 Worker 捕获已提交快照；
-// 启动失败时由调用方重新提交 `rollback.previous`。
-[[nodiscard]] PreparedUserPublication PrepareUserPublication(
-    UserStore::PublishedSnapshot candidate, size_t worker_count);
-
-// 面板节点：经 PrepareUserPublication 准备后把回滚凭据记入 `rollback`，在每个
-// Worker 安装候选视图（等待全部已启动的安装结束），提交候选并清空 `rollback`。
-// 失败时 `rollback` 保持待补偿状态，交给 RollbackUsers。`stopping` 在每次 Worker
-// 变更与提交前中止发布。
-net::awaitable<void> PublishUsers(
-    net::any_io_executor executor,
+// Inbound binding must preserve Worker order for the SO_REUSEPORT QUIC group.
+// The plan and publication must outlive every accepted preparation operation.
+net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
     std::span<const std::unique_ptr<Worker>> workers,
-    UserStore::PublishedSnapshot candidate,
-    std::optional<UserPublicationRollback>& rollback,
+    const std::shared_ptr<const Publication>& publication,
+    const WorkerPublication& candidate,
+    const UserStore::PublishedSnapshot& users,
     const bool& stopping);
 
-// Reinstalls and recommits a pending rollback; no-op when none is pending.
-net::awaitable<void> RollbackUsers(
+// Complete the selected outcome on all Workers, including partial preparations.
+// May be retried without affecting the live publication.
+net::awaitable<void> FinishPublicationOnWorkers(
     net::any_io_executor executor,
     std::span<const std::unique_ptr<Worker>> workers,
-    std::optional<UserPublicationRollback>& rollback,
+    bool commit,
     const bool& stopping);
 
 }  // namespace app

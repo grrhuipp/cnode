@@ -72,6 +72,7 @@ enum class ErrorCode : int {
     PROTOCOL_DECODE_FAILED = 204,
     PROTOCOL_ENCODE_FAILED = 205,
     PROTOCOL_UNSUPPORTED = 206,
+    PROTOCOL_ASSOCIATION_REJECTED = 207,
 
     // 路由错误 (300-399)
     ROUTER_OUTBOUND_NOT_FOUND = 301,
@@ -132,6 +133,7 @@ constexpr std::string_view ErrorCodeToString(ErrorCode code) {
         case ErrorCode::PROTOCOL_DECODE_FAILED: return "PROTOCOL_DECODE_FAILED";
         case ErrorCode::PROTOCOL_ENCODE_FAILED: return "PROTOCOL_ENCODE_FAILED";
         case ErrorCode::PROTOCOL_UNSUPPORTED: return "PROTOCOL_UNSUPPORTED";
+        case ErrorCode::PROTOCOL_ASSOCIATION_REJECTED: return "PROTOCOL_ASSOCIATION_REJECTED";
 
         case ErrorCode::ROUTER_OUTBOUND_NOT_FOUND: return "ROUTER_OUTBOUND_NOT_FOUND";
         case ErrorCode::BLOCKED: return "BLOCKED";

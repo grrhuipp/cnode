@@ -1,6 +1,9 @@
 #include "app/user_store.hpp"
+#include "app/prepared_inbound.hpp"
 #include <openssl/crypto.h>
+#include <exception>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <format>
@@ -14,69 +17,132 @@ namespace app {
 
 namespace {
 
-using VmessTagMap =
-    std::unordered_map<std::string,
-                       std::shared_ptr<const UserStore::VmessUserMap>,
-                       common::TransparentStringHash,
-                       common::TransparentStringEq>;
-using VlessTagMap =
-    std::unordered_map<std::string,
-                       std::shared_ptr<const UserStore::VlessUserMap>,
-                       common::TransparentStringHash,
-                       common::TransparentStringEq>;
-using TrojanTagMap =
-    std::unordered_map<std::string,
-                       std::shared_ptr<const UserStore::TrojanUserMap>,
-                       common::TransparentStringHash,
-                       common::TransparentStringEq>;
-using ShadowsocksTagMap =
-    std::unordered_map<std::string,
-                       std::shared_ptr<const UserStore::ShadowsocksUserList>,
-                       common::TransparentStringHash,
-                       common::TransparentStringEq>;
-using AnyTlsTagMap =
-    std::unordered_map<std::string,
-                       std::shared_ptr<const UserStore::AnyTlsUserMap>,
-                       common::TransparentStringHash,
-                       common::TransparentStringEq>;
-using HysteriaTagMap =
-    std::unordered_map<std::string,
-                       std::shared_ptr<const UserStore::HysteriaUserMap>,
-                       common::TransparentStringHash,
-                       common::TransparentStringEq>;
+struct TaggedLookup {
+    explicit TaggedLookup(std::string_view tag) noexcept
+        : tag(tag), hash(common::TransparentStringHash{}(tag)) {}
+
+    operator std::string_view() const noexcept { return tag; }
+
+    std::string_view tag;
+    size_t hash;
+};
+
+struct TagHash : common::TransparentStringHash {
+    using common::TransparentStringHash::operator();
+    size_t operator()(TaggedLookup lookup) const noexcept { return lookup.hash; }
+};
+
+// Only the edited protocol's directory and the buckets it touches are cloned.
+// The draft never exposes mutable references, and has no reader until publication.
+template <typename Users>
+class TagIndex {
+public:
+    struct Entry {
+        std::shared_ptr<const Users> users;
+        uint64_t revision;
+    };
+
+private:
+    static constexpr size_t kBucketBits = 6;
+    static constexpr size_t kBuckets = size_t{1} << kBucketBits;
+    using Bucket = std::unordered_map<std::string, Entry, TagHash, common::TransparentStringEq>;
+    struct Directory {
+        std::array<std::shared_ptr<const Bucket>, kBuckets> buckets;
+        size_t user_count = 0;
+    };
+
+    // Use different hash bits from the bucket's unordered_map.
+    static size_t BucketIndex(TaggedLookup lookup) noexcept {
+        constexpr auto shift = std::numeric_limits<size_t>::digits - kBucketBits;
+        return lookup.hash >> shift;
+    }
+
+public:
+    class Editor {
+    public:
+        explicit Editor(TagIndex& index) noexcept : index_(index) {}
+
+        void Set(std::string_view tag, std::shared_ptr<const Users> users, uint64_t revision = 0) {
+            const TaggedLookup lookup(tag);
+            const auto index = BucketIndex(lookup);
+            if (!users && (!index_.directory_ || !index_.directory_->buckets[index] ||
+                    !index_.directory_->buckets[index]->contains(lookup))) return;
+
+            if (!directory_) {
+                directory_ = index_.directory_
+                    ? std::make_shared<Directory>(*index_.directory_)
+                    : std::make_shared<Directory>();
+                index_.directory_ = directory_;
+            }
+            auto& bucket = edited_[index];
+            if (!bucket) {
+                auto& old = directory_->buckets[index];
+                auto copy = old ? std::make_shared<Bucket>(*old) : std::make_shared<Bucket>();
+                bucket = copy.get();
+                old = std::move(copy);
+            }
+            const auto entry = bucket->find(lookup);
+            const auto previous_size = entry != bucket->end() ? entry->second.users->size() : 0;
+            const auto next_size = users ? users->size() : 0;
+            if (users) {
+                if (entry != bucket->end()) {
+                    entry->second = Entry{std::move(users), revision};
+                } else {
+                    bucket->emplace(std::string(tag), Entry{std::move(users), revision});
+                }
+            } else {
+                bucket->erase(entry);
+                if (bucket->empty()) {
+                    bucket = nullptr;
+                    directory_->buckets[index].reset();
+                }
+            }
+            directory_->user_count = directory_->user_count - previous_size + next_size;
+        }
+
+    private:
+        TagIndex& index_;
+        std::shared_ptr<Directory> directory_;
+        std::array<Bucket*, kBuckets> edited_{};
+    };
+
+    const Entry* Find(std::string_view tag) const noexcept {
+        if (!directory_) return nullptr;
+        const TaggedLookup lookup(tag);
+        const auto& bucket = directory_->buckets[BucketIndex(lookup)];
+        if (!bucket) return nullptr;
+        const auto entry = bucket->find(lookup);
+        return entry == bucket->end() ? nullptr : &entry->second;
+    }
+
+    size_t Size() const noexcept { return directory_ ? directory_->user_count : 0; }
+
+private:
+    std::shared_ptr<const Directory> directory_;
+};
+
+template <typename Indexes, typename Visit>
+decltype(auto) VisitProtocol(Indexes& indexes, UserProtocol protocol, Visit visit) {
+    switch (protocol) {
+        case UserProtocol::Vmess: return visit(indexes.vmess);
+        case UserProtocol::Vless: return visit(indexes.vless);
+        case UserProtocol::Trojan: return visit(indexes.trojan);
+        case UserProtocol::Shadowsocks: return visit(indexes.shadowsocks);
+        case UserProtocol::AnyTls: return visit(indexes.anytls);
+        case UserProtocol::Hysteria: return visit(indexes.hysteria);
+    }
+    std::terminate();
+}
 
 }  // namespace
 
 struct UserStore::Snapshot {
-    VmessTagMap vmess;
-    VlessTagMap vless;
-    TrojanTagMap trojan;
-    ShadowsocksTagMap shadowsocks;
-    AnyTlsTagMap anytls;
-    HysteriaTagMap hysteria;
-    std::array<std::unordered_map<std::string, uint64_t,
-                                  common::TransparentStringHash, common::TransparentStringEq>,
-               std::variant_size_v<UserSet>> credential_revisions;
-
-    template <typename Fn>
-    void ForEachProtocolMap(Fn&& fn) {
-        fn(vmess);
-        fn(vless);
-        fn(trojan);
-        fn(shadowsocks);
-        fn(anytls);
-        fn(hysteria);
-    }
-
-    template <typename Fn>
-    void ForEachProtocolMap(Fn&& fn) const {
-        fn(vmess);
-        fn(vless);
-        fn(trojan);
-        fn(shadowsocks);
-        fn(anytls);
-        fn(hysteria);
-    }
+    TagIndex<VmessUserMap> vmess;
+    TagIndex<VlessUserMap> vless;
+    TagIndex<TrojanUserMap> trojan;
+    TagIndex<ShadowsocksUserList> shadowsocks;
+    TagIndex<AnyTlsUserMap> anytls;
+    TagIndex<HysteriaUserMap> hysteria;
 };
 
 struct UserStore::WorkerLease {
@@ -86,15 +152,40 @@ struct UserStore::WorkerLease {
 
 namespace {
 
+struct SnapshotEditor {
+    explicit SnapshotEditor(UserStore::Snapshot& snapshot) noexcept
+        : vmess(snapshot.vmess), vless(snapshot.vless), trojan(snapshot.trojan),
+          shadowsocks(snapshot.shadowsocks), anytls(snapshot.anytls), hysteria(snapshot.hysteria) {}
+
+    TagIndex<UserStore::VmessUserMap>::Editor vmess;
+    TagIndex<UserStore::VlessUserMap>::Editor vless;
+    TagIndex<UserStore::TrojanUserMap>::Editor trojan;
+    TagIndex<UserStore::ShadowsocksUserList>::Editor shadowsocks;
+    TagIndex<UserStore::AnyTlsUserMap>::Editor anytls;
+    TagIndex<UserStore::HysteriaUserMap>::Editor hysteria;
+};
+
+
 std::atomic<UserStore::PublishedSnapshot>& GlobalSnapshot() {
     static std::atomic<UserStore::PublishedSnapshot> snapshot{
         std::make_shared<const UserStore::Snapshot>()};
     return snapshot;
 }
 
-UserStore::WorkerView& LocalView() {
-    static thread_local UserStore::WorkerView view;
-    return view;
+struct WorkerViews {
+    UserStore::WorkerView current;
+    UserStore::WorkerView candidate;
+    const Publication* publication = nullptr;
+};
+
+WorkerViews& LocalViews() noexcept {
+    static thread_local WorkerViews views;
+    return views;
+}
+
+const UserStore::WorkerView& LocalView() noexcept {
+    const auto& views = LocalViews();
+    return views.publication && views.publication->Committed() ? views.candidate : views.current;
 }
 
 
@@ -187,38 +278,26 @@ BuildShadowsocksUsers(const std::vector<PreparedShadowsocksUser>& users) {
     return list;
 }
 
-template <typename TagMap>
-void EraseByTag(TagMap& map, std::string_view tag) {
-    if (auto it = map.find(tag); it != map.end()) {
-        map.erase(it);
+uint64_t NextCredentialRevision() {
+    // All writers serialize preparation through the control-plane gate.
+    static uint64_t next = 1;
+    if (next == std::numeric_limits<uint64_t>::max()) {
+        throw std::overflow_error("credential revision exhausted");
     }
+    return next++;
 }
 
-template <typename TagMap, typename ContainerPtr>
-void SetOrErase(TagMap& map, std::string_view tag, ContainerPtr users) {
-    if (!users || users->empty()) {
-        EraseByTag(map, tag);
-        return;
-    }
-    if (auto it = map.find(tag); it != map.end()) {
-        it->second = std::move(users);
-        return;
-    }
-    map.emplace(std::string(tag), std::move(users));
-}
-
-template <typename Credential, typename TagMap, typename Key>
+template <typename Credential, typename Users, typename Key>
 std::shared_ptr<const Credential>
-FindKeyedUser(const TagMap UserStore::Snapshot::* member,
+FindKeyedUser(const TagIndex<Users> UserStore::Snapshot::* member,
               std::string_view tag,
               const Key& key) {
     const auto& view = LocalView();
     if (!view || !view->snapshot) return nullptr;
-    const auto& tags = (*view->snapshot).*member;
-    auto tag_it = tags.find(tag);
-    if (tag_it == tags.end()) return nullptr;
-    auto user_it = tag_it->second->find(key);
-    if (user_it == tag_it->second->end()) return nullptr;
+    const auto* entry = ((*view->snapshot).*member).Find(tag);
+    if (!entry) return nullptr;
+    auto user_it = entry->users->find(key);
+    if (user_it == entry->users->end()) return nullptr;
     return std::shared_ptr<const Credential>(view, &user_it->second);
 }
 }  // namespace
@@ -259,25 +338,39 @@ UserStore::WorkerView UserStore::PrepareWorkerView(PublishedSnapshot snapshot) {
 }
 
 void UserStore::InstallWorkerView(WorkerView view) noexcept {
-    LocalView() = std::move(view);
+    LocalViews() = WorkerViews{.current = std::move(view), .candidate = {}};
+}
+
+void UserStore::StageWorkerView(WorkerView view, const Publication& publication) noexcept {
+    auto& views = LocalViews();
+    views.candidate = std::move(view);
+    views.publication = &publication;
+}
+
+void UserStore::FinishWorkerView(bool commit) noexcept {
+    auto& views = LocalViews();
+    if (!views.publication) return;
+    views.publication = nullptr;
+    if (commit) views.current = std::move(views.candidate);
+    else views.candidate.reset();
+}
+
+UserStore::WorkerView UserStore::PinWorkerView() noexcept {
+    return LocalView();
 }
 
 void UserStore::ClearWorkerView() noexcept {
     InstallWorkerView({});
 }
 
-uint64_t UserStore::WorkerViewRevision() noexcept {
-    const auto& view = LocalView();
-    return view ? view->revision : 0;
-}
-
 uint64_t UserStore::CredentialRevision(
     UserProtocol protocol, std::string_view tag) noexcept {
     const auto& view = LocalView();
     if (!view || !view->snapshot) return 0;
-    const auto& revisions = view->snapshot->credential_revisions[static_cast<size_t>(protocol)];
-    const auto found = revisions.find(tag);
-    return found == revisions.end() ? 0 : found->second;
+    return VisitProtocol(*view->snapshot, protocol, [tag](const auto& index) -> uint64_t {
+        const auto* entry = index.Find(tag);
+        return entry ? entry->revision : 0;
+    });
 }
 
 void UserStore::CommitSnapshot(PublishedSnapshot snapshot) noexcept {
@@ -291,72 +384,51 @@ UserStore::PublishedSnapshot UserStore::PrepareUsers(
 }
 
 UserStore::PublishedSnapshot UserStore::PrepareUsers(
-    std::span<const UserUpdate> updates) {
-    auto next = std::make_shared<Snapshot>(*CaptureSnapshot());
+    std::span<const UserUpdate> updates, std::optional<UserRemoval> removal) {
+    auto current = CaptureSnapshot();
+    if (updates.empty() && !removal) return current;
+    auto next = std::make_shared<Snapshot>(*current);
+    SnapshotEditor editor(*next);
+    if (removal) {
+        VisitProtocol(editor, removal->protocol,
+                      [&removal](auto& index) { index.Set(removal->tag, {}); });
+    }
     for (const auto& [tag, borrowed_users] : updates) {
         const auto& users = borrowed_users.get();
-        if (const auto* vmess = std::get_if<PreparedVmessUsers>(&users)) {
-            SetOrErase(next->vmess, tag, BuildVmessUsers(*vmess));
-        } else if (const auto* vless = std::get_if<PreparedVlessUsers>(&users)) {
-            SetOrErase(next->vless, tag, BuildKeyedUsers<VlessUserMap, &PreparedVlessUser::uuid_bytes>(
-                *vless, "VLESS", ProjectVless));
-        } else if (const auto* trojan = std::get_if<PreparedTrojanUsers>(&users)) {
-            SetOrErase(next->trojan, tag, BuildKeyedUsers<TrojanUserMap, &PreparedTrojanUser::password_hash>(
-                *trojan, "Trojan", ProjectProfile<PreparedTrojanUser>));
-        } else if (const auto* shadowsocks = std::get_if<PreparedShadowsocksUsers>(&users)) {
-            SetOrErase(next->shadowsocks, tag, BuildShadowsocksUsers(*shadowsocks));
-        } else if (const auto* anytls = std::get_if<PreparedAnyTlsUsers>(&users)) {
-            SetOrErase(next->anytls, tag, BuildKeyedUsers<AnyTlsUserMap, &PreparedAnyTlsUser::password_hash>(
-                *anytls, "AnyTLS", ProjectProfile<PreparedAnyTlsUser>));
-        } else if (const auto* hysteria = std::get_if<PreparedHysteriaUsers>(&users)) {
-            SetOrErase(next->hysteria, tag, BuildKeyedUsers<HysteriaUserMap, &PreparedHysteriaUser::credential_hash>(
-                *hysteria, "Hysteria", ProjectProfile<PreparedHysteriaUser>));
-        }
-        const auto protocol = UserProtocolOf(users);
-        if (!std::visit([](const auto& entries) {
-                return kHasKeyedInboundCredential<std::decay_t<decltype(entries)>>;
-            }, users)) continue;
-        auto& revisions = next->credential_revisions[static_cast<size_t>(protocol)];
         if (std::visit([](const auto& entries) { return entries.empty(); }, users)) {
-            EraseByTag(revisions, tag);
-        } else {
-            // Prepare operations are serialized by the control-plane gate.
-            static uint64_t next_revision = 1;
-            if (next_revision == std::numeric_limits<uint64_t>::max()) {
-                throw std::overflow_error("credential revision exhausted");
-            }
-            if (auto it = revisions.find(tag); it != revisions.end()) {
-                it->second = next_revision++;
-            } else {
-                revisions.emplace(std::string(tag), next_revision++);
-            }
+            VisitProtocol(editor, UserProtocolOf(users), [tag](auto& index) { index.Set(tag, {}); });
+        } else if (const auto* vmess = std::get_if<PreparedVmessUsers>(&users)) {
+            editor.vmess.Set(tag, BuildVmessUsers(*vmess));
+        } else if (const auto* vless = std::get_if<PreparedVlessUsers>(&users)) {
+            editor.vless.Set(tag, BuildKeyedUsers<VlessUserMap, &PreparedVlessUser::uuid_bytes>(
+                *vless, "VLESS", ProjectVless), NextCredentialRevision());
+        } else if (const auto* trojan = std::get_if<PreparedTrojanUsers>(&users)) {
+            editor.trojan.Set(tag, BuildKeyedUsers<TrojanUserMap, &PreparedTrojanUser::password_hash>(
+                *trojan, "Trojan", ProjectProfile<PreparedTrojanUser>), NextCredentialRevision());
+        } else if (const auto* shadowsocks = std::get_if<PreparedShadowsocksUsers>(&users)) {
+            editor.shadowsocks.Set(tag, BuildShadowsocksUsers(*shadowsocks));
+        } else if (const auto* anytls = std::get_if<PreparedAnyTlsUsers>(&users)) {
+            editor.anytls.Set(tag, BuildKeyedUsers<AnyTlsUserMap, &PreparedAnyTlsUser::password_hash>(
+                *anytls, "AnyTLS", ProjectProfile<PreparedAnyTlsUser>), NextCredentialRevision());
+        } else if (const auto* hysteria = std::get_if<PreparedHysteriaUsers>(&users)) {
+            editor.hysteria.Set(tag, BuildKeyedUsers<HysteriaUserMap, &PreparedHysteriaUser::credential_hash>(
+                *hysteria, "Hysteria", ProjectProfile<PreparedHysteriaUser>), NextCredentialRevision());
         }
     }
     return next;
 }
 
-
 UserStore::PublishedSnapshot UserStore::PrepareClearUsers(
     UserProtocol protocol, std::string_view tag) {
-    auto next = std::make_shared<Snapshot>(*CaptureSnapshot());
-    switch (protocol) {
-        case UserProtocol::Vmess: EraseByTag(next->vmess, tag); break;
-        case UserProtocol::Vless: EraseByTag(next->vless, tag); break;
-        case UserProtocol::Trojan: EraseByTag(next->trojan, tag); break;
-        case UserProtocol::Shadowsocks: EraseByTag(next->shadowsocks, tag); break;
-        case UserProtocol::AnyTls: EraseByTag(next->anytls, tag); break;
-        case UserProtocol::Hysteria: EraseByTag(next->hysteria, tag); break;
-    }
-    EraseByTag(next->credential_revisions[static_cast<size_t>(protocol)], tag);
-    return next;
+    return PrepareUsers({}, UserRemoval{protocol, tag});
 }
 
 UserStore::VmessUsersView UserStore::VmessUsers(std::string_view tag) {
     const auto& view = LocalView();
     if (!view || !view->snapshot) return {};
-    auto it = view->snapshot->vmess.find(tag);
-    return {it == view->snapshot->vmess.end()
-        ? nullptr : std::shared_ptr<const VmessUserMap>(view, it->second.get())};
+    const auto* entry = view->snapshot->vmess.Find(tag);
+    return {entry ? std::shared_ptr<const VmessUserMap>(view, entry->users.get()) : nullptr,
+            view->revision};
 }
 
 std::shared_ptr<const UserStore::VlessCredential>
@@ -370,12 +442,12 @@ UserStore::FindTrojanUser(std::string_view tag, std::string_view password_hash) 
     return FindKeyedUser<TrojanCredential>(&Snapshot::trojan, tag, password_hash);
 }
 
-UserStore::ShadowsocksUsersView UserStore::ShadowsocksUsers(std::string_view tag) {
-    const auto& view = LocalView();
+UserStore::ShadowsocksUsersView UserStore::ShadowsocksUsers(
+    std::string_view tag, const WorkerView* pinned) {
+    const auto& view = pinned ? *pinned : LocalView();
     if (!view || !view->snapshot) return {};
-    auto it = view->snapshot->shadowsocks.find(tag);
-    return {it == view->snapshot->shadowsocks.end()
-        ? nullptr : std::shared_ptr<const ShadowsocksUserList>(view, it->second.get())};
+    const auto* entry = view->snapshot->shadowsocks.Find(tag);
+    return {entry ? std::shared_ptr<const ShadowsocksUserList>(view, entry->users.get()) : nullptr};
 }
 
 size_t UserStore::ShadowsocksUsersView::IdentityGroupEnd(size_t begin) const noexcept {
@@ -414,14 +486,8 @@ UserStore::FindHysteriaUser(
 
 size_t UserStore::TotalUsers() {
     auto snapshot = CaptureSnapshot();
-    size_t total = 0;
-    snapshot->ForEachProtocolMap([&](const auto& tags) {
-        for (const auto& [tag, users] : tags) {
-            (void)tag;
-            total += users->size();
-        }
-    });
-    return total;
+    return snapshot->vmess.Size() + snapshot->vless.Size() + snapshot->trojan.Size() +
+           snapshot->shadowsocks.Size() + snapshot->anytls.Size() + snapshot->hysteria.Size();
 }
 
 }  // namespace app

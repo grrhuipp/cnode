@@ -271,6 +271,47 @@ TEST_F(LogFormat, DisabledDiagnosticsPreserveAccessFactsAndUnconditionalFatalErr
     EXPECT_TRUE(Contains(ReadLines(directory / "access.log"), "rejected despite"));
 }
 
+TEST_F(LogFormat, WorkerShardsDrainInProducerOrderAlongsideControlAccess) {
+    constexpr size_t worker_count = 4;
+    constexpr size_t records_per_worker = 192;
+    config.level = infra::LogLevel::NONE;
+    ASSERT_TRUE(::infra::Log::Init(config, worker_count));
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(worker_count);
+        for (size_t worker = 0; worker < worker_count; ++worker) {
+            workers.emplace_back([worker] {
+                const ::infra::Log::WorkerAccessScope access(worker);
+                for (size_t record = 0; record < records_per_worker; ++record)
+                    LOG_ACCESS(std::format("worker/{}/{}\nforged", worker, record));
+            });
+        }
+        LOG_ACCESS("control access");
+    }
+    ::infra::Log::Shutdown();
+    const auto access = ReadLines(directory / "access.log");
+    ASSERT_EQ(access.size(), worker_count * records_per_worker + 1);
+    std::array<size_t, worker_count> seen{};
+    size_t controls = 0;
+    for (const auto& line : access) {
+        if (line.ends_with(" control access")) {
+            ++controls;
+            continue;
+        }
+        bool expected = false;
+        for (size_t worker = 0; worker < worker_count; ++worker) {
+            if (!line.ends_with(std::format(" worker/{}/{}\\nforged", worker, seen[worker])))
+                continue;
+            ++seen[worker];
+            expected = true;
+            break;
+        }
+        ASSERT_TRUE(expected) << line;
+    }
+    EXPECT_EQ(controls, 1U);
+    for (const size_t count : seen) EXPECT_EQ(count, records_per_worker);
+}
+
 TEST_F(LogFormat, ErrorSinkFailureIsReportedWithoutLosingAccessRecords) {
     std::string error_text;
     {
@@ -291,8 +332,12 @@ TEST_F(LogFormat, AccessSinkFailureIsReportedWithoutLosingDiagnosticRecords) {
     {
         StreamCapture errors(STDERR_FILENO);
         config.access_path = "/dev/full";
-        if (!::infra::Log::Init(config)) throw std::runtime_error("logger initialization failed");
-        ::infra::Log::WriteAccess("unwritable access record");
+        if (!::infra::Log::Init(config, 1)) throw std::runtime_error("logger initialization failed");
+        std::thread worker([] {
+            const ::infra::Log::WorkerAccessScope access(0);
+            ::infra::Log::WriteAccess("unwritable access record");
+        });
+        worker.join();
         ::infra::Log::WriteSystem(infra::LogLevel::WARN, "healthy error channel");
         ::infra::Log::Shutdown();
         error_text = errors.Text();

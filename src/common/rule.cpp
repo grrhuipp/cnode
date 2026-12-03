@@ -13,30 +13,40 @@ namespace common {
 DetectRulePolicy::DetectRulePolicy() = default;
 DetectRulePolicy::~DetectRulePolicy() = default;
 
-void DetectRulePolicy::UpdateRule(std::string_view tag,
-                                  RuleListPtr new_rule_list) {
-    if (tag.empty()) return;
-    if (!new_rule_list || new_rule_list->empty()) {
-        if (const auto it = rules_.find(tag); it != rules_.end()) {
-            rules_.erase(it);
-        }
-        return;
+void DetectRulePolicy::Prepare(std::string_view tag, RuleListPtr rules) {
+    auto it = rules_.find(tag);
+    if (rules && rules->empty()) rules.reset();
+    if (it == rules_.end()) {
+        if (!rules) return;
+        it = rules_.try_emplace(std::string(tag)).first;
     }
-    auto [it, inserted] = rules_.try_emplace(std::string(tag), std::move(new_rule_list));
-    if (!inserted) {
-        it->second = std::move(new_rule_list);
-    }
+    replacement_ = &*it;
+    candidate_ = std::move(rules);
 }
 
-bool DetectRulePolicy::Blocked(const Context& ctx) {
+void DetectRulePolicy::Finish(bool commit) noexcept {
+    if (!replacement_) return;
+    if (commit) replacement_->second = std::move(candidate_);
+    if (!replacement_->second) rules_.erase(replacement_->first);
+    replacement_ = nullptr;
+    candidate_.reset();
+}
+
+void DetectRulePolicy::Remove(std::string_view tag) noexcept {
+    const auto it = rules_.find(tag);
+    if (it != rules_.end()) rules_.erase(it);
+}
+
+bool DetectRulePolicy::Blocked(const Context& ctx, bool use_candidate) {
     if (ctx.inbound.user_id <= 0 || rules_.empty()) {
         return false;
     }
     const auto rules_it = rules_.find(ctx.inbound.tag);
-    if (rules_it == rules_.end() || !rules_it->second || rules_it->second->empty()) {
-        return false;
-    }
-    const auto& rule_list = *rules_it->second;
+    if (rules_it == rules_.end()) return false;
+    const auto& rules = use_candidate && &*rules_it == replacement_
+        ? candidate_ : rules_it->second;
+    if (!rules) return false;
+    const auto& rule_list = *rules;
 
     auto matches_host_port = [&](std::string_view host, uint16_t port) {
         if (host.empty()) {

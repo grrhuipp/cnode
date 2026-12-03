@@ -2,8 +2,14 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
+#include <cstdlib>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <stdexcept>
 #include <system_error>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 
 namespace cnode::e2e::quic {
 namespace {
@@ -12,6 +18,65 @@ void Exchange(Peer& peer, int64_t stream, std::string_view bytes, std::string& e
     expected += bytes;
     peer.Send(stream, bytes);
     peer.WaitPayload(stream, expected);
+}
+
+TEST(QuicWorkerAffinity, EstablishedStreamSurvivesNatPortRebinding) {
+    TempDir root;
+    Targets target([](Socket& socket) {
+        for (;;) {
+            const auto bytes = socket.Read(65536, 5s);
+            if (bytes.empty()) return;
+            socket.Write(bytes);
+        }
+    });
+    auto reservation = Socket::ReserveUdp();
+    const auto port = reservation.Port();
+    Configure(root.Path(), HysteriaInbound(port),
+        {{"protocol", "freedom"}, {"settings", Json::object()}}, 4);
+    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    server.WaitForServerStart();
+
+    Peer peer(port);
+    const auto stream = peer.Open("127.0.0.1:" + std::to_string(target.Port()));
+    std::string expected;
+    Exchange(peer, stream, "before-rebind", expected);
+    const auto original_port = peer.PathPort();
+    ASSERT_NE(peer.SwitchPath(peer.AddPath()), original_port);
+    peer.BlockPath(0);
+    Exchange(peer, stream, "-after-rebind", expected);
+    peer.Send(stream, {}, true);
+    peer.WaitClosed(stream, 3s);
+    EXPECT_EQ(server.Stop(), 0);
+    target.Join();
+}
+
+TEST(QuicWorkerAffinityDeathTest, FilterAttachmentFailureDoesNotPublishListener) {
+    TempDir root;
+    auto reservation = Socket::ReserveUdp();
+    Configure(root.Path(), HysteriaInbound(reservation.Port()),
+        {{"protocol", "freedom"}, {"settings", Json::object()}}, 2);
+    const auto start = [&] {
+        // Only refuse the QUIC routing filter. The real process still opens
+        // and binds its sockets, so this checks its readiness boundary.
+        sock_filter instructions[]{
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_setsockopt, 0, 3),
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[2])),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SO_ATTACH_REUSEPORT_CBPF, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        sock_fprog filter{.len = std::size(instructions), .filter = instructions};
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) != 0) std::_Exit(2);
+        Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+        if (server.Wait(5s) != EXIT_FAILURE) std::_Exit(3);
+        const auto output = ReadFile(server.LogPath());
+        std::_Exit(output.find("static inbound startup failed tag=fin-in") != std::string::npos &&
+                   output.find("stage=udp-listen") != std::string::npos &&
+                   output.find("server started workers=") == std::string::npos ? 0 : 4);
+    };
+    EXPECT_EXIT(start(), ::testing::ExitedWithCode(0), "");
 }
 
 enum class Retirement { ClientReset, InputBackpressure };

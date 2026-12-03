@@ -66,37 +66,32 @@ void UdpAssociationReclaimer::ReserveRow() {
 }
 
 void UdpAssociationReclaimer::Register(
-    UdpAssociationHook& hook, UdpIngress& owner, UdpSocketState& socket,
-    const ClientSessionKey& client_key, std::chrono::seconds idle_timeout,
-    TimePoint deadline) noexcept {
+    UdpReclaimHook& hook, TimePoint deadline, UdpReclaimHook::Reclaim reclaim) noexcept {
     if (stopped_) {
-        common::FailRuntime("udp-maintenance", "association registered after reclaimer stop");
+        common::FailRuntime("udp-maintenance", "row registered after reclaimer stop");
     }
-    if (hook.owner) {
-        common::FailRuntime("udp-maintenance", "association hook registered twice");
+    if (hook.reclaim) {
+        common::FailRuntime("udp-maintenance", "reclaimer hook registered twice");
     }
     if (heap_.size() == heap_.capacity()) {
-        common::FailRuntime("udp-maintenance", "association registered without reserved capacity");
+        common::FailRuntime("udp-maintenance", "row registered without reserved capacity");
     }
-    hook.owner = &owner;
-    hook.socket = &socket;
-    hook.client_key = &client_key;
-    hook.idle_timeout = idle_timeout;
+    hook.reclaim = reclaim;
     hook.deadline = deadline;
     heap_.push_back(&hook);
     SiftUp(heap_.size() - 1);
     Schedule();
 }
 
-void UdpAssociationReclaimer::Rearm(UdpAssociationHook& hook, TimePoint deadline) noexcept {
-    if (!hook.owner) return;
+void UdpAssociationReclaimer::Rearm(UdpReclaimHook& hook, TimePoint deadline) noexcept {
+    if (!hook.reclaim) return;
     hook.deadline = deadline;
     Repair(hook.heap_index);
     Schedule();
 }
 
-void UdpAssociationReclaimer::Unregister(UdpAssociationHook& hook) noexcept {
-    if (!hook.owner) return;
+void UdpAssociationReclaimer::Unregister(UdpReclaimHook& hook) noexcept {
+    if (!hook.reclaim) return;
     const auto index = hook.heap_index;
     auto* last = heap_.back();
     heap_.pop_back();
@@ -109,6 +104,8 @@ void UdpAssociationReclaimer::Unregister(UdpAssociationHook& hook) noexcept {
         scheduler_.Cancel(*this);
         // Idle Workers release the index storage.
         decltype(heap_){}.swap(heap_);
+    } else {
+        Schedule();
     }
 }
 
@@ -123,11 +120,11 @@ void UdpAssociationReclaimer::OnTimeout() noexcept {
     const auto now = std::chrono::steady_clock::now();
     running_batch_ = true;
     // Re-read the head each time: reclaiming may synchronously unlink other rows.
-    // The owner either unlinks the row or re-arms it no earlier than `now`.
+    // The callback either unlinks its row or re-arms it no earlier than `now`.
     for (std::size_t checks = 0;
          checks < kMaxChecks && !heap_.empty() && heap_.front()->deadline < now; ++checks) {
         auto& row = *heap_.front();
-        row.owner->ReclaimAssociation(row, now);
+        row.reclaim(row, now);
     }
     running_batch_ = false;
     Schedule();
@@ -157,7 +154,7 @@ void UdpAssociationReclaimer::Schedule() noexcept {
     }
 }
 
-void UdpAssociationReclaimer::Place(std::size_t index, UdpAssociationHook* hook) noexcept {
+void UdpAssociationReclaimer::Place(std::size_t index, UdpReclaimHook* hook) noexcept {
     heap_[index] = hook;
     hook->heap_index = index;
 }
@@ -212,8 +209,9 @@ constexpr size_t kMaxQueuedUdpBytes = 512 * 1024;
 // meanwhile: one coordinator round trip.
 constexpr size_t kMaxPendingSessionClaims = 4096;
 constexpr size_t kMaxPendingClaimDatagrams = 32;
-// Sessions of other Workers this ingress forwards to.
-constexpr size_t kMaxRemoteRoutes = 64 * 1024;
+// A route is a cache of an ownership decision, not an idle timer. Traffic to
+// an already retired owner cannot extend the lease by keeping the cache hot.
+constexpr auto kRemoteRouteLease = std::chrono::seconds(30);
 
 // Names a replay-protected session process-wide: the listener (its prepared
 // configuration and bound endpoint, the same on every Worker) and the
@@ -502,8 +500,16 @@ std::optional<UdpIngress::PendingUdpReply> UdpIngress::BeginReplySend(
 
 void UdpIngress::Link(UdpClientSession& row, SocketState& socket,
                       const ClientSessionKey& client_key, std::chrono::seconds idle_timeout) noexcept {
-    reclaimer_.Register(row.reclaim_hook, *this, socket, client_key, idle_timeout,
-                        UdpAssociationExpiry(row.reclaim_hook.last_active, idle_timeout));
+    auto& hook = row.reclaim_hook;
+    hook.owner = this;
+    hook.socket = &socket;
+    hook.client_key = &client_key;
+    hook.idle_timeout = idle_timeout;
+    reclaimer_.Register(hook, UdpAssociationExpiry(hook.last_active, idle_timeout),
+        [](UdpReclaimHook& entry, UdpReclaimHook::TimePoint now) noexcept {
+            auto& association = static_cast<UdpAssociationHook&>(entry);
+            association.owner->ReclaimAssociation(association, now);
+        });
     row.link->association_hook_ = &row.reclaim_hook;
 }
 
@@ -527,6 +533,7 @@ void UdpIngress::Unlink(UdpClientSession& row) noexcept {
         }
     }
     reclaimer_.Unregister(row.reclaim_hook);
+    row.reclaim_hook = {};
     if (row.link) row.link->association_hook_ = nullptr;
 }
 
@@ -605,6 +612,39 @@ bool UdpIngress::ReplaceHandler(
     }
     proxy_ = std::move(proxy);
     return true;
+}
+
+bool UdpIngress::StageHandler(std::unique_ptr<::proxy::Inbound> proxy,
+                              const BuildRequest& configuration) noexcept {
+    if (!proxy || previous_proxy_) return false;
+    staged_proxy_ = std::move(proxy);
+    staged_configuration_ = &configuration;
+    return true;
+}
+
+void UdpIngress::FinishHandler(bool commit, const DatagramSessionEnvironment& previous) noexcept {
+    if (!staged_proxy_) return;
+    staged_configuration_ = nullptr;
+    if (commit) {
+        previous_proxy_ = std::move(proxy_);
+        previous_environment_ = previous;
+        proxy_ = std::move(staged_proxy_);
+    } else {
+        staged_proxy_.reset();
+    }
+}
+
+void UdpIngress::ReleasePreviousHandler() noexcept {
+    previous_proxy_.reset();
+    previous_environment_ = {};
+}
+
+proxy::Inbound& UdpIngress::HandlerFor(const UdpDatagramContext& datagram) noexcept {
+    if (staged_proxy_ && datagram.environment.prepared.get() == staged_configuration_)
+        return *staged_proxy_;
+    if (previous_proxy_ && datagram.environment.prepared == previous_environment_.prepared)
+        return *previous_proxy_;
+    return *proxy_;
 }
 
 void UdpIngress::RequestStop() noexcept {
@@ -759,20 +799,47 @@ void UdpIngress::ProcessDatagram(const UdpDatagramContext& datagram) {
             tag_);
         return;
     }
+    const auto* old_environment = datagram.previous_environment;
+    auto* old_proxy = proxy_.get();
+    if (!old_environment && previous_proxy_) {
+        old_environment = &previous_environment_;
+        old_proxy = previous_proxy_.get();
+    }
+    if (old_environment && old_environment->prepared != datagram.environment.prepared) {
+        const UdpDatagramContext previous{
+            .socket = datagram.socket, .client_endpoint = datagram.client_endpoint,
+            .payload = datagram.payload,
+            .receiver = &old_environment->handler->ReceiverSettings(),
+            .io_context = datagram.io_context, .worker_id = datagram.worker_id,
+            .environment = *old_environment, .allow_new_sessions = false,
+            .retiring_users = datagram.retiring_users,
+        };
+        if (ProcessDatagramWith(previous, *old_proxy)) return;
+    }
+    (void)ProcessDatagramWith(datagram, HandlerFor(datagram));
+}
+
+bool UdpIngress::ProcessDatagramWith(const UdpDatagramContext& datagram, proxy::Inbound& decoder) {
+    const std::string_view tag = datagram.receiver->inbound_tag.empty()
+        ? std::string_view(tag_) : std::string_view(datagram.receiver->inbound_tag);
 
     auto& socket = *datagram.socket;
     const auto now = std::chrono::steady_clock::now();
 
-    auto decoded = proxy_->Process(proxy::InboundDatagramRequest{
-        .tag = tag_,
+    auto decoded = decoder.Process(proxy::InboundDatagramRequest{
+        .tag = tag,
         .payload = datagram.payload,
         .associations = &socket.associations,
         .configuration = datagram.environment.prepared
             ? datagram.environment.prepared->settings.get() : nullptr,
         .worker_id = datagram.worker_id,
         .client_endpoint = datagram.client_endpoint,
+        .pinned_users = datagram.allow_new_sessions ? nullptr : datagram.retiring_users,
     });
     if (!decoded) {
+        const bool rejected_association =
+            decoded.error() == common::ErrorCode::PROTOCOL_ASSOCIATION_REJECTED;
+        if (!datagram.allow_new_sessions && !rejected_association) return false;
         if (decoded.error() == common::ErrorCode::PROTOCOL_AUTH_FAILED &&
             (::infra::Log::ShouldLog(::infra::LogLevel::WARN) ||
              ::infra::Log::IsInitialized())) {
@@ -782,7 +849,7 @@ void UdpIngress::ProcessDatagram(const UdpDatagramContext& datagram) {
                 common::NormalizeAddress(datagram.client_endpoint.address());
             common::Context rejected;
             rejected.worker_id = datagram.worker_id;
-            rejected.inbound.tag = tag_;
+            rejected.inbound.tag = tag;
             rejected.inbound.source_addr = normalized_client_addr;
             rejected.inbound.source_ip = common::AddressText(normalized_client_addr).View();
             rejected.inbound.source_port = datagram.client_endpoint.port();
@@ -790,11 +857,12 @@ void UdpIngress::ProcessDatagram(const UdpDatagramContext& datagram) {
                 rejected, "datagram authentication or validation failed");
         }
         (void)proxy::RejectInbound(datagram.environment.admission->stats, nullptr, decoded.error());
-        return;
+        // A rejected authenticated association cannot be retried as a new one.
+        return rejected_association;
     }
     if (decoded->association_policy && decoded->session_id && decoded->packet_id) {
         const auto& prepared = datagram.environment.prepared;
-        if (!prepared || !prepared->settings) return;
+        if (!prepared || !prepared->settings) return false;
         if (decoded->committed_association) {
             const ClientSessionKey key{decoded->session_owner, decoded->session_id, {},
                                        prepared->settings.get()};
@@ -809,18 +877,32 @@ void UdpIngress::ProcessDatagram(const UdpDatagramContext& datagram) {
                     }
                 }
             }
-            return;
+            return true;
         }
-        if (!decoded->user) return;
+        if (!decoded->user) return false;
         const UdpHandoffIdentity identity{
             &socket,
             ClientSessionKey{decoded->session_owner, decoded->session_id, {},
                              prepared->settings.get()}};
-        if (relay_ && RouteSessionDatagram(datagram, identity, *decoded)) return;
+        if (relay_ && RouteSessionDatagram(datagram, identity, *decoded)) return true;
+        if (!datagram.allow_new_sessions) {
+            const auto* record = handoff_directory_.Find(identity);
+            const auto known = record ? record->session.lock() : nullptr;
+            if (!known || known->Closed()) return false;
+        }
         DeliverSessionDatagram(datagram, identity, std::move(*decoded), now);
-        return;
+        return true;
+    }
+    if (!datagram.allow_new_sessions) {
+        const ClientSessionKey key{
+            decoded->session_owner, decoded->session_id, datagram.client_endpoint,
+            datagram.environment.prepared ? datagram.environment.prepared->settings.get() : nullptr};
+        const auto existing = socket.sessions.find(key);
+        if (existing == socket.sessions.end() || !existing->second.link ||
+            ShouldReclaim(existing->second, now, existing->second.reclaim_hook.idle_timeout)) return false;
     }
     ProcessDecoded(datagram, std::move(*decoded), now);
+    return true;
 }
 
 void UdpIngress::DeliverSessionDatagram(const UdpDatagramContext& datagram,
@@ -888,7 +970,8 @@ bool UdpIngress::RouteSessionDatagram(const UdpDatagramContext& datagram,
             return false;
         }
     }
-    if (const auto route = remote_routes_.find(identity); route != remote_routes_.end()) {
+    const auto& routes = datagram.socket->remote_routes;
+    if (const auto route = routes.find(identity.client); route != routes.end()) {
         if (common::SetUdpTarget(decoded.payload, decoded.target)) {
             relay_->Forward(route->second.owner.worker, route->second.owner.token,
                             *decoded.packet_id, datagram.client_endpoint,
@@ -903,6 +986,7 @@ bool UdpIngress::RouteSessionDatagram(const UdpDatagramContext& datagram,
             .forwarded = std::move(decoded.forwarded), .source = relay_->Index()});
         return true;
     }
+    if (!datagram.allow_new_sessions) return false;
     StartSessionClaim(datagram, identity, decoded);
     return true;
 }
@@ -929,8 +1013,10 @@ void UdpIngress::StartSessionClaim(const UdpDatagramContext& datagram,
     auto& pending = *entry->second;
     // Other Workers may learn this token from the directory before the claim
     // returns here; their datagrams then join the queue above.
-    pending.token = relay_->ReserveToken(*this);
+    // If allocating the token fails, there is no in-flight claim to retire
+    // the pending row. Unlink it on the same rollback path.
     try {
+        pending.token = relay_->ReserveToken(*this);
         owned_tokens_.try_emplace(pending.token, OwnedToken{.pending = &pending, .session = {}});
         ++session_claims_;
         try {
@@ -945,9 +1031,11 @@ void UdpIngress::StartSessionClaim(const UdpDatagramContext& datagram,
             throw;
         }
     } catch (...) {
-        owned_tokens_.erase(pending.token);
-        common::MaybeShrinkHashContainer(owned_tokens_);
-        relay_->ReleaseToken(pending.token);
+        if (pending.token != 0) {
+            owned_tokens_.erase(pending.token);
+            common::MaybeShrinkHashContainer(owned_tokens_);
+            relay_->ReleaseToken(pending.token);
+        }
         pending_claims_.erase(entry);
         throw;
     }
@@ -998,7 +1086,8 @@ void UdpIngress::ResolveSessionClaim(const UdpHandoffIdentity& identity, Session
         // Nobody learned this token: the directory named another owner.
         release_token();
         token_guard.active = false;
-        AddRemoteRoute(identity, claim.owner);
+        relay_->AddRoute(*pending->socket, identity.client, *pending->environment.prepared,
+            claim.owner, std::chrono::steady_clock::now() + kRemoteRouteLease);
         while (!pending->datagrams.empty()) {
             auto datagram = std::move(pending->datagrams.front());
             pending->datagrams.pop_front();
@@ -1106,51 +1195,6 @@ void UdpIngress::ReceiveRelayedDatagram(uint32_t from, uint64_t token, uint64_t 
     }
 }
 
-void UdpIngress::AddRemoteRoute(const UdpHandoffIdentity& identity, SessionOwner owner) {
-    if (const auto existing = remote_routes_.find(identity); existing != remote_routes_.end()) {
-        const std::pair<uint32_t, uint64_t> old_key{
-            existing->second.owner.worker, existing->second.owner.token};
-        remote_route_keys_.erase(old_key);
-        relay_->RemoveRoute(old_key.first, old_key.second);
-        remote_routes_.erase(existing);
-    }
-    // Without room the datagrams of this session each claim again.
-    if (remote_routes_.size() >= kMaxRemoteRoutes) return;
-    const std::pair<uint32_t, uint64_t> key{owner.worker, owner.token};
-    relay_->AddRoute(owner.worker, owner.token, *this);
-    try {
-        remote_route_keys_.try_emplace(key, identity);
-        remote_routes_.try_emplace(identity, RemoteRoute{owner});
-    } catch (...) {
-        remote_route_keys_.erase(key);
-        relay_->RemoveRoute(owner.worker, owner.token);
-        throw;
-    }
-}
-
-void UdpIngress::ForgetRemoteRoute(uint32_t owner, uint64_t token) noexcept {
-    const auto found = remote_route_keys_.find({owner, token});
-    if (found == remote_route_keys_.end()) return;
-    remote_routes_.erase(found->second);
-    remote_route_keys_.erase(found);
-    common::MaybeShrinkHashContainer(remote_routes_);
-    common::MaybeShrinkHashContainer(remote_route_keys_);
-}
-
-void UdpIngress::EraseRemoteRoutes(const SocketState& socket) noexcept {
-    for (auto route = remote_routes_.begin(); route != remote_routes_.end();) {
-        if (route->first.socket != &socket) {
-            ++route;
-            continue;
-        }
-        const std::pair<uint32_t, uint64_t> key{route->second.owner.worker,
-                                                route->second.owner.token};
-        remote_route_keys_.erase(key);
-        if (relay_) relay_->RemoveRoute(key.first, key.second);
-        route = remote_routes_.erase(route);
-    }
-}
-
 void UdpIngress::ReleaseOwnedSession(ClientSession& session) noexcept {
     const uint64_t token = std::exchange(session.relay_token_, 0);
     session.ownership_.Release();
@@ -1211,6 +1255,7 @@ void UdpIngress::ProcessDecoded(const UdpDatagramContext& datagram,
     });
 
     if (need_new_session) {
+        if (!datagram.allow_new_sessions) return;
         if (!decoded->user) {
             LOG_NET_DEBUG(
                 "UDP datagram rejected worker={} client={} > missing authenticated user",
@@ -1218,7 +1263,7 @@ void UdpIngress::ProcessDecoded(const UdpDatagramContext& datagram,
                 client_key_log());
             return;
         }
-        auto response = proxy_->CreateDatagramResponse(*decoded);
+        auto response = HandlerFor(datagram).CreateDatagramResponse(*decoded);
         if (!response || !*response) {
             LOG_NET_DEBUG("UDP response preparation failed worker={} client={}",
                           datagram.worker_id, client_key_log());
@@ -1256,6 +1301,7 @@ void UdpIngress::ProcessDecoded(const UdpDatagramContext& datagram,
         }
         client_session->request_.emplace(datagram.receiver->dispatch_policy);
         auto& request = *client_session->request_;
+        request.inbound = datagram.environment.handler;
         auto& ctx = request.context;
         ctx.conn_id = common::NewID(datagram.worker_id);
         ctx.worker_id = datagram.worker_id;
@@ -1546,13 +1592,15 @@ void UdpIngress::CloseSocket(SocketState& socket) noexcept {
     if (found == sockets_.end()) return;
     auto pin = std::move(found->second);
     sockets_.erase(found);
+    while (!socket.remote_routes.empty()) {
+        relay_->RemoveRoute(socket.remote_routes.begin()->second);
+    }
     socket.owner = nullptr;
     ClearReplyQueue(socket);
     IoErrorCode ec;
     socket.socket->cancel(ec);
     socket.socket->close(ec);
     CleanupClientSessions(socket);
-    EraseRemoteRoutes(socket);
     CloseMatchingJobs([&socket](const ClientSession& job) noexcept {
         return job.reply_.socket.get() == &socket;
     });

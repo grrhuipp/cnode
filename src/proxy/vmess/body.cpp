@@ -1345,7 +1345,7 @@ FindByAuthIDForTag(
     };
 
     auto view = app::UserStore::VmessUsers(tag);
-    const uint64_t revision = app::UserStore::WorkerViewRevision();
+    const uint64_t revision = view.revision;
     auto& tls_hot_cache = ThreadHotCache();
     if (revision == 0 || tls_hot_cache.view_revision != revision) {
         tls_hot_cache.Clear();

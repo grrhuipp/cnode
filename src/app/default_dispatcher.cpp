@@ -1,4 +1,5 @@
 #include "app/default_dispatcher.hpp"
+#include "app/prepared_inbound.hpp"
 #include "app/udp_flow_dispatcher.hpp"
 #include "app/relay.hpp"
 
@@ -608,15 +609,18 @@ DefaultDispatcher::RouteResult DefaultDispatcher::FinishRoute(
     } else {
         LOG_CONN_DEBUG(ctx, "selected route target={}", ctx.outbound.target);
     }
+    // Rules and the outbound registry consume one observation of the gate.
+    const bool committed = publication_ && publication_->Committed();
 
-    if (request_policy_.Blocked(ctx)) {
+    if (request_policy_.Blocked(ctx, committed)) {
         return RouteResult{
             .handler = {},
             .error = common::ErrorCode::BLOCKED,
         };
     }
 
-    auto handler = outbound_handlers_.GetHandler(selection.outbound_tag);
+    auto handler = outbound_handlers_.GetHandler(
+        selection.outbound_tag, committed, ctx.inbound.tag);
     if (!handler) {
         return RouteResult{
             .handler = {},

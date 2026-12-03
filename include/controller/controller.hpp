@@ -20,6 +20,7 @@
 
 namespace app {
 
+class TcpProbeListeners;
 class Worker;
 
 }  // namespace app
@@ -38,7 +39,8 @@ namespace controller {
 class Controller {
 public:
     Controller(net::io_context& io_context,
-               const std::vector<std::unique_ptr<app::Worker>>& workers);
+               const std::vector<std::unique_ptr<app::Worker>>& workers,
+               app::TcpProbeListeners& tcp_probes);
     ~Controller();
 
     Controller(const Controller&) = delete;

@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <array>
+#include <cassert>
 #include <charconv>
 #include <atomic>
 #include <chrono>
@@ -104,6 +105,7 @@ struct DailyLogSpec {
 // The writer drains continuously. Keep a bounded burst window without paying
 // for 65K preallocated LogRecord slots throughout the process lifetime.
 constexpr size_t kAsyncLogQueueCapacity = 8 * 1024;
+constexpr size_t kWorkerAccessCapacity = 512;
 constexpr size_t kWriterBatchSize = 64;
 // Retry delay after a daily rotation fails to open the new files; the old
 // files stay active until a retry succeeds.
@@ -882,6 +884,93 @@ void WriteStderrFallback(LogLevel level, std::string_view msg) {
     g_console.Enqueue(FormatConsoleRecord(NowMicros(), level, msg), true);
 }
 
+class WorkerAccessLog {
+public:
+    void Enqueue(std::string& message, moodycamel::LightweightSemaphore& wakeup) noexcept {
+        const size_t tail = producer_.next;
+        if ((tail - producer_.cached_head) / kIndexStep == kWorkerAccessCapacity)
+            producer_.cached_head = consumer_.head.load(std::memory_order_acquire);
+        if ((tail - producer_.cached_head) / kIndexStep == kWorkerAccessCapacity) {
+            producer_.dropped.store(
+                producer_.dropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        } else {
+            auto& slot = Slot(tail);
+            slot.timestamp_us = NowMicros();
+            slot.message.swap(message);
+            producer_.next = tail + kIndexStep;
+        }
+        // Publish the new tail (or a drop) and consume the doorbell in one
+        // shard-local operation. Only the first producer operation after
+        // arming signals the shared writer.
+        if (producer_.tail.exchange(producer_.next, std::memory_order_release) & kWakeWriter)
+            wakeup.signal();
+    }
+
+    size_t DequeueBatch(std::span<LogRecord> batch) noexcept {
+        const size_t head = consumer_.head.load(std::memory_order_relaxed);
+        const size_t tail = producer_.tail.load(std::memory_order_acquire) & ~kWakeWriter;
+        const size_t count = std::min((tail - head) / kIndexStep, batch.size());
+        for (size_t i = 0; i < count; ++i) {
+            auto& slot = Slot(head + i * kIndexStep);
+            auto& record = batch[i];
+            record.channel = LogChannel::Access;
+            record.timestamp_us = slot.timestamp_us;
+            record.message.swap(slot.message);
+        }
+        // Return the slots together, before formatting or writing the batch.
+        if (count != 0)
+            consumer_.head.store(head + count * kIndexStep, std::memory_order_release);
+        return count;
+    }
+
+    bool ArmWhenEmpty() noexcept {
+        const size_t head = consumer_.head.load(std::memory_order_relaxed);
+        const size_t tail = producer_.tail.load(std::memory_order_acquire);
+        if ((tail & ~kWakeWriter) != head) return false;
+        if (tail & kWakeWriter) return true;
+        // A racing publish is either visible in the same RMW that arms the
+        // shard, or observes the arm and wakes the writer. Neither can miss it.
+        return (producer_.tail.fetch_or(kWakeWriter, std::memory_order_acquire) &
+                ~kWakeWriter) == head;
+    }
+
+    uint64_t TakeDrops() noexcept {
+        const auto dropped = producer_.dropped.load(std::memory_order_relaxed);
+        return dropped - std::exchange(consumer_.reported_drops, dropped);
+    }
+
+private:
+    // The low bit is the writer's doorbell, not part of the index. Unsigned
+    // subtraction remains valid at wraparound because the ring is bounded.
+    static constexpr size_t kWakeWriter = 1;
+    static constexpr size_t kIndexStep = 2;
+    static_assert(std::atomic<size_t>::is_always_lock_free);
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
+    static_assert((kWorkerAccessCapacity & (kWorkerAccessCapacity - 1)) == 0);
+
+    struct alignas(64) ProducerSide {
+        std::atomic<size_t> tail{0};
+        std::atomic<uint64_t> dropped{0};
+        size_t next = 0;
+        size_t cached_head = 0;
+    } producer_;
+    struct alignas(64) ConsumerSide {
+        std::atomic<size_t> head{0};
+        uint64_t reported_drops = 0;
+    } consumer_;
+
+    struct AccessRecord {
+        int64_t timestamp_us{0};
+        std::string message;
+    };
+    AccessRecord& Slot(size_t index) noexcept {
+        return slots_[(index / kIndexStep) & (kWorkerAccessCapacity - 1)];
+    }
+    std::array<AccessRecord, kWorkerAccessCapacity> slots_;
+};
+
+thread_local WorkerAccessLog* worker_access_log = nullptr;
+
 class AsyncLogBackend {
 public:
     AsyncLogBackend() : queue_(0) {}
@@ -898,7 +987,8 @@ public:
                              const std::filesystem::path& access_path,
                              uint16_t max_days,
                              bool rotate_daily,
-                             bool gzip_enabled) {
+                             bool gzip_enabled,
+                             size_t worker_count) {
         Stop();
 
         log_dir_ = log_dir;
@@ -941,6 +1031,7 @@ public:
             CleanupManagedFiles();
         }
 
+        worker_access_logs_ = std::vector<WorkerAccessLog>(worker_count);
         running_.store(true, std::memory_order_release);
         try {
             writer_ = std::thread([this] { Run(); });
@@ -966,11 +1057,20 @@ public:
         if (writer_.joinable()) {
             writer_.join();
         }
-        std::array<LogRecord, kWriterBatchSize> batch;
-        DrainAvailable(batch);
-        ReportDrops();
-        FlushFiles();
+        // The owner has joined all Workers; the file writer drained both
+        // backends before it exited, and no shard remains bound to a thread.
+        worker_access_logs_ = std::vector<WorkerAccessLog>{};
         CloseFiles();
+    }
+
+    [[nodiscard]] WorkerAccessLog* WorkerShard(size_t worker_id) noexcept {
+        if (worker_access_logs_.empty()) return nullptr;
+        assert(worker_id < worker_access_logs_.size());
+        return &worker_access_logs_[worker_id];
+    }
+
+    void EnqueueWorkerAccess(WorkerAccessLog& shard, std::string& message) noexcept {
+        shard.Enqueue(message, writer_wakeup_);
     }
 
     void Enqueue(LogRecord record) {
@@ -1043,24 +1143,27 @@ private:
         return true;
     }
 
-    // Each successful enqueue, flush request, and shutdown posts one semaphore
-    // count after publishing its state; the writer consumes every pending count
-    // per wakeup and then drains the queue, so no posted record is left behind.
     void Run() {
+        constexpr auto max_wakeups =
+            std::numeric_limits<moodycamel::LightweightSemaphore::ssize_t>::max();
         std::array<LogRecord, kWriterBatchSize> batch;
+        bool flush = false;
         while (running_.load(std::memory_order_acquire)) {
-            writer_wakeup_.waitMany(
-                std::numeric_limits<moodycamel::LightweightSemaphore::ssize_t>::max(),
-                IdleWaitMicros());
+            // Clear older notifications before polling; a control record or
+            // flush request racing with the poll leaves a fresh notification.
+            writer_wakeup_.tryWaitMany(max_wakeups);
+            flush |= flush_requested_.exchange(false, std::memory_order_acq_rel);
             MaybeRotate();
-            DrainAvailable(batch);
+            const bool work = DrainBatch(batch);
+            const bool idle = !work && ArmWorkerShards();
             ReportDrops();
-            if (flush_requested_.exchange(false, std::memory_order_acq_rel)) {
-                FlushFiles();
-            }
+            if (work) continue;
+            if (std::exchange(flush, false)) FlushFiles();
+            if (idle && running_.load(std::memory_order_acquire))
+                writer_wakeup_.waitMany(max_wakeups, IdleWaitMicros());
         }
 
-        DrainAvailable(batch);
+        while (DrainBatch(batch)) {}
         ReportDrops();
         FlushFiles();
     }
@@ -1200,15 +1303,40 @@ private:
         }
     }
 
-    void DrainAvailable(std::span<LogRecord> batch) {
-        size_t count = 0;
-        while ((count = queue_.try_dequeue_bulk(batch.begin(), batch.size())) > 0) {
-            pending_.fetch_sub(count, std::memory_order_acq_rel);
-            for (auto& record : batch.first(count)) {
-                WriteRecord(record);
-                record = LogRecord{};
-            }
+    void WriteBatch(std::span<LogRecord> batch) {
+        for (auto& record : batch) {
+            WriteRecord(record);
+            record = LogRecord{};
         }
+    }
+
+    bool DrainBatch(std::span<LogRecord> batch) {
+        const size_t control = queue_.try_dequeue_bulk(batch.begin(), batch.size());
+        if (control != 0) {
+            pending_.fetch_sub(control, std::memory_order_acq_rel);
+            WriteBatch(batch.first(control));
+        }
+        bool work = control != 0;
+        for (auto& shard : worker_access_logs_) {
+            const size_t count = shard.DequeueBatch(batch);
+            if (count != 0) {
+                WriteBatch(batch.first(count));
+                work = true;
+            }
+            pending_drops_ += shard.TakeDrops();
+        }
+        return work;
+    }
+
+    bool ArmWorkerShards() {
+        bool idle = true;
+        for (auto& shard : worker_access_logs_) {
+            idle &= shard.ArmWhenEmpty();
+            // Recheck after arming: even a producer that dropped a record
+            // against a stale head cannot strand its drop count while idle.
+            pending_drops_ += shard.TakeDrops();
+        }
+        return idle;
     }
 
     void SinkFailure(LogTarget& target, std::string_view operation) {
@@ -1297,10 +1425,11 @@ private:
     }
 
     void ReportDrops() {
-        pending_drops_ += dropped_.exchange(0, std::memory_order_acq_rel);
+        if (dropped_.load(std::memory_order_relaxed) != 0)
+            pending_drops_ += dropped_.exchange(0, std::memory_order_acq_rel);
+        if (pending_drops_ == 0) return;
         const auto now = std::chrono::steady_clock::now();
-        if (pending_drops_ == 0 ||
-            (running_.load(std::memory_order_acquire) && now < next_drop_report_)) return;
+        if (running_.load(std::memory_order_acquire) && now < next_drop_report_) return;
         next_drop_report_ = now + 1s;
         WriteBackendLine(LogLevel::WARN, std::format(
             "log queue dropped {} records", std::exchange(pending_drops_, 0)));
@@ -1345,6 +1474,7 @@ private:
     }
 
     moodycamel::ConcurrentQueue<LogRecord> queue_;
+    std::vector<WorkerAccessLog> worker_access_logs_;
     moodycamel::LightweightSemaphore writer_wakeup_{0, 0};
     std::atomic_bool accepting_{false};
     std::atomic_bool running_{false};
@@ -1390,7 +1520,7 @@ std::optional<LogLevel> ParseLogLevel(std::string_view name) noexcept {
     return std::nullopt;
 }
 
-bool Log::Init(const LogConfig& config) {
+bool Log::Init(const LogConfig& config, std::size_t worker_count) {
     if (initialized_.load(std::memory_order_acquire)) return true;
 
     min_level_.store(config.level, std::memory_order_release);
@@ -1399,7 +1529,7 @@ bool Log::Init(const LogConfig& config) {
         g_console.Start();
         if (!g_async_log_backend.Start(
                 config.log_dir, config.error_path, config.access_path, config.max_days,
-                config.rotate_daily, config.gzip)) {
+                config.rotate_daily, config.gzip, worker_count)) {
             WriteConsole(LogLevel::ERROR,
                          "Failed to initialize logging > cannot open access/error log files");
             g_console.Stop();
@@ -1433,6 +1563,15 @@ void Log::Shutdown() {
     initialized_.store(false, std::memory_order_release);
     g_async_log_backend.Stop();
     g_console.Stop();
+}
+
+Log::WorkerAccessScope::WorkerAccessScope(std::size_t worker_id) noexcept {
+    assert(worker_access_log == nullptr);
+    worker_access_log = g_async_log_backend.WorkerShard(worker_id);
+}
+
+Log::WorkerAccessScope::~WorkerAccessScope() {
+    worker_access_log = nullptr;
 }
 
 void Log::Flush() {
@@ -1526,6 +1665,10 @@ void Log::WriteConnection(LogLevel level,
 }
 
 void Log::WriteAccess(std::string message) {
+    if (auto* shard = worker_access_log) {
+        g_async_log_backend.EnqueueWorkerAccess(*shard, message);
+        return;
+    }
     if (!initialized_.load(std::memory_order_acquire)) return;
     g_async_log_backend.Enqueue(LogRecord{
         .channel = LogChannel::Access,

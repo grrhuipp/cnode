@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -57,7 +58,17 @@ struct PanelLogContext {
 // Failed file channels recover on later records with 1–30s bounded backoff.
 class Log {
 public:
-    [[nodiscard]] static bool Init(const LogConfig& config);
+    [[nodiscard]] static bool Init(const LogConfig& config, std::size_t worker_count = 0);
+
+    // Bind one producer per Worker shard for the duration of its event loop.
+    // Start after Init and leave (then join the Worker) before Shutdown.
+    class WorkerAccessScope final {
+    public:
+        explicit WorkerAccessScope(std::size_t worker_id) noexcept;
+        ~WorkerAccessScope();
+        WorkerAccessScope(const WorkerAccessScope&) = delete;
+        WorkerAccessScope& operator=(const WorkerAccessScope&) = delete;
+    };
 
     [[nodiscard]] static std::filesystem::path ResolveTargetPath(
         const std::filesystem::path& log_dir,

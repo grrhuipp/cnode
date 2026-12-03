@@ -149,17 +149,21 @@ TEST_F(HandlerRegistryTest, InvalidLinkNeverEntersProtocolPreparation) {
 
 TEST_F(HandlerRegistryTest, RejectedReplacementPreservesPublishedHandler) {
     auto first = registry.GetHandler("direct");
-    PreparedOutboundConfig missing_creator;
-    missing_creator.tag = "direct";
-    EXPECT_THROW(registry.Replace(missing_creator), std::logic_error);
+    const PreparedOutboundConfig missing_creator{
+        .tag = "direct", .protocol = "test-counting", .sender = {}, .create = {{}, nullptr}};
+    EXPECT_THROW(registry.Prepare(&missing_creator, {}), std::logic_error);
     EXPECT_EQ(registry.GetHandler("direct"), first);
 }
 
 TEST_F(HandlerRegistryTest, ReplacementKeepsExistingRequestAliveUntilReleased) {
     auto first = registry.GetHandler("direct");
     ASSERT_TRUE(first);
-    registry.Replace(MakeConfig("direct", second_probe));
-    auto second = registry.GetHandler("direct");
+    const auto config = MakeConfig("direct", second_probe);
+    registry.Prepare(&config, {});
+    EXPECT_EQ(registry.GetHandler("direct"), first);
+    auto second = registry.GetHandler("direct", true);
+    registry.Finish(true);
+    EXPECT_EQ(registry.GetHandler("direct"), second);
     ASSERT_TRUE(second);
     EXPECT_NE(second, first);
     EXPECT_EQ(first_probe.destroyed, 0);
@@ -170,8 +174,14 @@ TEST_F(HandlerRegistryTest, ReplacementKeepsExistingRequestAliveUntilReleased) {
 TEST_F(HandlerRegistryTest, RemovalKeepsExistingRequestAliveUntilReleased) {
     auto request = registry.GetHandler("direct");
     ASSERT_TRUE(request);
-    registry.Remove("direct");
+    registry.Prepare(nullptr, "direct");
+    EXPECT_EQ(registry.GetHandler("direct"), request);
+    EXPECT_FALSE(registry.GetHandler("direct", true, "other-node"));
+    EXPECT_EQ(registry.GetHandler("direct", true, "direct"), request);
+    registry.Finish(true);
     EXPECT_FALSE(registry.GetHandler("direct"));
+    EXPECT_EQ(registry.GetHandler("direct", false, "direct"), request);
+    registry.ReleaseRetired("direct");
     EXPECT_EQ(first_probe.destroyed, 0);
     request.reset();
     EXPECT_EQ(first_probe.destroyed, 1);

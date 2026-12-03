@@ -49,8 +49,6 @@ struct PreparedOutboundCreator {
     std::shared_ptr<const OutboundProtocolSettings> settings;
     CreateFn create_fn = nullptr;
 
-    PreparedOutboundCreator() noexcept = default;
-
     PreparedOutboundCreator(
         std::shared_ptr<const OutboundProtocolSettings> s,
         CreateFn fn) noexcept
@@ -158,10 +156,9 @@ private:
 // ============================================================================
 // HandlerRegistry - Xray app/proxyman/outbound.Manager，每个 Worker 一份
 //
-// 分发层唯一的出站查找入口，按 tag 持有已实例化的 Handler。发布只走冷路径：
-// 构造、Replace、Remove 在所属 Worker 上预先构造或撤销 Handler；请求路径只做
-// 一次哈希查找，不构造、不比较代次。返回的句柄让在途请求在 tag 被替换或删除
-// 后继续持有原 Handler 直至请求结束。所有成员只在所属 Worker 线程调用。
+// Candidate handlers stay private to the Worker until the publication gate
+// selects them. A retired tag is reachable only from its admitted sessions.
+// Existing request handles keep their selected outbound alive independently.
 // ============================================================================
 class OutboundHandlerRegistry final {
 public:
@@ -173,13 +170,22 @@ public:
     OutboundHandlerRegistry(const OutboundHandlerRegistry&) = delete;
     OutboundHandlerRegistry& operator=(const OutboundHandlerRegistry&) = delete;
 
-    [[nodiscard]] std::shared_ptr<OutboundHandler> GetHandler(std::string_view tag) const noexcept;
+    [[nodiscard]] std::shared_ptr<OutboundHandler> GetHandler(
+        std::string_view tag, bool use_candidate = false,
+        std::string_view inbound_tag = {}) const noexcept;
 
-    // 事务性：新 Handler 构造并入表成功后才替换同 tag 项，失败保留原发布。
-    void Replace(const PreparedOutboundConfig& configuration);
-    void Remove(std::string_view tag);
+    void Prepare(const PreparedOutboundConfig* configuration, std::string_view previous_tag);
+    void Finish(bool commit) noexcept;
+    void ReleaseRetired(std::string_view tag) noexcept;
 
 private:
+    struct Entry {
+        std::shared_ptr<OutboundHandler> handler;
+        bool retired = false;
+    };
+    using HandlerMap = std::unordered_map<
+        std::string, Entry, common::TransparentStringHash, common::TransparentStringEq>;
+
     [[nodiscard]] std::shared_ptr<OutboundHandler> Instantiate(
         const PreparedOutboundConfig& configuration) const;
 
@@ -187,9 +193,10 @@ private:
     app::DNSWorker& dns_;
     const std::chrono::seconds dial_timeout_;
     common::AwaitableTaskGroup& tasks_;
-    std::unordered_map<std::string, std::shared_ptr<OutboundHandler>,
-                       common::TransparentStringHash, common::TransparentStringEq>
-        handlers_;
+    HandlerMap handlers_;
+    HandlerMap::value_type* replacement_ = nullptr;
+    Entry* retiring_ = nullptr;
+    std::shared_ptr<OutboundHandler> candidate_;
 };
 
 }  // namespace app

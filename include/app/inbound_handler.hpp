@@ -218,6 +218,16 @@ public:
     // each short HTTP packet upload.
     InboundHandler(app::ReceiverSettings receiver, std::unique_ptr<proxy::Inbound> proxy,
                    const AdmissionEnvironment& environment);
+    ~InboundHandler() noexcept {
+        if (retired_) retired_(retirement_owner_, Tag());
+    }
+
+    // A retired tag's routing dependencies live until the last local session
+    // releases its physical inbound handler.
+    void MarkRetiring(void* owner, void (*released)(void*, std::string_view) noexcept) noexcept {
+        retirement_owner_ = owner;
+        retired_ = released;
+    }
 
     InboundHandler(const InboundHandler&) = delete;
     InboundHandler& operator=(const InboundHandler&) = delete;
@@ -288,13 +298,12 @@ private:
     const AdmissionEnvironment& environment_;
     // 传输握手可能以真实 IP 头替换客户端地址；否则握手前的地址即最终客户端地址。
     const bool transport_forwards_client_ip_;
+    void* retirement_owner_ = nullptr;
+    void (*retired_)(void*, std::string_view) noexcept = nullptr;
 };
 
 // ============================================================================
-// HandlerRegistry - per-Worker inbound handler registry
-//
-// 对齐 xray-core features/inbound.Manager 的职责边界。它只在 Worker 线程访问，
-// 不加锁；跨线程控制面操作只能经所属 Worker 的有界 mailbox 投递。
+// Worker-local protocol handler construction from checked registration.
 // ============================================================================
 class InboundHandlerRegistry final {
 public:
@@ -304,33 +313,14 @@ public:
     InboundHandlerRegistry(const InboundHandlerRegistry&) = delete;
     InboundHandlerRegistry& operator=(const InboundHandlerRegistry&) = delete;
 
-    using HandlerPtr = std::shared_ptr<InboundHandler>;
-
-    [[nodiscard]] HandlerPtr GetHandler(std::string_view tag) noexcept;
-
     [[nodiscard]] std::unique_ptr<::proxy::Inbound> NewHandler(
         const BuildRequest& req);
 
     [[nodiscard]] DatagramHandlerBuildResult NewDatagramHandler(
         const BuildRequest& req);
 
-    // ReplaceHandler 在所属 Worker 上替换同 tag handler。调用方持有的
-    // shared_ptr 让在途物理连接及其任务组持有的逻辑子任务继续使用原 handler。
-    [[nodiscard]] HandlerPtr ReplaceHandler(std::unique_ptr<InboundHandler> handler);
-
-    // RemoveHandler 只撤销 registry 所有权；在途请求按 shared_ptr 自然收尾。
-    void RemoveHandler(std::string_view tag);
-
-
 private:
-    using HandlerMap = std::unordered_map<
-        std::string,
-        std::shared_ptr<InboundHandler>,
-        common::TransparentStringHash,
-        common::TransparentStringEq>;
-
     const AdmissionEnvironment& environment_;
-    HandlerMap handlers_;
 };
 
 }  // namespace app

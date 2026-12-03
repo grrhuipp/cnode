@@ -6,6 +6,7 @@
 #include "common/worker_mesh.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -14,6 +15,11 @@
 namespace app {
 
 class UdpIngress;
+struct ClientSessionKey;
+struct BuildRequest;
+struct SessionOwner;
+struct UdpRemoteRoute;
+struct UdpSocketState;
 
 // A client endpoint as plain bytes, so it can cross Workers in a ring slot.
 struct PackedUdpEndpoint {
@@ -78,10 +84,12 @@ public:
     void SendGone(uint32_t to, uint64_t token) noexcept;
 
     // ---- Forwarding Worker side -------------------------------------------
-    // `ingress` forwards to session `token` of `owner`; the Gone that ends
-    // that session reaches it.
-    void AddRoute(uint32_t owner, uint64_t token, UdpIngress& ingress);
-    void RemoveRoute(uint32_t owner, uint64_t token) noexcept;
+    // Cache only the owner token, never the session. Gone may retire a route
+    // early, but a fixed lease bounds staleness even if no notice arrives.
+    void AddRoute(UdpSocketState& socket, const ClientSessionKey& client_key,
+                  const BuildRequest& prepared,
+                  SessionOwner owner, std::chrono::steady_clock::time_point deadline) noexcept;
+    void RemoveRoute(UdpRemoteRoute& route) noexcept;
     // Hands one datagram (a single Buffer carrying its target) to session
     // `token` of `owner`. Dropped like any datagram when it cannot be queued.
     void Forward(uint32_t owner, uint64_t token, uint64_t packet_id,
@@ -91,7 +99,7 @@ public:
 
 private:
     std::unordered_map<uint64_t, UdpIngress*> owned_;
-    std::unordered_map<std::pair<uint32_t, uint64_t>, UdpIngress*, UdpRouteKeyHash> routes_;
+    std::unordered_map<std::pair<uint32_t, uint64_t>, UdpRemoteRoute*, UdpRouteKeyHash> routes_;
     uint64_t next_token_ = 0;
     // Last: destroyed first, before the maps its receiver touches.
     common::WorkerMeshEndpoint<UdpSessionRelay, UdpRelayMessage, 256> endpoint_;

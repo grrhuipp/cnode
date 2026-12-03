@@ -3,6 +3,7 @@
 
 #include "transport/tcp_stream.hpp"
 #include "transport/transport_stack.hpp"
+#include "transport/xhttp_session.hpp"
 #include <asio/as_tuple.hpp>
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/cancellation_signal.hpp>
@@ -290,7 +291,7 @@ TEST(XhttpHttp1, StreamOneSupportsChunkedDuplexBody) {
     auto sink = std::make_shared<EchoSink>(io, "hello", "world");
     Connection connection(transport_coordinator.Coordinator(), io, acceptor, settings, sink);
     connection.Write("POST /fixture/ HTTP/1.1\r\nHost: localhost\r\n"
-                     "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+                     "Transfer-Encoding: , chunked,\r\n\r\n5;sample=\"value\"\r\nhello\r\n");
     ASSERT_TRUE(PumpUntil(io, [&] {
         const auto& wire = connection.Received();
         return wire.starts_with("HTTP/1.1 200 OK\r\n") &&
@@ -304,8 +305,8 @@ TEST(XhttpHttp1, StreamOneSupportsChunkedDuplexBody) {
 }
 
 // RFC 9112 6.3: a stream-one Content-Length body ends after its declared
-// octets, so a request pipelined behind it never reaches the uplink. 6.1-6.3:
-// conflicting, repeated, unsupported or missing framing is refused.
+// octets. Equal lengths across field lines and list members name that same
+// boundary; they do not change which bytes reach the stream.
 TEST(XhttpHttp1, ContentLengthExcludesPipelinedRequestFromStreamOneUplink) {
     net::io_context io;
     TransportCoordinatorFixture transport_coordinator{io};
@@ -314,7 +315,8 @@ TEST(XhttpHttp1, ContentLengthExcludesPipelinedRequestFromStreamOneUplink) {
     // Asks for more than the body holds: only body EOF ends the read.
     auto sink = std::make_shared<EchoSink>(io, "hello!", "world");
     Connection connection(transport_coordinator.Coordinator(), io, acceptor, settings, sink);
-    connection.Write("POST /fixture/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"
+    connection.Write("POST /fixture/ HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Length: 5\r\ncontent-length: 05, 5\r\n\r\nhello"
                      "POST /fixture/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nbye");
     ASSERT_TRUE(PumpUntil(io, [&] {
         return connection.Received().find("\r\n\r\n5\r\nworld\r\n") != std::string::npos;
@@ -326,26 +328,109 @@ TEST(XhttpHttp1, ContentLengthExcludesPipelinedRequestFromStreamOneUplink) {
 
 }
 
-class InvalidStreamOneFraming : public testing::TestWithParam<std::string_view> {};
-TEST_P(InvalidStreamOneFraming, RefusesAmbiguousUnsupportedOrMissingFraming) {
+TEST(XhttpHttp1, Http10StreamOneReturnsCloseDelimitedResponse) {
     net::io_context io;
     TransportCoordinatorFixture transport_coordinator{io};
     ::tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
     const auto settings = XHttpSettings(::transport::XHttpMode::StreamOne);
-    const auto framing = GetParam();
-        auto rejecting = std::make_shared<EchoSink>(io, "hello", "world");
-        Connection rejected(transport_coordinator.Coordinator(), io, acceptor, settings, rejecting);
-        rejected.Write("POST /fixture/ HTTP/1.1\r\nHost: localhost\r\n" + std::string(framing) +
-                       "\r\n5\r\nhello\r\n0\r\n\r\n");
-        ASSERT_TRUE(PumpUntil(io, [&] { return rejected.returned; })) << "invalid stream-one framing was not refused";
-        if (rejected.failure) std::rethrow_exception(rejected.failure);
-        EXPECT_TRUE((!rejected.build_ok && rejecting->started == 0)) << "stream-one request with invalid framing was accepted";
+    auto sink = std::make_shared<EchoSink>(io, "longer", "world");
+    Connection connection(transport_coordinator.Coordinator(), io, acceptor, settings, sink);
+    connection.Write("POST /fixture/ HTTP/1.0\r\nContent-Length: 5\r\n\r\nhello");
+    ASSERT_TRUE(PumpUntil(io, [&] { return connection.Received().ends_with("\r\n\r\nworld"); }));
+    EXPECT_TRUE(connection.Received().starts_with("HTTP/1.1 200 OK\r\n"));
+    EXPECT_EQ(connection.Received().find("Transfer-Encoding:"), std::string::npos);
+    EXPECT_NE(connection.Received().find("Connection: close\r\n"), std::string::npos);
+    EXPECT_EQ(sink->uplink, "hello");
 }
-INSTANTIATE_TEST_SUITE_P(Headers, InvalidStreamOneFraming, testing::Values(
-    std::string_view("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"),
-    std::string_view("Transfer-Encoding: gzip, chunked\r\n"),
-    std::string_view("Content-Length: 5\r\nContent-Length: 5\r\n"),
-    std::string_view("")));
+
+TEST(XhttpHttp1, ExplicitEmptyUploadDoesNotReadPastItsBody) {
+    net::io_context io;
+    TransportCoordinatorFixture transport_coordinator{io};
+    ::tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+    const auto settings = XHttpSettings(::transport::XHttpMode::StreamOne);
+    auto sink = std::make_shared<EchoSink>(io, "at least one byte", "empty");
+    Connection connection(transport_coordinator.Coordinator(), io, acceptor, settings, sink);
+    connection.Write("POST /fixture/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                     "GET /fixture/ HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    ASSERT_TRUE(PumpUntil(io, [&] {
+        return connection.Received().ends_with("\r\n\r\n5\r\nempty\r\n");
+    }));
+    EXPECT_TRUE(sink->uplink.empty());
+}
+
+TEST(XhttpHttp1, ClientDownlinkEndsAtDeclaredLengthWithoutPeerClose) {
+    net::io_context io;
+    ::tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+    ::tcp::socket socket(io), peer(io);
+    socket.connect(acceptor.local_endpoint());
+    acceptor.accept(peer);
+    auto raw = std::make_unique<::transport::TcpStream>(std::move(socket));
+    raw->SetIdleTimeout(1s);
+    constexpr std::string_view response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+    net::write(peer, net::buffer(response));
+
+    auto check = [&]() -> net::awaitable<void> {
+        ::transport::HttpConfig config;
+        config.path = "/fixture/session";
+        config.method = "GET";
+        auto built = co_await ::transport::DoXHttp1ClientRequest(std::move(raw),
+            ::transport::HttpClientRequestView::FromConfig(config), "localhost",
+            ::transport::XHttpClientRequestKind::Downlink, {}, 0);
+        EXPECT_TRUE(built && *built);
+        if (!built || !*built) co_return;
+        auto& stream = **built;
+        std::string received;
+        for (;;) {
+            std::array<char, 8> bytes;
+            const auto n = co_await stream.AsyncRead(net::buffer(bytes));
+            if (n == 0) break;
+            received.append(bytes.data(), n);
+        }
+        EXPECT_EQ(received, "OK");
+    };
+    std::exception_ptr failure;
+    net::co_spawn(io, check(), [&](std::exception_ptr error) { failure = error; });
+    io.run();
+    if (failure) std::rethrow_exception(failure);
+}
+
+struct RejectedUpload {
+    std::string_view version;
+    std::string_view fields;
+    std::string_view status;
+};
+class RejectedStreamOneFraming : public testing::TestWithParam<RejectedUpload> {};
+TEST_P(RejectedStreamOneFraming, SeparatesInvalidFramingUnsupportedCodingAndUploadPolicy) {
+    net::io_context io;
+    TransportCoordinatorFixture transport_coordinator{io};
+    ::tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+    const auto settings = XHttpSettings(::transport::XHttpMode::StreamOne);
+    const auto [version, fields, status] = GetParam();
+    auto sink = std::make_shared<EchoSink>(io, "hello", "world");
+    Connection connection(transport_coordinator.Coordinator(), io, acceptor, settings, sink);
+    connection.Write("POST /fixture/ " + std::string(version) + "\r\nHost: localhost\r\n" +
+                     std::string(fields) + "\r\n");
+    ASSERT_TRUE(PumpUntil(io, [&] { return connection.returned; }));
+    if (connection.failure) std::rethrow_exception(connection.failure);
+    EXPECT_FALSE(connection.build_ok);
+    EXPECT_EQ(sink->started, 0);
+    const auto& response = connection.Received();
+    if (status.empty()) {
+        EXPECT_TRUE(response.empty());
+    } else {
+        EXPECT_TRUE(response.starts_with(status));
+        EXPECT_NE(response.find("\r\nConnection: close\r\n"), std::string::npos);
+    }
+}
+INSTANTIATE_TEST_SUITE_P(Headers, RejectedStreamOneFraming, testing::Values(
+    RejectedUpload{"HTTP/1.1", "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", "HTTP/1.1 400 "},
+    RejectedUpload{"HTTP/1.1", "Transfer-Encoding: gzip\r\n", "HTTP/1.1 400 "},
+    RejectedUpload{"HTTP/1.1", "Transfer-Encoding: sample; name=\"one,two\", chunked\r\n",
+                   "HTTP/1.1 501 "},
+    RejectedUpload{"HTTP/1.1", "Content-Length: 5, 6\r\n", "HTTP/1.1 400 "},
+    RejectedUpload{"HTTP/1.1", "Content-Length: -1\r\n", "HTTP/1.1 400 "},
+    RejectedUpload{"HTTP/1.0", "Transfer-Encoding: chunked\r\n", "HTTP/1.1 400 "},
+    RejectedUpload{"HTTP/1.1", "", ""}));
 
 }  // namespace
 

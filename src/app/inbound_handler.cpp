@@ -159,7 +159,7 @@ InboundHandler::InboundHandler(app::ReceiverSettings receiver, std::unique_ptr<p
     , protocol_settings_{
           receiver_.dispatch_policy,
           receiver_.stream_settings.network_mode == transport::NetworkMode::Tcp,
-          receiver_.stream_settings.IsTlsLike()}
+          receiver_.stream_settings.IsTlsLike(), this}
     , security_(receiver_.stream_settings, transport::StreamEndpointRole::Inbound)
     , proxy_(std::move(proxy))
     , environment_(environment)
@@ -590,11 +590,6 @@ InboundHandlerRegistry::InboundHandlerRegistry(const AdmissionEnvironment& envir
 
 InboundHandlerRegistry::~InboundHandlerRegistry() noexcept = default;
 
-InboundHandlerRegistry::HandlerPtr InboundHandlerRegistry::GetHandler(std::string_view tag) noexcept {
-    auto it = handlers_.find(tag);
-    return it == handlers_.end() ? nullptr : it->second;
-}
-
 std::unique_ptr<::proxy::Inbound> InboundHandlerRegistry::NewHandler(
     const BuildRequest& req) {
     const auto* registration = FindRegistration(req.protocol);
@@ -615,28 +610,6 @@ DatagramHandlerBuildResult InboundHandlerRegistry::NewDatagramHandler(
         return {DatagramHandlerBuildStatus::Failed, nullptr};
     }
     return {DatagramHandlerBuildStatus::Ready, std::move(handler)};
-}
-
-
-InboundHandlerRegistry::HandlerPtr InboundHandlerRegistry::ReplaceHandler(std::unique_ptr<InboundHandler> handler) {
-    if (!handler) {
-        return nullptr;
-    }
-
-    std::string tag(handler->Tag());
-    auto shared_handler = std::shared_ptr<InboundHandler>(std::move(handler));
-    return handlers_.insert_or_assign(
-        std::move(tag), std::move(shared_handler)).first->second;
-}
-
-void InboundHandlerRegistry::RemoveHandler(std::string_view tag) {
-    auto it = handlers_.find(tag);
-    if (it == handlers_.end()) {
-        return;
-    }
-
-    handlers_.erase(it);
-    common::MaybeShrinkHashContainer(handlers_, 8);
 }
 
 }  // namespace app

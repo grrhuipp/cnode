@@ -106,7 +106,7 @@ Inbound Handler::Process
   -> Relay（TCP / UDP / Mux）
 ```
 
-每个数据 Worker 独立绑定同一组 `SO_REUSEPORT` 端口；连接与有状态会话一生固定在创建它的 Worker 上。Hysteria2 QUIC 连接通过内核态 CID 分流固定到原 Worker，客户端路径迁移后仍由原 Worker 服务；Hysteria2 只提供配置的服务端 UDP 端口，不实现端口跳跃，并默认在同端口尽力监听 TCP（`accept` 后不发送任何字节并立即关闭）以兼容客户端 TCPing，若该 TCP 端口已被占用则记录警告并跳过，不影响 UDP 主服务。XHTTP 会话归下行（GET）所在的 Worker，下行数据不跨 Worker；同一会话的上传无论落在哪个 Worker 的哪条连接上，都在该 Worker 完成解析，再经 Worker 间无锁 SPSC 队列交给会话，连接本身不迁移。SS2022 UDP 会话与 XUDP 流（Global ID 非零的 Mux UDP 子会话）归创建它的 Worker：客户端 NAT 重绑定后，或换一条连接续用同一 Global ID 时，数据报无论落到哪个 Worker 都在当地解密，再经 SPSC 队列交给原 Worker，出站 socket 与回包来源端口保持不变。主线程运行唯一主控事件循环，承载面板同步、监控、DNS 与全局准入。
+每个数据 Worker 独立绑定同一组 `SO_REUSEPORT` 数据端口；连接与有状态会话一生固定在创建它的 Worker 上。Hysteria2 QUIC 连接通过内核态 CID 分流固定到原 Worker，客户端路径迁移后仍由原 Worker 服务。Hysteria2 只提供配置的服务端 UDP 端口，不实现端口跳跃；主事件循环仅在 QUIC 已就绪的地址上尝试独占同端口 TCP 进行 TCPing（`accept` 后不发送字节并立即关闭）。端点已被占用则跳过探针，必需 TCP 入站优先，UDP 不受影响。XHTTP 会话归下行（GET）所在的 Worker，下行数据不跨 Worker；同一会话的上传无论落在哪个 Worker 的哪条连接上，都在该 Worker 完成解析，再经 Worker 间无锁 SPSC 队列交给会话，连接本身不迁移。SS2022 UDP 会话与 XUDP 流（Global ID 非零的 Mux UDP 子会话）归创建它的 Worker：客户端 NAT 重绑定后，或换一条连接续用同一 Global ID 时，数据报无论落到哪个 Worker 都在当地解密，再经 SPSC 队列交给原 Worker，出站 socket 与回包来源端口保持不变。主线程运行唯一主控事件循环，承载面板同步、监控、DNS、全局准入和 TCPing 探针。
 
 一个已认证 UDP association 只保留协议认证、重放保护和回包路径；Dispatcher 按原始目标拆分独立路由子流。普通 UDP 以完整目标为键，QUIC 以目标、版本和 Initial DCID 为键并跟踪后续 CID；每个子流独立嗅探、选路、出站、统计和访问日志。回包始终恢复该子流的原始目标，因此不同 FakeIP 即使解析到同一真实 IP，也不会共用路由或回包地址。UDP 载体按寻址方式区分：Trojan、Shadowsocks、原生 UDP、Hysteria 与 UoT 非 connect 模式逐包寻址，某个目标的路由、解析或拨号失败只结束该目标的子流，后续数据报重新建流（同 Xray udp.Dispatcher）；VLESS/VMess UDP、Mux 与 XUDP 子会话及 UoT connect 模式为单链路，最后一个子流失败即结束该请求。
 
@@ -114,7 +114,7 @@ Inbound Handler::Process
 
 ## 部署
 
-一键部署脚本 `scripts/cnode.sh` 适用于带 systemd 的 Linux x86-64，需要 root、Bash（用于进程替换）以及 `curl`、`jq`（缺失时尝试用 apt-get/yum/dnf/pacman/zypper 安装）。安装目录固定为 `/opt/cnode`，配置目录 `/opt/cnode/config`，日志目录 `/opt/cnode/log`，服务名 `cnode`。
+一键部署脚本 `scripts/cnode.sh` 适用于带 systemd 的 Linux x86-64，需要 root、Bash（用于进程替换）以及 `curl`、`jq`、util-linux 的 `flock`。安装目录固定为 `/opt/cnode`，配置目录 `/opt/cnode/config`，日志目录 `/opt/cnode/log`，服务名 `cnode`。
 
 部署或追加一个面板：
 
@@ -135,7 +135,7 @@ bash <(curl -sL https://raw.githubusercontent.com/grrhuipp/cnode/main/scripts/cn
 
 部署模式依次更新 geodata 与二进制、写入 systemd 服务、仅在不存在时创建 `config.json`、下载指定的侧车文件、按名称添加或替换面板，最后重启服务。侧车文件先下载到临时文件并通过 JSON 校验后才替换，下载失败或内容无效时保留原文件并以失败退出，不重启服务。面板按大小写无关的字段名查找、按区分大小写的面板名称替换，不改写其他配置键；`config.json` 损坏、`panels` 类型错误或存在大小写冲突的字段时停止写入并保留原文件。
 
-不带参数运行时更新二进制及 `geoip.dat`、`geosite.dat`。更新和部署均会将已有 `timeouts.idle` 自动改名为 `connIdle`，保留原数值及其他配置，并在配置文件旁保存 `config.json.before-connIdle.*` 备份；已有新字段或未配置旧字段时不改写文件，两字段并存、旧值非法或字段大小写冲突时停止更新。二进制先下载到同目录临时文件并校验版本，再迁移配置并原子替换二进制；下载、空文件或版本校验失败时保留原二进制和配置，不停止现有服务。二进制、geo 数据变化或配置迁移后重启原本运行中的服务；geo 下载失败保留旧数据。
+无参运行更新二进制、`geoip.dat`、`geosite.dat`，不改写面板或侧车配置。更新和部署均先校验现有 `config.json`，将 `timeouts.idle` 迁移为 `connIdle`，保留数值及其他配置，并在迁移成功后保留 `config.json.before-connIdle.*`；两字段并存、旧值非法或字段大小写冲突时不替换任何文件。二进制和两份 geo 数据下载校验完再替换，替换失败会尝试恢复旧文件。无参更新仅在运行文件变化且服务原先活跃时重启；重启失败会回滚并尝试恢复旧服务。
 
 ## Release 产物
 

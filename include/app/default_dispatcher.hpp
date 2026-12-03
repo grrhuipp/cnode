@@ -20,6 +20,7 @@ class OutboundHandlerRegistry;
 class SessionTrackingState;
 class RequestLoadState;
 class DNSWorker;
+class Publication;
 
 enum class SelectionSource : uint8_t {
     Forced,
@@ -77,6 +78,8 @@ public:
         app::DNSWorker& dns_service,
         app::RequestLoadState& request_load) noexcept;
 
+    void SetPublication(const Publication* publication) noexcept { publication_ = publication; }
+
 private:
     net::awaitable<RelayResult> Dispatch(
         net::io_context& io_context,
@@ -126,6 +129,7 @@ private:
     app::SessionTrackingState& session_tracking_;
     app::DNSWorker& dns_service_;
     app::RequestLoadState& request_load_;
+    const Publication* publication_ = nullptr;
 };
 
 }  // namespace app

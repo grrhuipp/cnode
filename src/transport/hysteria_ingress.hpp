@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -49,12 +50,7 @@ void PrepareHysteriaServerSecurity(HysteriaVersion version, StreamSettings& stre
     return request.settings ? std::get_if<HysteriaSettings>(request.settings.get()) : nullptr;
 }
 inline constexpr size_t kServerConnectionIdLength = 18;
-inline constexpr uint8_t kServerCidMagic0 = 0xa5;
-inline constexpr uint8_t kServerCidMagic1 = 0x5a;
-inline constexpr uint16_t kServerCidMagicWord =
-    (static_cast<uint16_t>(kServerCidMagic0) << 8) | kServerCidMagic1;
-
-// 服务端签发的 SCID 前三字节为魔数与所属 worker_id，供内核 CBPF 按 DCID 分流。
+// A routing prefix leaves the remainder of the server CID unpredictable.
 void EncodeWorkerServerCid(ngtcp2_cid& cid, size_t length, uint32_t worker_id) noexcept;
 
 // 在 SO_REUSEPORT 监听组上挂载按 DCID 内嵌 worker_id 投递的 CBPF 程序。
@@ -96,6 +92,13 @@ struct ConnectionIdHash {
 
 class HysteriaConnection;
 struct HysteriaSocketState;
+struct HysteriaAdmission {
+    explicit HysteriaAdmission(app::DatagramSessionEnvironment value);
+    app::DatagramSessionEnvironment environment;
+    const HysteriaSettings* settings;
+    const SslContext* ssl_context;
+};
+
 
 
 class QuicStreamState final {
@@ -273,18 +276,21 @@ public:
     HysteriaIngress(const HysteriaIngress&) = delete;
     HysteriaIngress& operator=(const HysteriaIngress&) = delete;
 
-    [[nodiscard]] SocketPtr MakeSocket();
+    [[nodiscard]] SocketPtr MakeSocket() override;
     [[nodiscard]] SocketPtr AttachSocket(
-        std::string_view socket_key, SocketPtr socket);
+        std::string_view socket_key, SocketPtr socket) override;
+    void StageAdmission(const app::Publication& publication, bool before_commit,
+                        bool after_commit,
+                        const app::DatagramSessionEnvironment* replacement) override;
+    void FinishAdmission(bool commit) noexcept override;
 
-    void Start();
-    void RequestStop() noexcept;
-    net::awaitable<void> AsyncJoin();
+    void Start() override;
+    void RequestStop() noexcept override;
+    net::awaitable<void> AsyncJoin() override;
 
 private:
     friend class HysteriaConnection;
 
-    [[nodiscard]] const app::ReceiverSettings& Receiver() const noexcept;
     void Spawn(net::awaitable<void> task);
     enum class SocketOutput : uint8_t {
         Accepted,  // Sent, queued, or dropped by a nonfatal socket error.
@@ -315,13 +321,16 @@ private:
                        std::span<const uint8_t> packet, uint64_t now_ns, bool defer_flush);
     net::awaitable<void> SendLoop(std::shared_ptr<HysteriaSocketState> socket);
 
-    app::DatagramSessionEnvironment environment;
+    std::shared_ptr<const HysteriaAdmission> admission;
+    std::shared_ptr<const HysteriaAdmission> staged_admission;
+    const app::Publication* publication = nullptr;
+    bool accepting = true;
+    bool staged_accepting = false;
+    std::optional<std::chrono::steady_clock::time_point> retirement_deadline;
     std::unordered_map<HysteriaConnection*, std::shared_ptr<HysteriaConnection>> sessions;
     uint32_t worker_id;
     uint32_t worker_count;
     net::io_context& io;
-    HysteriaSettings settings;
-    const SslContext* ssl_context = nullptr;  // Borrowed from environment.handler's receiver.
     std::unordered_map<std::string,
         std::shared_ptr<HysteriaSocketState>, common::TransparentStringHash, common::TransparentStringEq> sockets;
     std::unordered_map<

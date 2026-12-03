@@ -161,27 +161,6 @@ std::vector<PreparedInbound> PrepareStartupInbounds(
     return prepared;
 }
 
-namespace {
-
-using Store = UserStore;
-
-// Leases are copied per Worker so a failed install keeps the source views for
-// a later retry.
-net::awaitable<void> InstallUserViews(
-    net::any_io_executor executor,
-    std::span<const std::unique_ptr<Worker>> workers,
-    std::span<const Store::WorkerView> views,
-    const bool& stopping) {
-    co_await PostToEachWorker(std::move(executor), workers, stopping,
-        [views](Worker& worker, size_t index) {
-            return worker.PostCall([&worker, view = views[index]]() mutable {
-                worker.InstallUserView(std::move(view));
-            });
-        });
-}
-
-}  // namespace
-
 std::string_view InboundInstallFailureName(InboundInstallFailure failure) noexcept {
     switch (failure) {
         case InboundInstallFailure::None: return "none";
@@ -192,73 +171,47 @@ std::string_view InboundInstallFailureName(InboundInstallFailure failure) noexce
     return "unknown";
 }
 
-net::awaitable<InboundInstallFailure> InstallInbound(
-    Worker& worker, const PreparedInbound& inbound) {
-    if (!worker.RegisterInbound(inbound.build_request, inbound.receiver)) {
-        co_return InboundInstallFailure::Register;
-    }
-    if (inbound.binding.tcp_listener == TcpListenerMode::Required &&
-        !worker.AddListener(inbound.binding)) {
-        co_return InboundInstallFailure::TcpListen;
-    }
-    if (!co_await worker.AddUdpListenerTask(inbound.binding, inbound.build_request)) {
-        co_return InboundInstallFailure::UdpListen;
-    }
-    if (inbound.binding.tcp_listener == TcpListenerMode::AcceptClose) {
-        (void)worker.AddListener(inbound.binding);
-    }
-    co_return InboundInstallFailure::None;
-}
-
-PreparedUserPublication PrepareUserPublication(
-    Store::PublishedSnapshot candidate, size_t worker_count) {
-    PreparedUserPublication publication;
-    publication.rollback.previous = Store::CaptureSnapshot();
-    publication.rollback.worker_views.reserve(worker_count);
-    publication.candidate_views.reserve(worker_count);
-    for (size_t i = 0; i < worker_count; ++i) {
-        publication.rollback.worker_views.push_back(
-            Store::PrepareWorkerView(publication.rollback.previous));
-        publication.candidate_views.push_back(Store::PrepareWorkerView(candidate));
-    }
-    publication.candidate = std::move(candidate);
-    return publication;
-}
-
-void PreparedUserPublication::Commit() {
-    Store::CommitSnapshot(std::move(candidate));
-}
-
-net::awaitable<void> PublishUsers(
-    net::any_io_executor executor,
+net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
     std::span<const std::unique_ptr<Worker>> workers,
-    Store::PublishedSnapshot candidate,
-    std::optional<UserPublicationRollback>& rollback,
+    const std::shared_ptr<const Publication>& publication,
+    const WorkerPublication& candidate,
+    const UserStore::PublishedSnapshot& users,
     const bool& stopping) {
     ThrowIfStopping(stopping);
-    if (rollback) {
-        throw std::logic_error("user publication requires completed compensation");
+    std::vector<UserStore::WorkerView> views;
+    if (users) {
+        views.reserve(workers.size());
+        for (size_t i = 0; i < workers.size(); ++i) {
+            views.push_back(UserStore::PrepareWorkerView(users));
+        }
     }
-    auto publication = PrepareUserPublication(std::move(candidate), workers.size());
-    // Retain rollback leases before any mailbox can install a candidate.
-    rollback = std::move(publication.rollback);
-    co_await InstallUserViews(executor, workers, publication.candidate_views, stopping);
-    ThrowIfStopping(stopping);
-    publication.Commit();
-    rollback.reset();
+    PublicationPreparation prepared;
+    for (size_t i = 0; i < workers.size(); ++i) {
+        ThrowIfStopping(stopping);
+        auto& worker = *workers[i];
+        auto view = users ? std::move(views[i]) : UserStore::WorkerView{};
+        const auto result = co_await worker.PostCall(
+            [&worker, &publication, &candidate, view = std::move(view)]() mutable {
+                return worker.PreparePublication(publication, candidate, std::move(view));
+            });
+        if (result.failure != InboundInstallFailure::None) co_return result;
+        if (i != 0 && result.quic_families != prepared.quic_families) {
+            co_return PublicationPreparation{InboundInstallFailure::UdpListen};
+        }
+        prepared = result;
+    }
+    co_return prepared;
 }
 
-net::awaitable<void> RollbackUsers(
+net::awaitable<void> FinishPublicationOnWorkers(
     net::any_io_executor executor,
     std::span<const std::unique_ptr<Worker>> workers,
-    std::optional<UserPublicationRollback>& rollback,
+    bool commit,
     const bool& stopping) {
-    ThrowIfStopping(stopping);
-    if (!rollback) co_return;
-    co_await InstallUserViews(executor, workers, rollback->worker_views, stopping);
-    ThrowIfStopping(stopping);
-    Store::CommitSnapshot(rollback->previous);
-    rollback.reset();
+    co_await PostToEachWorker(std::move(executor), workers, stopping,
+        [commit](Worker& worker, size_t) {
+            return worker.PostTask(worker.FinishPublication(commit));
+        });
 }
 
 }  // namespace app

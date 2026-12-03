@@ -517,7 +517,7 @@ proxy::SsInboundHandler::Process(
     const proxy::InboundDatagramRequest& request) {
     const auto tag = request.tag;
 
-    auto users = app::UserStore::ShadowsocksUsers(tag);
+    auto users = app::UserStore::ShadowsocksUsers(tag, request.pinned_users);
     if (users.empty()) {
         return tl::unexpected(common::ErrorCode::PROTOCOL_AUTH_FAILED);
     }
@@ -547,12 +547,12 @@ proxy::SsInboundHandler::Process(
         if (found != request.associations->end() && found->second) {
             auto* association = found->second;
             if (&association->Policy() != result.association_policy)
-                return tl::unexpected(common::ErrorCode::PROTOCOL_AUTH_FAILED);
+                return tl::unexpected(common::ErrorCode::PROTOCOL_ASSOCIATION_REJECTED);
             if (!association->claimed) {
                 auto& state = static_cast<proxy::Ss2022UdpAssociation&>(*association);
                 if (!state.proxy::Ss2022UdpAssociation::Check(*decoded->packet_id, request.worker_id,
                         request.client_endpoint, proxy::InboundDatagramCheck::Commit))
-                    return tl::unexpected(common::ErrorCode::PROTOCOL_AUTH_FAILED);
+                    return tl::unexpected(common::ErrorCode::PROTOCOL_ASSOCIATION_REJECTED);
                 result.committed_association = association;
             }
         }

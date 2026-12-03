@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -36,7 +37,7 @@ concept WorkerMessage = std::is_trivially_copyable_v<Message> &&
 // The rings and doorbells connecting the Workers of one subsystem: one SPSC
 // ring per ordered Worker pair, one eventfd per Worker. Shared by all
 // endpoints, so no producer touches a ring or eventfd that is gone.
-template <WorkerMessage Message, size_t Slots>
+template <WorkerMessage Message, size_t Slots, bool LazyPairs = false>
 class WorkerMesh final {
 public:
     struct alignas(64) Door {
@@ -54,12 +55,37 @@ public:
         std::atomic<bool> space_wanted{false};
     };
 
+private:
+    struct Pair {
+        Lane low_to_high;
+        Lane high_to_low;
+    };
+
+    static void Discard(Lane& lane) noexcept {
+        Message message;
+        while (lane.ring.TryPop(message)) ReleaseWorkerMessage(message);
+    }
+
+    [[nodiscard]] size_t PairCount() const noexcept {
+        return contexts.size() * (contexts.size() - 1) / 2;
+    }
+
+    [[nodiscard]] std::atomic<Pair*>& PairFor(size_t from, size_t to) noexcept {
+        const size_t high = from > to ? from : to;
+        const size_t low = from > to ? to : from;
+        return pairs_[high * (high - 1) / 2 + low];
+    }
+
+public:
+
     explicit WorkerMesh(std::span<net::io_context* const> workers)
         : contexts(workers.begin(), workers.end())
-        , doors(std::make_unique<Door[]>(workers.size()))
-        // Default-initialized: ring slots are raw storage, so an idle lane
-        // costs no resident memory beyond its indexes.
-        , lanes(std::make_unique_for_overwrite<Lane[]>(workers.size() * workers.size())) {
+        , doors(std::make_unique<Door[]>(workers.size())) {
+        if constexpr (LazyPairs) {
+            pairs_ = std::make_unique<std::atomic<Pair*>[]>(PairCount());
+        } else {
+            lanes_ = std::make_unique_for_overwrite<Lane[]>(workers.size() * workers.size());
+        }
         for (size_t i = 0; i < contexts.size(); ++i) {
             doors[i].fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (doors[i].fd < 0) {
@@ -72,9 +98,16 @@ public:
 
     ~WorkerMesh() {
         // Every endpoint is gone: nothing produces or consumes any more.
-        for (size_t i = 0; i < contexts.size() * contexts.size(); ++i) {
-            Message message;
-            while (lanes[i].ring.TryPop(message)) ReleaseWorkerMessage(message);
+        if constexpr (LazyPairs) {
+            for (size_t i = 0; i < PairCount(); ++i) {
+                if (auto* pair = pairs_[i].load(std::memory_order_relaxed)) {
+                    Discard(pair->low_to_high);
+                    Discard(pair->high_to_low);
+                    delete pair;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < contexts.size() * contexts.size(); ++i) Discard(lanes_[i]);
         }
         CloseDoors();
     }
@@ -91,8 +124,30 @@ public:
         return std::nullopt;
     }
 
-    [[nodiscard]] Lane& Between(size_t from, size_t to) noexcept {
-        return lanes[from * contexts.size() + to];
+    // Reserve both directions before admitting work: a receiver must be able
+    // to acknowledge even if it has not opened anything toward this peer.
+    void PreparePair(size_t from, size_t to) requires LazyPairs {
+        auto& entry = PairFor(from, to);
+        if (entry.load(std::memory_order_acquire)) return;
+        auto candidate = std::make_unique_for_overwrite<Pair>();
+        // The endpoints can first connect concurrently. Publish one pair,
+        // never replace it, and keep its rings alive until both endpoints end.
+        Pair* empty = nullptr;
+        if (entry.compare_exchange_strong(empty, candidate.get(),
+                std::memory_order_release, std::memory_order_relaxed)) {
+            (void)candidate.release();
+        }
+    }
+
+    [[nodiscard]] Lane* Between(size_t from, size_t to) noexcept {
+        if constexpr (LazyPairs) {
+            if (auto* pair = PairFor(from, to).load(std::memory_order_acquire)) {
+                return from < to ? &pair->low_to_high : &pair->high_to_low;
+            }
+            return nullptr;
+        } else {
+            return &lanes_[from * contexts.size() + to];
+        }
     }
 
     // After publishing toward `to`: the seq_cst fence orders the publication
@@ -117,9 +172,11 @@ public:
 
     std::vector<net::io_context*> contexts;
     std::unique_ptr<Door[]> doors;
-    std::unique_ptr<Lane[]> lanes;
 
 private:
+    std::unique_ptr<Lane[]> lanes_;
+    std::unique_ptr<std::atomic<Pair*>[]> pairs_;
+
     void CloseDoors() noexcept {
         for (size_t i = 0; i < contexts.size(); ++i) {
             if (doors[i].fd >= 0) ::close(std::exchange(doors[i].fd, -1));
@@ -130,15 +187,19 @@ private:
 // One Worker's end of a mesh. Every member runs on that Worker's thread.
 // `Receiver::Receive(size_t from, Message&) noexcept` takes each incoming
 // message; what it leaves owned in the message is released afterwards.
-template <class Receiver, WorkerMessage Message, size_t Slots>
+template <class Receiver, WorkerMessage Message, size_t Slots, bool Buffered = true>
 class WorkerMeshEndpoint final {
 public:
-    using Mesh = WorkerMesh<Message, Slots>;
+    using Mesh = WorkerMesh<Message, Slots, !Buffered>;
+    enum class DirectPostResult { Posted, Full, Closed };
 
     WorkerMeshEndpoint(Receiver& receiver, net::io_context& io,
                        std::shared_ptr<Mesh> mesh, size_t index)
         : receiver_(receiver), io_(io), mesh_(std::move(mesh)), index_(index)
-        , door_(io), backlogs_(mesh_->Size()) {
+        , door_(io), backlogs_(Buffered ? mesh_->Size() : 0)
+        , closed_peers_(kNotifyPeerClosed ? mesh_->Size() : 0)
+        , incoming_lanes_(Buffered ? 0 : mesh_->Size())
+        , outgoing_lanes_(Buffered ? 0 : mesh_->Size()) {
         IoErrorCode error;
         door_.assign(mesh_->doors[index_].fd, error);
         if (error) throw IoSystemError(error);
@@ -160,15 +221,45 @@ public:
         return mesh_->IndexOf(worker);
     }
 
+    [[nodiscard]] bool PrepareDirectPeer(size_t to) requires (!Buffered) {
+        if (stopping_ || mesh_->doors[to].closed.load(std::memory_order_acquire)) return false;
+        if (!outgoing_lanes_[to]) {
+            mesh_->PreparePair(index_, to);
+            outgoing_lanes_[to] = mesh_->Between(index_, to);
+        }
+        return true;
+    }
+
+    // Unbuffered endpoints can reserve part of the same FIFO for a control
+    // protocol. Bulk traffic uses a lower watermark; the protocol must bound
+    // the number of control messages in flight before accepting new work.
+    [[nodiscard]] DirectPostResult TryPostDirect(size_t to, Message message,
+                                                size_t watermark = Slots) noexcept
+        requires (!Buffered)
+    {
+        if (stopping_ || mesh_->doors[to].closed.load(std::memory_order_acquire)) {
+            ReleaseWorkerMessage(message);
+            return DirectPostResult::Closed;
+        }
+        auto*& lane = outgoing_lanes_[to];
+        if (!lane) lane = mesh_->Between(index_, to);
+        if (!lane || !lane->ring.TryPush(message, watermark)) {
+            ReleaseWorkerMessage(message);
+            return DirectPostResult::Full;
+        }
+        mesh_->Ring(to);
+        return DirectPostResult::Posted;
+    }
+
     // Sends `message` to Worker `to`; a full ring keeps it, in order, until
     // the consumer makes room. Toward a stopped Worker it is released.
-    void Post(size_t to, Message message) {
+    void Post(size_t to, Message message) requires Buffered {
         if (stopping_ || mesh_->doors[to].closed.load(std::memory_order_acquire)) {
             ReleaseWorkerMessage(message);
             return;
         }
         auto& backlog = backlogs_[to];
-        if (backlog.empty() && mesh_->Between(index_, to).ring.TryPush(message)) {
+        if (backlog.empty() && mesh_->Between(index_, to)->ring.TryPush(message)) {
             mesh_->Ring(to);
             return;
         }
@@ -184,7 +275,7 @@ public:
     // Like Post, for messages that may be lost (datagrams): with
     // `max_backlog` messages already waiting for room toward `to`, or on
     // allocation failure, the message is released and false returned.
-    bool TryPost(size_t to, Message message, size_t max_backlog) noexcept {
+    bool TryPost(size_t to, Message message, size_t max_backlog) noexcept requires Buffered {
         if (backlogs_[to].size() >= max_backlog) {
             ReleaseWorkerMessage(message);
             return false;
@@ -203,6 +294,11 @@ public:
         if (stopping_) return;
         stopping_ = true;
         mesh_->doors[index_].closed.store(true, std::memory_order_release);
+        if constexpr (kNotifyPeerClosed) {
+            for (size_t peer = 0; peer < Size(); ++peer) {
+                if (peer != index_) mesh_->Ring(peer);
+            }
+        }
         IoErrorCode error;
         door_.cancel(error);
     }
@@ -226,6 +322,9 @@ public:
 private:
     // Messages handled per wake before other handlers of the Worker run.
     static constexpr size_t kDrainBatch = 512;
+    static constexpr bool kNotifyPeerClosed = requires(Receiver& receiver, size_t from) {
+        { receiver.ReceivePeerClosed(from) } noexcept;
+    };
 
     void Arm() {
         if (stopping_) return;
@@ -237,16 +336,36 @@ private:
         });
     }
 
+    [[nodiscard]] typename Mesh::Lane* IncomingLane(size_t from) noexcept {
+        if constexpr (Buffered) {
+            return mesh_->Between(from, index_);
+        } else {
+            auto*& lane = incoming_lanes_[from];
+            if (!lane) lane = mesh_->Between(from, index_);
+            return lane;
+        }
+    }
+
+    [[nodiscard]] bool IncomingPending(size_t from) noexcept {
+        const auto* lane = IncomingLane(from);
+        return lane && !lane->ring.Empty();
+    }
+
     [[nodiscard]] bool AnyIncoming() noexcept {
         for (size_t from = 0; from < Size(); ++from) {
-            if (from != index_ && !mesh_->Between(from, index_).ring.Empty()) return true;
+            if (from == index_) continue;
+            if (IncomingPending(from)) return true;
+            if constexpr (kNotifyPeerClosed) {
+                if (!closed_peers_[from] &&
+                    mesh_->doors[from].closed.load(std::memory_order_acquire)) return true;
+            }
         }
         return false;
     }
 
     [[nodiscard]] bool AnyFlushable() noexcept {
-        for (size_t to = 0; to < Size(); ++to) {
-            if (!backlogs_[to].empty() && mesh_->Between(index_, to).ring.HasRoom()) return true;
+        for (size_t to = 0; to < backlogs_.size(); ++to) {
+            if (!backlogs_[to].empty() && mesh_->Between(index_, to)->ring.HasRoom()) return true;
         }
         return false;
     }
@@ -257,29 +376,40 @@ private:
         size_t handled = 0;
         for (;;) {
             bool any = false;
-            for (size_t from = 0; from < Size(); ++from) {
+            for (size_t peers = 0; peers < Size() && handled < kDrainBatch; ++peers) {
+                const size_t from = next_source_;
+                if (++next_source_ == Size()) next_source_ = 0;
                 if (from == index_) continue;
-                auto& lane = mesh_->Between(from, index_);
+                auto* lane = IncomingLane(from);
                 Message message;
                 bool popped = false;
-                while (handled < kDrainBatch && lane.ring.TryPop(message)) {
+                while (lane && handled < kDrainBatch && lane->ring.TryPop(message)) {
                     popped = true;
                     ++handled;
                     receiver_.Receive(from, message);
                     ReleaseWorkerMessage(message);
                     if (stopping_) return;
                 }
+                if constexpr (kNotifyPeerClosed) {
+                    if (!closed_peers_[from] &&
+                        mesh_->doors[from].closed.load(std::memory_order_acquire) &&
+                        !IncomingPending(from)) {
+                        closed_peers_[from] = true;
+                        receiver_.ReceivePeerClosed(from);
+                        if (stopping_) return;
+                    }
+                }
                 if (!popped) continue;
                 any = true;
                 // Pairs with the producer's fence between setting
                 // space_wanted and rechecking for room.
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                if (lane.space_wanted.load(std::memory_order_relaxed) &&
-                    lane.space_wanted.exchange(false, std::memory_order_acq_rel)) {
+                if (lane->space_wanted.load(std::memory_order_relaxed) &&
+                    lane->space_wanted.exchange(false, std::memory_order_acq_rel)) {
                     mesh_->Ring(from);
                 }
             }
-            for (size_t to = 0; to < Size(); ++to) {
+            for (size_t to = 0; to < backlogs_.size(); ++to) {
                 if (!backlogs_[to].empty()) Flush(to);
             }
             if (stopping_) return;
@@ -301,7 +431,7 @@ private:
 
     void Flush(size_t to) noexcept {
         auto& backlog = backlogs_[to];
-        auto& lane = mesh_->Between(index_, to);
+        auto& lane = *mesh_->Between(index_, to);
         bool pushed = false;
         for (;;) {
             while (!backlog.empty() && lane.ring.TryPush(backlog.front())) {
@@ -323,6 +453,11 @@ private:
     net::posix::stream_descriptor door_;
     // Messages that found the ring toward each Worker full.
     std::vector<RingDeque<Message>> backlogs_;
+    std::vector<uint8_t> closed_peers_;
+    std::vector<typename Mesh::Lane*> incoming_lanes_;
+    std::vector<typename Mesh::Lane*> outgoing_lanes_;
+    // Round-robin at batch boundaries so one busy lane cannot starve another.
+    size_t next_source_ = 0;
     bool stopping_ = false;
 };
 

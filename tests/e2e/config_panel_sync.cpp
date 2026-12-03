@@ -17,6 +17,16 @@ public:
             }) >= 3;
         }, 12s);
     }
+    void WaitForValidators(Child& child, std::string_view phase,
+                           std::string_view config, std::string_view user_list) {
+        Until([&] {
+            if (!child.Running()) throw std::runtime_error("cnode exited during panel sync");
+            const auto configs = Headers(phase, true);
+            const auto users = Headers(phase, false);
+            return !configs.empty() && configs.back() == config &&
+                !users.empty() && users.back() == user_list;
+        }, 12s);
+    }
     std::vector<std::string> Headers(std::string_view phase, bool config) {
         std::lock_guard lock(mutex_);
         std::vector<std::string> result;
@@ -48,13 +58,24 @@ private:
                     {"base_config", {{"pull_interval", 1}, {"push_interval", 3600}}}}).dump(), "invalid-candidate-config"); return;
             }
             const auto port = phase == "rejected-update" ? blocked_ : node_;
-            const auto validator = "config-" + std::to_string(port);
+            const bool upgrade = phase == "same-endpoint-upgrade";
+            const auto validator = phase == "config-updated-user500" ? "uncommitted-rules"
+                : upgrade ? "config-upgrade" : "config-" + std::to_string(port);
+            Json routes = Json::array();
+            if (phase == "rejected-update") {
+                routes.push_back({{"action", "block"}, {"match", {R"(127\.0\.0\.2)"}}});
+            } else if (phase == "config-updated-user500") {
+                routes.push_back({{"action", "block"}, {"match", {R"(127\.0\.0\.1)"}}});
+            }
             if (etag == validator) Reply(socket, 304, "");
-            else Reply(socket, 200, Json({{"server_port", std::to_string(port)}, {"network", "TCP"}, {"tls", "0"},
-                {"networkSettings", Json::array()}, {"base_config", {{"pull_interval", "1"}, {"push_interval", "3600"}}}}).dump(), validator);
+            else Reply(socket, 200, Json({{"server_port", std::to_string(port)},
+                {"network", upgrade ? "httpupgrade" : "TCP"}, {"tls", "0"},
+                {"routes", routes}, {"networkSettings", upgrade
+                    ? Json{{"path", "/new"}} : Json::array()},
+                {"base_config", {{"pull_interval", "1"}, {"push_interval", "3600"}}}}).dump(), validator);
             return;
         }
-        if (phase == "user404" || phase == "user500") {
+        if (phase == "user404" || phase == "user500" || phase == "config-updated-user500") {
             Reply(socket, phase == "user404" ? 404 : 500, R"({"message":"panel unavailable"})"); return;
         }
         if (phase == "user-timeout") {
@@ -87,7 +108,10 @@ private:
         if (phase == "unexpected304") { Reply(socket, 304, ""); return; }
         std::string version = "v1";
         std::string_view user = UserA;
-        if (phase == "rejected-update" || phase == "invalid-candidate" || phase == "recovered") { version = "v2"; user = UserB; }
+        if (phase == "rejected-update" || phase == "invalid-candidate" ||
+            phase == "recovered" || phase == "same-endpoint-upgrade") {
+            version = "v2"; user = UserB;
+        }
         else if (phase == "restored") { version = "v4"; user = UserB; }
         else if (phase == "empty") version = "empty";
         const auto validator = phase == "no-etag" ? "" : "users-" + version;
@@ -95,7 +119,16 @@ private:
         else {
             const auto users = phase == "empty" ? Json::array() : Json::array({{{"id", "1"}, {"uuid", user},
                 {"speed_limit", nullptr}, {"device_limit", "0"}}});
-            Reply(socket, 200, Json({{"users", users}}).dump(), validator);
+            const auto body = Json({{"users", users}}).dump();
+            if (phase == "recovered") {
+                const auto length = std::to_string(body.size());
+                socket.Write("HTTP/1.1 103 Early Hints\r\nLink: </schema>; rel=preload\r\n\r\n"
+                             "HTTP/1.1 200 OK\r\nETag: " + validator + "\r\nContent-Length: " +
+                             length + ", " + length + "\r\nContent-Length: " + length +
+                             "\r\nConnection: close\r\n\r\n" + body);
+            } else {
+                Reply(socket, 200, body, validator);
+            }
         }
     }
     struct Request { std::string phase; bool config; std::string etag; };
@@ -130,7 +163,8 @@ TEST(PanelUserSync, FailuresPreserveCommittedUsersAndValidatorsThenRevokeAndReco
     EXPECT_EQ(ready[1], "users-v1");
     for (const auto phase : {"config404", "config503", "config-invalid", "user404", "user500", "user-timeout",
              "user-http-malformed", "user-http-oversized", "user-http-truncated",
-             "user-json", "user-schema", "user-credentials", "unchanged", "invalid-candidate", "rejected-update"}) {
+             "user-json", "user-schema", "user-credentials", "unchanged", "invalid-candidate",
+             "config-updated-user500", "rejected-update"}) {
         SCOPED_TRACE(phase);
         panel.Enter(phase);
         panel.WaitCycles(*child);
@@ -138,7 +172,8 @@ TEST(PanelUserSync, FailuresPreserveCommittedUsersAndValidatorsThenRevokeAndReco
         const auto configs = panel.Headers(phase, true);
         EXPECT_FALSE(configs.empty());
         for (const auto& etag : configs) EXPECT_EQ(etag, "config-" + std::to_string(node));
-        if (!std::string_view(phase).starts_with("config")) {
+        if (!std::string_view(phase).starts_with("config") ||
+            std::string_view(phase) == "config-updated-user500") {
             const auto users = panel.Headers(phase, false);
             EXPECT_FALSE(users.empty());
             for (const auto& etag : users) EXPECT_EQ(etag, "users-v1");
@@ -158,6 +193,107 @@ TEST(PanelUserSync, FailuresPreserveCommittedUsersAndValidatorsThenRevokeAndReco
         ASSERT_FALSE(headers.empty());
         EXPECT_EQ(headers.front(), transition.previous);
     }
+    EXPECT_EQ(child->Stop(), 0);
+    panel.Join();
+    echo.Join();
+}
+
+TEST(PanelUserSync, FailedThenSuccessfulRolloverDoesNotInterruptAnAdmittedRelay) {
+    TempDir directory;
+    auto current = Socket::ReserveTcp();
+    auto blocked = Socket::Listen();
+    const auto node = current.Port(), replacement = blocked.Port();
+    auto persistent = Socket::Listen();
+    PeerThread relay([&] {
+        auto peer = persistent.Accept(6s);
+        for (int i = 0; i < 3; ++i) {
+            const auto bytes = peer.ReadExact(Payload.size(), 12s);
+            EXPECT_EQ(bytes, Payload);
+            peer.Write(bytes);
+        }
+    });
+    LoopServer echo(EchoPeer, "0.0.0.0");
+    SyncPanel panel(node, replacement);
+    PanelConfig(directory.Path(), panel.Port(), "rollover");
+    current.Close();
+    auto child = Start(directory.Path());
+    child->WaitForLog("Panel configuration ready: tag=panel/rollover/1/vless/");
+
+    auto link = Socket::Connect(node);
+    link.Write(VlessRequest(persistent.Port(), Payload, 1, "127.0.0.1", UserA));
+    EXPECT_EQ(link.ReadExact(Payload.size() + 2, 3s), std::string("\0\0", 2) + std::string(Payload));
+
+    panel.Enter("rejected-update");
+    panel.WaitCycles(*child);
+    const auto configs = panel.Headers("rejected-update", true);
+    ASSERT_GE(configs.size(), 3u);
+    for (const auto& validator : configs) EXPECT_EQ(validator, "config-" + std::to_string(node));
+    const auto users = panel.Headers("rejected-update", false);
+    ASSERT_GE(users.size(), 2u);
+    for (const auto& validator : users) EXPECT_EQ(validator, "users-v1");
+    EXPECT_TRUE(Echo(node, echo.Port(), UserA, "127.0.0.2"));
+    EXPECT_FALSE(Echo(node, echo.Port(), UserB));
+    link.Write(Payload);
+    EXPECT_EQ(link.ReadExact(Payload.size(), 3s), Payload);
+
+    blocked.Close();
+    panel.WaitForValidators(*child, "rejected-update",
+        "config-" + std::to_string(replacement), "users-v2");
+    EXPECT_FALSE(Listening(node));
+    EXPECT_TRUE(Echo(replacement, echo.Port(), UserB));
+    EXPECT_FALSE(Echo(replacement, echo.Port(), UserA));
+    EXPECT_FALSE(Echo(replacement, echo.Port(), UserB, "127.0.0.2"));
+    link.Write(Payload);
+    EXPECT_EQ(link.ReadExact(Payload.size(), 3s), Payload);
+    link.Close();
+    relay.Join();
+    EXPECT_EQ(child->Stop(), 0);
+    panel.Join();
+    echo.Join();
+}
+
+TEST(PanelUserSync, SameEndpointSwitchesTransportForNewConnectionsOnly) {
+    TempDir directory;
+    auto current = Socket::ReserveTcp();
+    const auto node = current.Port();
+    auto persistent = Socket::Listen();
+    PeerThread relay([&] {
+        auto peer = persistent.Accept(6s);
+        for (int i = 0; i < 2; ++i) {
+            const auto bytes = peer.ReadExact(Payload.size(), 10s);
+            EXPECT_EQ(bytes, Payload);
+            peer.Write(bytes);
+        }
+    });
+    LoopServer echo(EchoPeer);
+    SyncPanel panel(node, 0);
+    PanelConfig(directory.Path(), panel.Port(), "same-endpoint");
+    current.Close();
+    auto child = Start(directory.Path());
+    child->WaitForLog("Panel configuration ready: tag=panel/same-endpoint/1/vless/");
+    auto link = Socket::Connect(node);
+    link.Write(VlessRequest(persistent.Port(), Payload, 1, "127.0.0.1", UserA));
+    EXPECT_EQ(link.ReadExact(Payload.size() + 2, 3s), std::string("\0\0", 2) + std::string(Payload));
+
+    panel.Enter("same-endpoint-upgrade");
+    panel.WaitForValidators(*child, "same-endpoint-upgrade", "config-upgrade", "users-v2");
+    auto upgraded = Socket::Connect(node);
+    upgraded.Write("GET /new HTTP/1.1\r\nHost: localhost\r\n"
+                   "Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                   + VlessRequest(echo.Port(), Payload, 1, "127.0.0.1", UserB));
+    std::string response;
+    while (!response.ends_with("\r\n\r\n")) {
+        ASSERT_LT(response.size(), 1024u);
+        response += upgraded.ReadExact(1, 1s);
+    }
+    EXPECT_TRUE(response.starts_with("HTTP/1.1 101 "));
+    EXPECT_EQ(upgraded.ReadExact(Payload.size() + 2, 3s),
+        std::string("\0\0", 2) + std::string(Payload));
+
+    link.Write(Payload);
+    EXPECT_EQ(link.ReadExact(Payload.size(), 3s), Payload);
+    link.Close();
+    relay.Join();
     EXPECT_EQ(child->Stop(), 0);
     panel.Join();
     echo.Join();

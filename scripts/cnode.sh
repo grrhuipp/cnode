@@ -112,30 +112,11 @@ install_dependency() {
 }
 
 # ============================================================================
-# cnode 二进制安装/更新
+# 发布候选准备（不修改现有文件）
 # ============================================================================
 
-install_cnode() {
-    BINARY_UPDATED=0
-    CONFIG_UPDATED=0
-    install_dependency curl curl
-    install_dependency jq jq
-
-    mkdir -p "$INSTALL_DIR"
-
-    DEBUG_FILE="${debug_file:-false}"
-    case "$DEBUG_FILE" in
-        true|false) ;;
-        *)
-            echo "无效的 debug_file: $DEBUG_FILE（仅支持 true/false）"
-            exit 1
-            ;;
-    esac
-
+prepare_binary() {
     ASSET_NAME="cnode-linux-amd64"
-
-    # 获取远程 build_id。GitHub API 在部分机房偶发不可达，API 失败时
-    # 回退到 release 直链下载，只跳过 build_id 强校验。
     RELEASE_TAG="${v:-cnode-latest}"
     if [ "$RELEASE_TAG" = "latest" ]; then
         RELEASE_API_URL="https://api.github.com/repos/$REPO/releases/latest"
@@ -144,171 +125,70 @@ install_cnode() {
         RELEASE_API_URL="https://api.github.com/repos/$REPO/releases/tags/$RELEASE_TAG"
         RELEASE_ASSET_BASE="https://github.com/$REPO/releases/download/$RELEASE_TAG"
     fi
-    RELEASE_INFO=$(curl -fsSL --connect-timeout 10 --retry 2 \
+    RELEASE_INFO=$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 \
         -H "Accept: application/vnd.github+json" \
         -H "User-Agent: cnode-installer" \
-        "$RELEASE_API_URL" 2>/dev/null || true)
-
-    REMOTE_ID=""
-    REMOTE_VERSION=""
-    if [ -n "$RELEASE_INFO" ]; then
-        REMOTE_ID=$(echo "$RELEASE_INFO" \
-            | jq -r '.body // ""' 2>/dev/null \
-            | sed -n 's/.*build_id: \([^,[:space:]]*\).*/\1/p' \
-            | head -1)
-        if [ -n "$REMOTE_ID" ]; then
-            REMOTE_VERSION="release:$REMOTE_ID"
-        else
-            echo "警告: 无法解析远程 build_id，将跳过版本号校验。"
-        fi
-    else
-        echo "警告: 无法获取远程版本信息，回退到 release 直链下载。"
+        "$RELEASE_API_URL" 2>/dev/null) || RELEASE_INFO=""
+    REMOTE_ID=$(printf '%s' "$RELEASE_INFO" | jq -r '.body // ""' 2>/dev/null \
+        | sed -n 's/.*build_id: \([^,[:space:]]*\).*/\1/p' | head -1)
+    if [ -z "$REMOTE_ID" ]; then
+        echo "警告: 找不到发布 build_id，将只校验二进制的版本标识。"
     fi
 
-    DEBUG_PATH="$INSTALL_DIR/$ASSET_NAME.debug"
-
-    # 比对本地版本，相同则跳过
-    LOCAL_ID=""
-    if [ -x "$BIN_PATH" ]; then
-        LOCAL_ID=$(timeout 3 "$BIN_PATH" -v 2>/dev/null | tr -d '[:space:]')
+    if ! download_release_asset "$ASSET_NAME" "$INSTALL_STAGE/cnode.new" \
+        || ! chmod 0755 "$INSTALL_STAGE/cnode.new" \
+        || ! NEW_ID=$(timeout 3 "$INSTALL_STAGE/cnode.new" -v 2>/dev/null); then
+        echo "错误: cnode 下载失败或候选无法执行。" >&2
+        return 1
     fi
-
-    NEED_BINARY_UPDATE=1
-    if [ -n "$REMOTE_VERSION" ] && [ "$LOCAL_ID" = "$REMOTE_VERSION" ]; then
-        NEED_BINARY_UPDATE=0
-    fi
-
-    LATEST_URL=""
-    if [ -n "$RELEASE_INFO" ]; then
-        LATEST_URL=$(echo "$RELEASE_INFO" \
-            | jq -r --arg asset "$ASSET_NAME" '.assets[] | select(.name == $asset) | .browser_download_url' 2>/dev/null \
-            | head -1)
-    fi
-
-    if [ -z "$LATEST_URL" ] || [ "$LATEST_URL" = "null" ]; then
-        LATEST_URL="$RELEASE_ASSET_BASE/$ASSET_NAME"
-    fi
-
-    NEED_DEBUG_DOWNLOAD=0
-    DEBUG_URL=""
-    if [ "$DEBUG_FILE" = "true" ]; then
-        NEED_DEBUG_DOWNLOAD=1
-        if [ -n "$RELEASE_INFO" ]; then
-            DEBUG_URL=$(echo "$RELEASE_INFO" \
-                | jq -r --arg asset "$ASSET_NAME.debug" '.assets[] | select(.name == $asset) | .browser_download_url' 2>/dev/null \
-                | head -1)
-        fi
-        if [ -z "$DEBUG_URL" ] || [ "$DEBUG_URL" = "null" ]; then
-            DEBUG_URL="$RELEASE_ASSET_BASE/$ASSET_NAME.debug"
-        fi
-    fi
-
-    if [ "$NEED_BINARY_UPDATE" -eq 0 ] && [ "$NEED_DEBUG_DOWNLOAD" -eq 0 ]; then
-        migrate_timeouts_config || exit 1
-        echo "cnode 已是最新版本: $REMOTE_VERSION"
-        return 0
-    fi
-
-    if [ "$NEED_BINARY_UPDATE" -eq 1 ]; then
-
-        UPDATE_TARGET="$REMOTE_VERSION"
-        if [ -z "$UPDATE_TARGET" ]; then
-            UPDATE_TARGET="release:$RELEASE_TAG"
-        fi
-        echo "更新 cnode: ${LOCAL_ID:-none} -> $UPDATE_TARGET"
-        BINARY_TMP=$(mktemp "$INSTALL_DIR/.cnode.XXXXXX") || exit 1
-        if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 \
-            "$LATEST_URL" -o "$BINARY_TMP" || [ ! -s "$BINARY_TMP" ] ||
-            ! chmod 0755 "$BINARY_TMP"; then
-            rm -f "$BINARY_TMP"
-            echo "cnode 下载失败，保留原二进制和运行中的服务。"
-            exit 1
-        fi
-
-        # Validate the candidate before replacing the executable. Atomic rename
-        # leaves a running process on its old inode until main restarts it.
-        NEW_ID=$(timeout 3 "$BINARY_TMP" -v 2>/dev/null | tr -d '[:space:]')
-        if [ -z "$NEW_ID" ] || { [ -n "$REMOTE_VERSION" ] && [ "$NEW_ID" != "$REMOTE_VERSION" ]; }; then
-            rm -f "$BINARY_TMP"
-            echo "版本校验失败，保留原二进制: 期望 ${REMOTE_VERSION:-有效版本标识}，实际 $NEW_ID"
-            exit 1
-        fi
-        if ! migrate_timeouts_config; then
-            rm -f "$BINARY_TMP"
-            exit 1
-        fi
-        if ! mv -f "$BINARY_TMP" "$BIN_PATH"; then
-            if [ "$CONFIG_UPDATED" -eq 1 ]; then
-                if ! cp -p "$MIGRATION_BACKUP" "$MIGRATION_TMP" || ! mv "$MIGRATION_TMP" "$CONFIG_JSON"; then
-                    echo "错误: 二进制替换及配置回滚失败；原配置备份: $MIGRATION_BACKUP"
-                    exit 1
-                fi
-            fi
-            rm -f "$BINARY_TMP"
-            echo "cnode 替换失败，保留原二进制。"
-            exit 1
-        fi
-        BINARY_UPDATED=1
-        echo "cnode 已更新: $NEW_ID"
-    else
-        migrate_timeouts_config || exit 1
-        echo "cnode 已是最新版本: $REMOTE_VERSION"
-    fi
-
-    if [ "$NEED_DEBUG_DOWNLOAD" -eq 1 ]; then
-        echo "下载符号文件: $DEBUG_PATH"
-        DEBUG_TMP=$(mktemp "$INSTALL_DIR/.cnode-debug.XXXXXX") || exit 1
-        if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 \
-            "$DEBUG_URL" -o "$DEBUG_TMP" || [ ! -s "$DEBUG_TMP" ] ||
-            ! chmod 0644 "$DEBUG_TMP" || ! mv -f "$DEBUG_TMP" "$DEBUG_PATH"; then
-            rm -f "$DEBUG_TMP"
-            echo ".debug 文件下载失败，保留原符号文件。"
-            exit 1
-        fi
-        echo ".debug 文件已下载: $DEBUG_PATH"
-    fi
-}
-
-# ============================================================================
-# geodata 更新（下载完成后替换；失败时保留旧文件）
-# ============================================================================
-
-update_geodata() {
-    GEODATA_UPDATED=0
-    install_dependency curl curl || return 1
-    mkdir -p "$CONFIG_DIR" || return 1
-    GEO_TMP_DIR=$(mktemp -d "$CONFIG_DIR/.geodata.XXXXXX") || return 1
-
-    if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 \
-        "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat" \
-        -o "$GEO_TMP_DIR/geoip.dat" \
-        || ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 \
-        "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat" \
-        -o "$GEO_TMP_DIR/geosite.dat" \
-        || [ ! -s "$GEO_TMP_DIR/geoip.dat" ] || [ ! -s "$GEO_TMP_DIR/geosite.dat" ]; then
-        rm -f "$GEO_TMP_DIR/geoip.dat" "$GEO_TMP_DIR/geosite.dat"
-        rmdir "$GEO_TMP_DIR"
-        echo "geodata 下载失败或文件为空，保留现有数据。"
+    case "$NEW_ID" in
+        release:?*)
+            case "${NEW_ID#release:}" in
+                *[!A-Za-z0-9._-]*) NEW_ID="" ;;
+            esac
+            ;;
+        *) NEW_ID="" ;;
+    esac
+    if [ -z "$NEW_ID" ] || { [ -n "$REMOTE_ID" ] && [ "$NEW_ID" != "release:$REMOTE_ID" ]; }; then
+        echo "错误: cnode 候选版本标识不符合发布版本。" >&2
         return 1
     fi
 
-    for GEO_FILE in geoip.dat geosite.dat; do
-        if cmp -s "$GEO_TMP_DIR/$GEO_FILE" "$CONFIG_DIR/$GEO_FILE"; then
-            rm -f "$GEO_TMP_DIR/$GEO_FILE"
-            echo "$GEO_FILE 已是最新数据"
-        else
-            if ! chmod 0644 "$GEO_TMP_DIR/$GEO_FILE" \
-                || ! mv -f "$GEO_TMP_DIR/$GEO_FILE" "$CONFIG_DIR/$GEO_FILE"; then
-                rm -f "$GEO_TMP_DIR/geoip.dat" "$GEO_TMP_DIR/geosite.dat"
-                rmdir "$GEO_TMP_DIR"
-                echo "$GEO_FILE 替换失败。"
-                return 1
-            fi
-            GEODATA_UPDATED=1
-            echo "已更新: $GEO_FILE"
+    if [ "${debug_file:-false}" = "true" ]; then
+        if ! download_release_asset "$ASSET_NAME.debug" "$INSTALL_STAGE/$ASSET_NAME.debug.new" \
+            || ! chmod 0644 "$INSTALL_STAGE/$ASSET_NAME.debug.new"; then
+            echo "错误: 下载 .debug 文件失败。" >&2
+            return 1
         fi
-    done
-    rmdir "$GEO_TMP_DIR"
+    fi
+}
+
+download_release_asset() {
+    ASSET_URL=$(printf '%s' "$RELEASE_INFO" \
+        | jq -r --arg asset "$1" '.assets[]? | select(.name == $asset) | .browser_download_url // empty' \
+            2>/dev/null | head -1)
+    curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 \
+        "${ASSET_URL:-$RELEASE_ASSET_BASE/$1}" -o "$2" && [ -s "$2" ]
+}
+
+prepare_geo_file() {
+    # 仅比较摘要，不让远端校验文件决定要读取的本地路径。
+    if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 "$1" -o "$2" \
+        || [ ! -s "$2" ] \
+        || ! CHECKSUM=$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 "$1.sha256sum") \
+        || ! CANDIDATE_HASH=$(sha256sum < "$2") \
+        || [ "${CHECKSUM%%[[:space:]]*}" != "${CANDIDATE_HASH%% *}" ] \
+        || ! chmod 0644 "$2"; then
+        echo "错误: $3 下载失败、文件为空或 SHA-256 不匹配。" >&2
+        return 1
+    fi
+}
+
+prepare_geodata() {
+    prepare_geo_file "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat" \
+        "$CONFIG_STAGE/geoip.dat.new" geoip.dat &&
+    prepare_geo_file "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat" \
+        "$CONFIG_STAGE/geosite.dat.new" geosite.dat
 }
 
 # ============================================================================
@@ -411,80 +291,75 @@ download_sidecar() {
 # 配置文件校验
 # ============================================================================
 
-ensure_config_json_valid() {
-    if [ ! -f "$CONFIG_JSON" ]; then
-        return 0
-    fi
-
-    # Never guess repairs for broken input, or publish a case-folded collision.
-    if ! jq -e '
-        def validkeys:
-            if type == "object" then
-                ((keys_unsorted | map(ascii_downcase)) as $keys |
-                    ($keys | length) == ($keys | unique | length)) and
-                all(.[]; validkeys)
-            elif type == "array" then all(.[]; validkeys)
-            else true end;
-        type == "object" and validkeys and
-        all(to_entries[] | select(.key | ascii_downcase == "panels");
-            .value | type == "array" and all(.[]; type == "object"))
-    ' "$CONFIG_JSON" >/dev/null 2>&1; then
-        echo "错误: config.json 无效或存在大小写冲突的字段，保留原文件，请手动修复"
-        return 1
-    fi
+inspect_config_json() {
+    # 普通 jq 对象会吞掉同名键；从流事件检查每个打开的对象，再重建原文档。
+    jq -n --stream --argjson migrate "$2" '
+        def checked_events(events):
+            foreach events as $event ([];
+                $event[0] as $path |
+                if ($event | length) == 1 then .[:(($path | length) - 1)]
+                else
+                    reduce range(([(length - 1), 0] | max); ($path | length)) as $i (.;
+                        $path[$i] as $key |
+                        if ($key | type) == "string" then
+                            ($key | ascii_downcase) as $folded |
+                            if .[$i][$folded] then error("config.json 中存在重复或大小写冲突的字段")
+                            else .[$i][$folded] = true end
+                        else .[$i] = {} end)
+                end;
+                $event);
+        def uint32:
+            type == "number" and . >= 0 and . <= 4294967295 and floor == .;
+        [fromstream(checked_events(inputs))] |
+        if length != 1 or (.[0] | type) != "object" then
+            error("config.json 必须包含一个 JSON 对象")
+        else .[0] end |
+        if any(to_entries[] | select(.key | ascii_downcase | IN("log", "dns", "limits"));
+            .value | type != "object") then
+            error("log、dns 和 limits 必须是对象")
+        else . end |
+        if any(to_entries[] | select(.key | ascii_downcase == "panels");
+            .value | type != "array" or any(.[]; type != "object")) then
+            error("panels 必须是对象数组")
+        else . end |
+        (keys_unsorted | map(select(ascii_downcase == "timeouts")) | .[0]) as $timeouts |
+        if $timeouts == null then empty
+        elif (.[$timeouts] | type) != "object" then error("timeouts 必须是对象")
+        else
+            .[$timeouts] as $settings |
+            ($settings | keys_unsorted | map(select(ascii_downcase == "idle")) | .[0]) as $idle |
+            if any($settings | to_entries[] | select(.key | ascii_downcase |
+                    IN("handshake", "dial", "write", "connidle", "uplinkonly", "downlinkonly"));
+                    .value | ((uint32 and (tostring | test("^[0-9]+$"))) | not)) then
+                error("timeouts 字段必须是 uint32 整数")
+            elif $idle == null then empty
+            elif any($settings | keys_unsorted[]; ascii_downcase == "connidle") then
+                error("timeouts 同时包含 idle 和 connIdle")
+            elif ($settings[$idle] | uint32 | not) or $settings[$idle] == 0 then
+                error("timeouts.idle 必须是 uint32 正整数")
+            elif $migrate then
+                .[$timeouts] |= with_entries(
+                    if .key == $idle then .key = "connIdle" | .value |= floor else . end)
+            else empty end
+        end
+    ' "$1"
 }
 
-migrate_timeouts_config() {
-    CONFIG_UPDATED=0
-    [ -f "$CONFIG_JSON" ] || return 0
-    ensure_config_json_valid || return 1
-
-    if ! jq -e '
-        all(to_entries[] | select(.key | ascii_downcase == "timeouts");
-            .value | type == "object")
-    ' "$CONFIG_JSON" >/dev/null 2>&1; then
-        echo "错误: timeouts 必须是对象，保留原配置和二进制"
+prepare_config() {
+    CONFIG_REVISION=$(file_revision "$CONFIG_JSON") || return 1
+    [ "$CONFIG_REVISION" != missing ] || return 0
+    if ! cp -p "$CONFIG_JSON" "$CONFIG_STAGE/config.json.old" \
+        || ! inspect_config_json "$CONFIG_STAGE/config.json.old" true > "$CONFIG_STAGE/config.json.new"; then
+        echo "错误: 无法验证或迁移 config.json，保留现有文件。" >&2
         return 1
     fi
-    if ! jq -e '
-        any(to_entries[] | select(.key | ascii_downcase == "timeouts");
-            .value | keys_unsorted | any(ascii_downcase == "idle"))
-    ' "$CONFIG_JSON" >/dev/null 2>&1; then
-        return 0
+    config_still_current || return 1
+    if [ -s "$CONFIG_STAGE/config.json.new" ]; then
+        cp --attributes-only --preserve=mode,ownership \
+            "$CONFIG_STAGE/config.json.old" "$CONFIG_STAGE/config.json.new"
+    else
+        rm -f "$CONFIG_STAGE/config.json.new"
     fi
-
-    MIGRATION_BACKUP=$(mktemp "$CONFIG_JSON.before-connIdle.XXXXXX") || return 1
-    MIGRATION_TMP=$(mktemp "$CONFIG_JSON.XXXXXX") || {
-        rm -f "$MIGRATION_BACKUP"
-        return 1
-    }
-    # 先快照再变换，保留文件元数据和不透明值；两种字段并存时不猜测取值。
-    if ! cp -p "$CONFIG_JSON" "$MIGRATION_BACKUP" ||
-        ! cp -p "$MIGRATION_BACKUP" "$MIGRATION_TMP" ||
-        ! jq '
-            (keys_unsorted | map(select(ascii_downcase == "timeouts")) | .[0]) as $timeouts |
-            .[$timeouts] |= (
-                (keys_unsorted | map(select(ascii_downcase == "idle")) | .[0]) as $idle |
-                if any(keys_unsorted[]; ascii_downcase == "connidle") then
-                    error("timeouts 同时包含 idle 和 connIdle")
-                elif (.[$idle] | type) != "number" then
-                    error("timeouts.idle 必须是正整数")
-                elif .[$idle] < 1 or .[$idle] > 4294967295 or (.[$idle] | floor) != .[$idle] then
-                    error("timeouts.idle 必须是 uint32 正整数")
-                else with_entries(if .key == $idle then .key = "connIdle" else . end) end
-            )
-        ' "$MIGRATION_BACKUP" > "$MIGRATION_TMP"; then
-        rm -f "$MIGRATION_TMP" "$MIGRATION_BACKUP"
-        echo "错误: timeouts.idle 迁移失败，保留原配置和二进制"
-        return 1
-    fi
-    if ! cmp -s "$CONFIG_JSON" "$MIGRATION_BACKUP" || ! mv "$MIGRATION_TMP" "$CONFIG_JSON"; then
-        rm -f "$MIGRATION_TMP"
-        echo "错误: 配置已变化或迁移写入失败，保留原文件；备份: $MIGRATION_BACKUP"
-        return 1
-    fi
-    CONFIG_UPDATED=1
-    echo "已迁移 timeouts.idle -> timeouts.connIdle；原配置备份: $MIGRATION_BACKUP"
 }
 
 # ============================================================================
@@ -523,7 +398,7 @@ upsert_panel() {
              | if $key  != "" then .tlskey = $key else . end')
     fi
 
-    ensure_config_json_valid || exit 1
+    inspect_config_json "$CONFIG_JSON" false >/dev/null || exit 1
 
     # Match keys case-insensitively, but preserve names, values and unrelated
     # configuration spelling. Panel identity itself remains case-sensitive.
@@ -542,44 +417,241 @@ upsert_panel() {
 }
 
 # ============================================================================
+# 更新事务
+# ============================================================================
+
+# 同一文件系统内逐个原子替换；每次替换前已备齐该批文件的回滚副本。
+# fd 9 保持到整个部署退出，避免另一份脚本在侧车和 panel 仍在写入时开始更新。
+lock_installation() {
+    mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" || return 1
+    exec 9<"$INSTALL_DIR"
+    if ! flock -nx 9; then
+        echo "错误: 另一项部署或更新正在进行，或无法获取部署锁。" >&2
+        return 1
+    fi
+}
+
+file_revision() {
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+        echo "错误: 更新目标不是普通文件: $1" >&2
+        return 1
+    elif [ -f "$1" ]; then
+        # 不使用 ctime：创建回滚硬链接和 rename 都会改变它。
+        stat -c '%d:%i:%f:%u:%g:%s:%y' -- "$1"
+    else
+        echo missing
+    fi
+}
+
+update_paths() {
+    case "$1" in
+        cnode|cnode-linux-amd64.debug) TARGET="$INSTALL_DIR/$1"; STAGED="$INSTALL_STAGE/$1" ;;
+        *) TARGET="$CONFIG_DIR/$1"; STAGED="$CONFIG_STAGE/$1" ;;
+    esac
+}
+
+config_still_current() {
+    EXPECTED_CONFIG="$CONFIG_REVISION"
+    if [ -f "$CONFIG_STAGE/config.json.after" ] && [ ! -e "$CONFIG_STAGE/config.json.new" ]; then
+        IFS= read -r EXPECTED_CONFIG < "$CONFIG_STAGE/config.json.after" || return 1
+    fi
+    CURRENT_CONFIG=$(file_revision "$CONFIG_JSON") || return 1
+    if [ "$CURRENT_CONFIG" != "$EXPECTED_CONFIG" ] ||
+        { [ "$EXPECTED_CONFIG" = "$CONFIG_REVISION" ] && [ "$EXPECTED_CONFIG" != missing ] &&
+            ! cmp -s "$CONFIG_JSON" "$CONFIG_STAGE/config.json.old"; }; then
+        echo "错误: config.json 已在更新期间变更，保留该编辑并中止更新。" >&2
+        return 1
+    fi
+}
+
+plan_update() {
+    for FILE in cnode geoip.dat geosite.dat cnode-linux-amd64.debug config.json; do
+        update_paths "$FILE"
+        [ -f "$STAGED.new" ] || continue
+        BEFORE=$(file_revision "$TARGET") || return 1
+        if [ "$FILE" != config.json ] && { [ "$FILE" != cnode ] || [ -x "$TARGET" ]; } &&
+            cmp -s "$STAGED.new" "$TARGET"; then
+            continue
+        fi
+        if [ "$FILE" != config.json ] && [ "$BEFORE" != missing ]; then
+            ln -T "$TARGET" "$STAGED.old" || return 1
+        fi
+        printf '%s\n' "$BEFORE" > "$STAGED.before" || return 1
+        file_revision "$STAGED.new" > "$STAGED.after" || return 1
+        CHANGED_FILES="$CHANGED_FILES $FILE"
+        if [ "$FILE" != cnode-linux-amd64.debug ]; then
+            RUNTIME_CHANGED=1
+        fi
+    done
+}
+
+publish_update() {
+    config_still_current || return 1
+    for FILE in $CHANGED_FILES; do
+        update_paths "$FILE"
+        IFS= read -r BEFORE < "$STAGED.before" || return 1
+        CURRENT=$(file_revision "$TARGET") || return 1
+        if [ "$CURRENT" != "$BEFORE" ]; then
+            echo "错误: $FILE 在更新期间变更。" >&2
+            return 1
+        fi
+        # 先登记尝试；若 rename 未发生，候选仍在暂存目录，回滚会跳过。
+        ATTEMPTED_FILES="$FILE $ATTEMPTED_FILES"
+        if ! mv -fT "$STAGED.new" "$TARGET"; then
+            echo "错误: 无法替换 $FILE。" >&2
+            return 1
+        fi
+        config_still_current || return 1
+    done
+    if [ -f "$CONFIG_STAGE/config.json.after" ]; then
+        MIGRATION_BACKUP=$(mktemp "$CONFIG_JSON.before-connIdle.XXXXXX") || return 1
+        cp -p "$CONFIG_STAGE/config.json.old" "$MIGRATION_BACKUP" || return 1
+    fi
+}
+
+restart_service() {
+    systemctl restart "$SERVICE_NAME" && sleep 1 && systemctl is-active --quiet "$SERVICE_NAME"
+}
+
+abort_update() {
+    trap - 0
+    trap '' HUP INT TERM
+    ROLLBACK_FAILED=0
+    RECOVERY_CONFIG="$CONFIG_REVISION"
+    for FILE in $ATTEMPTED_FILES; do
+        update_paths "$FILE"
+        [ ! -e "$STAGED.new" ] || continue
+        if ! IFS= read -r BEFORE < "$STAGED.before" ||
+            ! IFS= read -r AFTER < "$STAGED.after" ||
+            ! CURRENT=$(file_revision "$TARGET") || [ "$CURRENT" != "$AFTER" ]; then
+            echo "错误: $FILE 已被其他操作变更，不覆盖当前文件。" >&2
+            ROLLBACK_FAILED=1
+            continue
+        fi
+        if [ "$BEFORE" = missing ]; then
+            rm -f "$TARGET" || ROLLBACK_FAILED=1
+        elif [ ! -f "$STAGED.old" ]; then
+            echo "错误: $FILE 的回滚副本不可用。" >&2
+            ROLLBACK_FAILED=1
+        else
+            if [ "$FILE" = config.json ]; then
+                RECOVERY_CONFIG=$(file_revision "$STAGED.old") || ROLLBACK_FAILED=1
+            fi
+            mv -fT "$STAGED.old" "$TARGET" || ROLLBACK_FAILED=1
+        fi
+    done
+    if [ "$RESTART_ATTEMPTED" -eq 1 ]; then
+        if [ "$ROLLBACK_FAILED" -eq 1 ] ||
+            ! CURRENT_CONFIG=$(file_revision "$CONFIG_JSON") || [ "$CURRENT_CONFIG" != "$RECOVERY_CONFIG" ] ||
+            { [ "$RECOVERY_CONFIG" = "$CONFIG_REVISION" ] && [ -f "$CONFIG_STAGE/config.json.old" ] &&
+                ! cmp -s "$CONFIG_JSON" "$CONFIG_STAGE/config.json.old"; }; then
+            echo "错误: 无法确认旧文件和配置均已恢复，不再启动服务。" >&2
+            ROLLBACK_FAILED=1
+        elif ! restart_service; then
+            echo "错误: 旧文件已恢复，但服务恢复失败；请检查 journalctl -u $SERVICE_NAME。" >&2
+            ROLLBACK_FAILED=1
+        fi
+    fi
+    if [ "$ROLLBACK_FAILED" -eq 0 ]; then
+        if [ -n "$MIGRATION_BACKUP" ]; then
+            rm -f "$MIGRATION_BACKUP" || ROLLBACK_FAILED=1
+        fi
+        rm -rf "$INSTALL_STAGE" "$CONFIG_STAGE" || ROLLBACK_FAILED=1
+        if [ "$ROLLBACK_FAILED" -eq 0 ] && [ -n "$ATTEMPTED_FILES" ]; then
+            echo "更新已回滚，恢复原文件。" >&2
+        fi
+    fi
+    if [ "$ROLLBACK_FAILED" -eq 1 ]; then
+        echo "错误: 更新恢复未完成，请检查暂存目录 $INSTALL_STAGE 和 $CONFIG_STAGE。" >&2
+    fi
+    exit 1
+}
+
+update_installation() {
+    INSTALL_STAGE="$INSTALL_DIR/.cnode-update"
+    CONFIG_STAGE="$CONFIG_DIR/.cnode-update"
+    if [ -e "$INSTALL_STAGE" ] || [ -L "$INSTALL_STAGE" ] ||
+        [ -e "$CONFIG_STAGE" ] || [ -L "$CONFIG_STAGE" ]; then
+        echo "错误: 上次更新尚未清理，请检查 $INSTALL_STAGE 和 $CONFIG_STAGE。" >&2
+        return 1
+    fi
+    CONFIG_REVISION=""
+    MIGRATION_BACKUP=""
+    CHANGED_FILES=""
+    ATTEMPTED_FILES=""
+    RUNTIME_CHANGED=0
+    RESTART_ATTEMPTED=0
+    trap 'abort_update' 0
+    trap 'exit 1' HUP INT TERM
+    mkdir -m 0700 "$INSTALL_STAGE" "$CONFIG_STAGE" || exit 1
+    prepare_config || exit 1
+    install_dependency curl curl || exit 1
+    prepare_binary && prepare_geodata && config_still_current && plan_update && publish_update || exit 1
+
+    if [ "$WAS_ACTIVE" -eq 1 ] && [ "$RUNTIME_CHANGED" -eq 1 ] &&
+        systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+        config_still_current || exit 1
+        RESTART_ATTEMPTED=1
+        if ! restart_service; then
+            echo "错误: 新版本服务未能启动，正在恢复原状态。" >&2
+            exit 1
+        fi
+    fi
+    config_still_current || exit 1
+    trap - 0 HUP INT TERM
+    if ! rm -rf "$INSTALL_STAGE" "$CONFIG_STAGE"; then
+        echo "错误: 更新已提交，但无法清理暂存目录。" >&2
+        return 1
+    fi
+    if [ -n "$MIGRATION_BACKUP" ]; then
+        echo "已迁移 timeouts.idle -> timeouts.connIdle；原配置备份: $MIGRATION_BACKUP"
+    fi
+    if [ -n "$CHANGED_FILES" ]; then
+        echo "更新完成:$CHANGED_FILES"
+    else
+        echo "二进制及 geodata 已是最新版本: $NEW_ID"
+    fi
+}
+
+# ============================================================================
 # 主流程
 # ============================================================================
 
 main() {
     parse_options "$@"
 
-    if ! has_deploy_options; then
-        WAS_ACTIVE=0
-        if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-            WAS_ACTIVE=1
-        fi
-        update_geodata || exit 1
-        install_cnode
-        if [ "$WAS_ACTIVE" -eq 1 ] && { [ "$GEODATA_UPDATED" -eq 1 ] || [ "${BINARY_UPDATED:-0}" -eq 1 ] || [ "${CONFIG_UPDATED:-0}" -eq 1 ]; }; then
-            systemctl restart "$SERVICE_NAME" || exit 1
-        fi
-        exit 0
+    case "${debug_file:-false}" in
+        true|false) ;;
+        *)
+            echo "无效的 debug_file: $debug_file（仅支持 true/false）" >&2
+            exit 1
+            ;;
+    esac
+    DEPLOY=0
+    WAS_ACTIVE=0
+    if has_deploy_options; then
+        DEPLOY=1
+        for req in $REQUIRED_OPTIONS; do
+            eval "value=\$$req"
+            if [ -z "$value" ]; then
+                echo "缺少必填选项: -$req"
+                usage
+            fi
+        done
     fi
 
-    for req in $REQUIRED_OPTIONS; do
-        eval "value=\$$req"
-        if [ -z "$value" ]; then
-            echo "缺少必填选项: -$req"
-            usage
-        fi
-    done
+    install_dependency jq jq && install_dependency flock util-linux && lock_installation || exit 1
+    if [ "$DEPLOY" -eq 0 ] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+        WAS_ACTIVE=1
+    fi
+    update_installation || exit 1
+    [ "$DEPLOY" -eq 1 ] || exit 0
 
-    update_geodata || exit 1
-    install_cnode
     install_service
     init_config
     upsert_panel
 
-    # 重启 cnode
-    systemctl restart "$SERVICE_NAME"
-    sleep 1
-
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
+    if restart_service; then
         echo ""
         echo "========================================="
         echo " cnode 部署成功"

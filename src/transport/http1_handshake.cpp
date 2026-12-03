@@ -2,6 +2,7 @@
 #include "common/binary_text_codec.hpp"
 
 #include "common/const_buffer_span.hpp"
+#include "common/ip_address.hpp"
 #include "infra/log.hpp"
 #include "transport/http_headers.hpp"
 #include "transport/tcp_stream.hpp"
@@ -595,7 +596,9 @@ void LogHeadReadFailure(std::string_view scope, uint64_t conn_id, common::ErrorC
     if (error == common::ErrorCode::SOCKET_EOF) {
         LOG_CONN_DEBUG(conn_id, "{} peer closed while reading HTTP/1 message head", scope);
     } else if (error == common::ErrorCode::PROTOCOL_DECODE_FAILED) {
-        LOG_CONN_DEBUG(conn_id, "{} HTTP/1 message head too large or incomplete", scope);
+        LOG_CONN_DEBUG(conn_id, "{} invalid, oversized or incomplete HTTP/1 message head", scope);
+    } else if (error == common::ErrorCode::PROTOCOL_UNSUPPORTED) {
+        LOG_CONN_DEBUG(conn_id, "{} unsupported HTTP/1 transfer coding", scope);
     }
 }
 
@@ -609,23 +612,209 @@ constexpr std::string_view kSwitchingProtocolsResponse =
 constexpr std::string_view kSwitchingProtocolsFields =
     kSwitchingProtocolsResponse.substr(0, kSwitchingProtocolsResponse.size() - 2);
 
-}  // namespace
+// RFC 9110 7.2 / RFC 3986 3.2.2-3: Host is a URI host, not necessarily a
+// DNS name. Empty is defined for a target without an authority.
+bool IsValidHttp1Host(std::string_view value) {
+    if (value.empty()) return true;
+    constexpr std::string_view kNamePunctuation = "-._~!$&'()*+,;=";
+    const auto is_name_char = [](unsigned char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9');
+    };
+    if (value.front() == '[') {
+        const auto close = value.find(']');
+        if (close == std::string_view::npos) return false;
+        const auto literal = value.substr(1, close - 1);
+        if (literal.starts_with('v') || literal.starts_with('V')) {
+            const auto dot = literal.find('.');
+            if (dot == std::string_view::npos || dot < 2 || dot + 1 == literal.size() ||
+                !std::ranges::all_of(literal.substr(1, dot - 1),
+                    [](char ch) { return common::HexDigitValue(ch) >= 0; }) ||
+                !std::ranges::all_of(literal.substr(dot + 1), [&](char ch) {
+                    return is_name_char(ch) || ch == ':' ||
+                           kNamePunctuation.find(ch) != std::string_view::npos;
+                })) return false;
+        } else {
+            if (literal.find('%') != std::string_view::npos) return false;
+            const auto ip = common::ParseLiteral(literal);
+            if (!ip || !ip->is_v6()) return false;
+        }
+        value.remove_prefix(close + 1);
+    } else {
+        const auto colon = value.find(':');
+        const auto name = value.substr(0, colon);
+        if (name.empty()) return false;
+        for (size_t i = 0; i < name.size(); ++i) {
+            const char ch = name[i];
+            if (is_name_char(ch) || kNamePunctuation.find(ch) != std::string_view::npos) continue;
+            if (ch != '%' || name.size() - i < 3 ||
+                common::HexDigitValue(name[i + 1]) < 0 ||
+                common::HexDigitValue(name[i + 2]) < 0) return false;
+            i += 2;
+        }
+        if (colon == std::string_view::npos) return true;
+        value.remove_prefix(colon);
+    }
+    // The RFC port grammar is *DIGIT; an empty port has no effect.
+    return value.empty() || (value.front() == ':' &&
+        std::ranges::all_of(value.substr(1), [](char ch) { return ch >= '0' && ch <= '9'; }));
+}
 
-net::awaitable<tl::expected<Http1ResponseHead, common::ErrorCode>>
-ReadHttp1ResponseHead(AsyncStream& stream, Http1HeadReadLimits limits) {
-    Http1ResponseHead response;
-    size_t total_head_bytes = 0;
+// RFC 9112 6.3 / RFC 9110 5.6.1: combine all field lines, ignore empty
+// list members, and accept only equal, representable decimal lengths.
+bool ReadContentLengths(std::string_view value, std::optional<uint64_t>& length) {
+    while (!value.empty()) {
+        const auto comma = value.find(',');
+        const auto part = TrimHttpOws(value.substr(0, comma));
+        if (!part.empty()) {
+            uint64_t bytes = 0;
+            const auto [last, ec] = std::from_chars(part.data(), part.data() + part.size(), bytes);
+            if (ec != std::errc{} || last != part.data() + part.size() ||
+                (length && *length != bytes)) return false;
+            length = bytes;
+        }
+        if (comma == std::string_view::npos) break;
+        value.remove_prefix(comma + 1);
+    }
+    return true;
+}
+
+struct Http1TransferCodings {
+    bool chunked = false;
+    bool final_chunked = false;
+    bool unsupported = false;
+};
+
+// Parse transfer-coding parameters before looking for the next list comma:
+// quoted values can contain commas. The field parser has checked CTLs.
+bool ReadTransferCodings(std::string_view value, Http1TransferCodings& codings) {
+    const auto consume_token = [&value] {
+        size_t length = 0;
+        while (length < value.size() && IsValidHttpHeaderName(value.substr(length, 1))) ++length;
+        const auto token = value.substr(0, length);
+        value.remove_prefix(length);
+        return token;
+    };
+    while (!value.empty()) {
+        value = TrimHttpOws(value);
+        if (value.empty()) break;
+        if (value.front() == ',') {
+            value.remove_prefix(1);
+            continue;
+        }
+        const auto coding = consume_token();
+        if (coding.empty()) return false;
+        const bool chunked = common::EqualsAsciiCI(coding, "chunked");
+        if (chunked && codings.chunked) return false;
+        codings.chunked |= chunked;
+        codings.final_chunked = chunked;
+        codings.unsupported |= !chunked;
+        for (;;) {
+            value = TrimHttpOws(value);
+            if (value.empty() || value.front() == ',') break;
+            // Chunked defines no parameters (RFC 9112 7.1).
+            if (value.front() != ';' || chunked) return false;
+            value = TrimHttpOws(value.substr(1));
+            if (consume_token().empty()) return false;
+            value = TrimHttpOws(value);
+            if (!value.starts_with('=')) return false;
+            value = TrimHttpOws(value.substr(1));
+            if (!value.starts_with('"')) {
+                if (consume_token().empty()) return false;
+                continue;
+            }
+            size_t end = 1;
+            for (; end < value.size(); ++end) {
+                if (value[end] == '"') break;
+                if (value[end] == '\\') ++end;
+            }
+            if (end >= value.size()) return false;
+            value.remove_prefix(end + 1);
+        }
+    }
+    return true;
+}
+
+enum class Http1FieldError { Malformed, UnsupportedCoding };
+
+struct Http1Fields {
+    std::optional<std::string_view> host;
+    std::optional<Http1ReadFraming> framing;
+};
+
+// The single header pass is shared by both receivers. HTTP/1.0 TE is
+// faulty regardless of body presence; otherwise bodyless responses apply
+// rule 1 before CL/TE framing (RFC 9112 6.1 and 6.3).
+tl::expected<Http1Fields, Http1FieldError> ParseHttp1Fields(
+    std::string_view fields, bool http11, bool request, bool bodyless = false) {
+    Http1Fields result;
+    std::optional<uint64_t> length;
+    Http1TransferCodings codings;
+    bool has_length = false;
+    bool has_transfer_encoding = false;
+    while (fields != "\r\n") {
+        const size_t end = fields.find("\r\n");
+        if (end == std::string_view::npos) return tl::unexpected(Http1FieldError::Malformed);
+        std::string_view name, value;
+        if (!SplitAndValidateHttpHeaderLine(fields.substr(0, end), name, value))
+            return tl::unexpected(Http1FieldError::Malformed);
+        fields.remove_prefix(end + 2);
+        if (request && common::EqualsAsciiCI(name, "Host")) {
+            if (result.host || !IsValidHttp1Host(value))
+                return tl::unexpected(Http1FieldError::Malformed);
+            result.host = value;
+        } else if (common::EqualsAsciiCI(name, "Transfer-Encoding")) {
+            has_transfer_encoding = true;
+            if (!http11 || (!bodyless && !ReadTransferCodings(value, codings)))
+                return tl::unexpected(Http1FieldError::Malformed);
+        } else if (!bodyless && common::EqualsAsciiCI(name, "Content-Length")) {
+            has_length = true;
+            if (!ReadContentLengths(value, length))
+                return tl::unexpected(Http1FieldError::Malformed);
+        }
+    }
+    if (request && http11 && !result.host)
+        return tl::unexpected(Http1FieldError::Malformed);
+    if (bodyless) {
+        result.framing = Http1BodyContentLength{0};
+    } else if (has_transfer_encoding) {
+        // Reject TE+CL rather than interpreting ambiguous framing. A request
+        // also has to end its coding list with chunked.
+        if (has_length || (!codings.chunked && !codings.unsupported) ||
+            (request && !codings.final_chunked))
+            return tl::unexpected(Http1FieldError::Malformed);
+        if (codings.unsupported) return tl::unexpected(Http1FieldError::UnsupportedCoding);
+        result.framing = Http1BodyChunked{};
+    } else if (has_length) {
+        if (!length) return tl::unexpected(Http1FieldError::Malformed);
+        result.framing = Http1BodyContentLength{*length};
+    }
+    return result;
+}
+
+std::string_view ExtractStartLine(std::string_view head) {
+    return head.substr(0, head.find("\r\n"));
+}
+
+// `initial` holds bytes already consumed while sniffing the protocol.
+net::awaitable<tl::expected<void, common::ErrorCode>> ReadHttp1MessageHead(
+    AsyncStream& stream, Http1MessageHead& head, std::span<const uint8_t> initial = {},
+    Http1HeadReadLimits limits = {});
+
+net::awaitable<tl::expected<void, common::ErrorCode>> ReadHttp1Response(
+    AsyncStream& stream, Http1ResponseHead& response, Http1HeadReadLimits limits,
+    bool accept_switch) {
     for (;;) {
         auto remaining_limits = limits;
         if (limits.max_head_bytes != 0) {
-            if (total_head_bytes >= limits.max_head_bytes)
+            if (response.header_bytes >= limits.max_head_bytes)
                 co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-            remaining_limits.max_head_bytes -= total_head_bytes;
+            remaining_limits.max_head_bytes -= response.header_bytes;
         }
         auto read = co_await ReadHttp1MessageHead(stream, response.head, {}, remaining_limits);
         if (!read) co_return tl::unexpected(read.error());
-        total_head_bytes += response.head.header_end;
-        if (limits.max_head_bytes == 0 && total_head_bytes > 256 * 1024)
+        response.header_bytes += response.head.header_end;
+        if (limits.max_head_bytes == 0 && response.header_bytes > 256 * 1024)
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         const auto text = response.head.Text();
         const auto line = ExtractStartLine(text);
@@ -638,65 +827,24 @@ ReadHttp1ResponseHead(AsyncStream& stream, Http1HeadReadLimits limits) {
         int status = 0;
         const auto [end, ec] = std::from_chars(
             token.data(), token.data() + token.size(), status);
-        if ((version != "HTTP/1.0" && version != "HTTP/1.1") ||
+        const bool http11 = version == "HTTP/1.1";
+        if ((!http11 && version != "HTTP/1.0") ||
             token.size() != 3 || ec != std::errc{} ||
             end != token.data() + token.size() || status < 100 || status > 599 ||
             !IsValidHttpHeaderValue(rest))
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
 
-        std::optional<uint64_t> length;
-        bool transfer_encoding = false;
-        size_t coding_count = 0;
-        bool only_chunked = true;
-        size_t offset = line.size() + 2;
-        while (offset < text.size() - 2) {
-            const size_t end_line = text.find("\r\n", offset);
-            if (end_line == std::string_view::npos)
-                co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-            std::string_view name, value;
-            if (!SplitAndValidateHttpHeaderLine(
-                    text.substr(offset, end_line - offset), name, value))
-                co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-            offset = end_line + 2;
-            if (common::EqualsAsciiCI(name, "Content-Length")) {
-                uint64_t parsed = 0;
-                const auto [last, error] = std::from_chars(
-                    value.data(), value.data() + value.size(), parsed);
-                if (value.empty() || error != std::errc{} ||
-                    last != value.data() + value.size() || (length && *length != parsed))
-                    co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-                length = parsed;
-            } else if (common::EqualsAsciiCI(name, "Transfer-Encoding")) {
-                transfer_encoding = true;
-                while (!value.empty()) {
-                    const size_t comma = value.find(',');
-                    const auto coding = TrimHttpOws(value.substr(0, comma));
-                    value = comma == std::string_view::npos ? std::string_view{}
-                        : value.substr(comma + 1);
-                    if (coding.empty()) continue;
-                    ++coding_count;
-                    only_chunked &= common::EqualsAsciiCI(coding, "chunked");
-                }
-            }
-        }
-        if (status < 200) {
-            if (status == 101)
-                co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-            continue;
-        }
+        const auto fields = ParseHttp1Fields(text.substr(line.size() + 2), http11,
+            false, status < 200 || status == 204 || status == 304);
+        if (!fields)
+            co_return tl::unexpected(fields.error() == Http1FieldError::UnsupportedCoding
+                ? common::ErrorCode::PROTOCOL_UNSUPPORTED : common::ErrorCode::PROTOCOL_DECODE_FAILED);
+        if (status == 101 && (!accept_switch || !http11))
+            co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+        if (status < 200 && status != 101) continue;
         response.status = status;
-        response.header_bytes = total_head_bytes;
-        // RFC 9112 6.3 rule 1: representation metadata on 304 is not a body.
-        if (status == 204 || status == 304) {
-            response.framing = Http1BodyContentLength{0};
-        } else if (transfer_encoding) {
-            if (version == "HTTP/1.0" || length || coding_count != 1 || !only_chunked)
-                co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-            response.framing = Http1BodyChunked{};
-        } else if (length) {
-            response.framing = Http1BodyContentLength{*length};
-        }
-        co_return response;
+        response.framing = fields->framing.value_or(Http1BodyUntilClose{});
+        co_return tl::expected<void, common::ErrorCode>{};
     }
 }
 
@@ -738,6 +886,7 @@ net::awaitable<tl::expected<void, common::ErrorCode>> ReadHttp1MessageHead(
         if (initial.empty()) {
             common::MultiBuffer mb = co_await stream.ReadMultiBuffer();
             common::BufferGuard first = mb.pop_front();
+            if (!mb.empty()) stream.PrependReadMultiBuffer(std::move(mb));
             if (!first || first->IsEmpty()) {
                 co_return tl::unexpected(common::ErrorCode::SOCKET_EOF);
             }
@@ -833,10 +982,17 @@ net::awaitable<tl::expected<void, common::ErrorCode>> ReadHttp1MessageHead(
     }
 }
 
-std::string_view ExtractStartLine(std::string_view head) {
-    return head.substr(0, head.find("\r\n"));
+}  // namespace
+
+net::awaitable<tl::expected<void, common::ErrorCode>> ReadHttp1ResponseHead(
+    AsyncStream& stream, Http1ResponseHead& response, Http1HeadReadLimits limits) {
+    return ReadHttp1Response(stream, response, limits, false);
 }
 
+namespace {
+
+// Keeps the transport's tolerant space-delimited line parsing; callers still
+// apply their own method and target constraints.
 Http1RequestLine ParseHttp1RequestLine(std::string_view request_line) {
     Http1RequestLine line;
     const size_t first_space = request_line.find(' ');
@@ -860,8 +1016,6 @@ Http1RequestLine ParseHttp1RequestLine(std::string_view request_line) {
     }
     return line;
 }
-
-namespace {
 
 // Visits the value (leading whitespace removed) of each `name` field line in
 // order until `visit` returns true; returns whether it did.
@@ -911,6 +1065,8 @@ size_t CountHeadersCI(std::string_view head, std::string_view name) {
     return count;
 }
 
+namespace {
+
 bool HeaderContainsTokenCI(std::string_view value, std::string_view token) {
     while (!value.empty()) {
         const size_t comma = value.find(',');
@@ -924,6 +1080,8 @@ bool HeaderContainsTokenCI(std::string_view value, std::string_view token) {
     }
     return false;
 }
+
+}  // namespace
 
 void AppendRequestStart(HeaderBlockBuffer& request,
                         std::string_view method,
@@ -953,22 +1111,6 @@ bool HeaderListContainsTokenCI(std::string_view head,
     return VisitHeaderValuesCI(head, name, [token](std::string_view value) {
         return HeaderContainsTokenCI(value, token);
     });
-}
-
-bool HasStatusCode(std::string_view status_line, std::string_view code) {
-    if (!status_line.starts_with("HTTP/")) {
-        return false;
-    }
-    size_t pos = status_line.find(' ');
-    if (pos == std::string_view::npos) {
-        return false;
-    }
-    while (pos < status_line.size() && status_line[pos] == ' ') {
-        ++pos;
-    }
-    const std::string_view rest = status_line.substr(pos);
-    return rest.starts_with(code) &&
-           (rest.size() == code.size() || rest[code.size()] == ' ');
 }
 
 void RecordExtractedRealIp(std::string_view head,
@@ -1118,7 +1260,10 @@ net::awaitable<tl::expected<Http1Request, common::ErrorCode>> ReadHttp1Request(
     const std::string_view text = request.head.Text();
     request.start_line = ExtractStartLine(text);
     request.line = ParseHttp1RequestLine(request.start_line);
-    request.host = common::TrimAscii(ExtractHeaderValueCI(text, "Host"));
+    const bool http11 = request.line.version == "HTTP/1.1";
+    const auto fields = ParseHttp1Fields(text.substr(request.start_line.size() + 2),
+        http11, true);
+    if (fields) request.host = fields->host.value_or(std::string_view{});
     LOG_CONN_TRACE(conn_id,
         "{} request line='{}' method='{}' path='{}' host='{}' bytes={}",
         scope,
@@ -1127,6 +1272,21 @@ net::awaitable<tl::expected<Http1Request, common::ErrorCode>> ReadHttp1Request(
         PublicHttpTargetForLog(request.line.target),
         PublicHttpTargetForLog(request.host),
         request.head.size);
+    const bool valid_line = (http11 || request.line.version == "HTTP/1.0") &&
+        IsValidHttpHeaderName(request.line.method) &&
+        IsValidHttpHeaderValue(request.start_line);
+    if (!fields || !valid_line) {
+        const bool unsupported = valid_line && fields.error() == Http1FieldError::UnsupportedCoding;
+        constexpr std::string_view kBadRequest =
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        constexpr std::string_view kUnsupportedCoding =
+            "HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        if (!co_await WriteFullToStream(stream, unsupported ? kUnsupportedCoding : kBadRequest))
+            co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
+        co_return tl::unexpected(unsupported ? common::ErrorCode::PROTOCOL_UNSUPPORTED
+                                            : common::ErrorCode::PROTOCOL_DECODE_FAILED);
+    }
+    request.body_framing = fields->framing;
     co_return std::move(request);
 }
 
@@ -1197,21 +1357,19 @@ ExecuteHttp1UpgradeClientHandshake(
             co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
         }
     }
-    Http1MessageHead head;
-    if (auto read = co_await ReadHttp1MessageHead(stream, head); !read) {
+    Http1ResponseHead parsed;
+    if (auto read = co_await ReadHttp1Response(stream, parsed, {}, true); !read) {
         LogHeadReadFailure(scope, conn_id, read.error());
         co_return tl::unexpected(read.error());
     }
-    const std::string_view response = head.Text();
-    const std::string_view status_line = ExtractStartLine(response);
-    if (!HasStatusCode(status_line, "101")) {
+    if (parsed.status != 101) {
         LOG_CONN_DEBUG(conn_id, "{} client upgrade rejected", scope);
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
-    if (!HasWebSocketUpgradeHeaders(response)) {
+    if (!HasWebSocketUpgradeHeaders(parsed.head.Text())) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
-    co_return std::move(head);
+    co_return std::move(parsed.head);
 }
 
 net::awaitable<bool> WriteFullToStream(AsyncStream& stream, std::string_view bytes) {
@@ -1349,17 +1507,16 @@ net::awaitable<TransportBuildResult> DoHttp1ClientHandshake(
         }
     }
     {
-        Http1MessageHead head;
-        if (auto read = co_await ReadHttp1MessageHead(*stream, head); !read) {
+        Http1ResponseHead response;
+        if (auto read = co_await ReadHttp1ResponseHead(*stream, response); !read) {
             LogHeadReadFailure("HTTP", conn_id, read.error());
             co_return tl::unexpected(read.error());
         }
-        const std::string_view status_line = ExtractStartLine(head.Text());
-        if (!HasStatusCode(status_line, "200")) {
+        if (response.status != 200) {
             LOG_CONN_DEBUG(conn_id, "HTTP client request rejected");
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         }
-        MoveReadAhead(*stream, head);
+        MoveReadAhead(*stream, response.head);
     }
     LOG_CONN_DEBUG(conn_id, "HTTP client handshake completed (host={} path={})",
                    PublicHttpTargetForLog(host), PublicHttpTargetForLog(req_path));
@@ -1384,6 +1541,10 @@ net::awaitable<TransportBuildResult> DoHttpUpgradeServerHandshake(
     if (!HasWebSocketUpgradeHeaders(request->head.Text())) {
         LOG_CONN_DEBUG(conn_id, "HTTPUpgrade server received invalid upgrade headers");
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+    }
+    // The switch cannot interrupt an HTTP request body (RFC 9110 7.8).
+    if (request->MayHaveBody()) {
+        co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
     if (RejectHostMismatch(kScope, conn_id,
                            ResolveConfiguredHttpHost(cfg.host, &cfg.headers),
@@ -1445,6 +1606,9 @@ net::awaitable<TransportBuildResult> DoWsServerHandshake(
         common::TrimAscii(ExtractHeaderValueCI(text, "Sec-WebSocket-Version")) != "13") {
         LOG_CONN_DEBUG(conn_id, "WebSocket server received invalid upgrade request");
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+    }
+    if (request->MayHaveBody()) {
+        co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
     if (!PathMatchesExactly(ws_cfg.path, request->line.target)) {
         LogPathMismatch(kScope, conn_id, ws_cfg.path, request->line.target);

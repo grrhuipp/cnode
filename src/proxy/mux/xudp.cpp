@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -33,8 +34,6 @@ constexpr size_t kMaxFlows = 16 * 1024;
 // no sub-session is attached; beyond, datagrams drop.
 constexpr size_t kMaxQueuedDatagrams = 256;
 constexpr size_t kMaxQueuedBytes = 512 * 1024;
-// Datagrams waiting for ring room toward one Worker; beyond, they drop.
-constexpr size_t kMaxRelayBacklog = 1024;
 // Concurrent attachments of this Worker's sub-sessions to remote flows.
 constexpr size_t kMaxClientSlots = 64 * 1024;
 
@@ -114,6 +113,24 @@ private:
     }
 };
 
+// Timer cancellation enqueues the existing wait operation; unlike sending a
+// channel value, it needs no new allocation after the waiter was installed.
+void WakeAttachment(net::steady_timer* timer) noexcept {
+    if (timer) (void)timer->cancel();
+}
+
+struct AttachmentWait final : common::CancellationSubscription {
+    explicit AttachmentWait(net::steady_timer& wake) noexcept : wake(wake) {}
+    net::steady_timer& wake;
+    bool cancelled = false;
+
+private:
+    void OnCancellation(common::Cancellation) noexcept override {
+        cancelled = true;
+        WakeAttachment(&wake);
+    }
+};
+
 }  // namespace
 
 class XudpSessionTable;
@@ -148,8 +165,8 @@ public:
 
     void AttachLocal(XudpClient& client);
     void DetachLocal(XudpClient& client) noexcept;
-    void AttachRemote(uint32_t from, uint32_t slot, uint32_t generation);
-    void DetachRemote(uint32_t from, uint32_t slot, uint32_t generation) noexcept;
+    void AttachRemote(uint32_t from, uint32_t slot, uint64_t generation);
+    void DetachRemote() noexcept;
     void PushUplink(common::MultiBuffer datagram) noexcept;
     // A local carrier waits here instead of losing datagrams to a full
     // flow queue: the wait holds back its Mux connection. False once the
@@ -176,7 +193,7 @@ private:
     struct Remote {
         uint32_t from;
         uint32_t slot;
-        uint32_t generation;
+        uint64_t generation;
     };
 
     void OnTimeout() noexcept override { Close(); }
@@ -191,6 +208,9 @@ private:
     net::io_context& io_context_;
     routing::Dispatcher& dispatcher_;
     routing::DispatchPolicy policy_;
+    // The initiating carrier can detach while this flow waits to route.
+    // Keep its retired publication reachable on the Origin Worker.
+    const std::shared_ptr<const app::InboundHandler> inbound_owner_;
     const app::AdmissionEnvironment& admission_;
     app::StatsShard& stats_;
     infra::TimeoutsConfig timeouts_;
@@ -295,6 +315,8 @@ XudpSession::XudpSession(const XudpDispatchEnvironment& environment,
     , io_context_(environment.io_context)
     , dispatcher_(environment.dispatcher)
     , policy_(environment.policy)
+    , inbound_owner_(environment.inbound_owner
+          ? environment.inbound_owner->weak_from_this().lock() : nullptr)
     , admission_(environment.admission)
     , stats_(environment.stats)
     , timeouts_(environment.timeouts)
@@ -338,13 +360,12 @@ void XudpSession::Close() noexcept {
     const auto self = weak_from_this().lock();
     closed_ = true;
     TimeoutEvent::Cancel();
+    DetachCurrentAttachment();
     cancellation_.Stop(common::ErrorCode::CANCELLED);
     uplink_.Clear();
     parked_.Clear();
     WakeReader();
     WakeCarrier();
-    DetachCurrentAttachment();
-    TimeoutEvent::Cancel();
     table_.Erase(key_, this);
     ownership.Release();
     if (relay_ && token != 0) relay_->ReleaseToken(std::exchange(token, 0));
@@ -354,8 +375,8 @@ void XudpSession::DetachCurrentAttachment() noexcept {
     if (auto* client = std::exchange(local_, nullptr)) {
         client->ForgetReplyRoom();
         client->Release();
+        (void)reply_room_signal_.try_send(IoErrorCode{});
     }
-    (void)reply_room_signal_.try_send(IoErrorCode{});
     if (remote_) {
         const auto remote = *std::exchange(remote_, std::nullopt);
         relay_->ForgetAttachment(remote.from, remote.slot, remote.generation);
@@ -394,7 +415,7 @@ void XudpSession::DetachLocal(XudpClient& client) noexcept {
     Unattached();
 }
 
-void XudpSession::AttachRemote(uint32_t from, uint32_t slot, uint32_t generation) {
+void XudpSession::AttachRemote(uint32_t from, uint32_t slot, uint64_t generation) {
     if (closed_) {
         relay_->SendDetached(from, slot, generation);
         return;
@@ -408,13 +429,9 @@ void XudpSession::AttachRemote(uint32_t from, uint32_t slot, uint32_t generation
     while (parked_.Pop(datagram)) Deliver(std::move(datagram));
 }
 
-void XudpSession::DetachRemote(uint32_t from, uint32_t slot, uint32_t generation) noexcept {
-    relay_->ForgetAttachment(from, slot, generation);
-    if (!remote_ || remote_->from != from || remote_->slot != slot ||
-        remote_->generation != generation) {
-        return;
-    }
-    remote_.reset();
+void XudpSession::DetachRemote() noexcept {
+    // Publish the acknowledgement before arming the flow's idle expiry.
+    DetachCurrentAttachment();
     Unattached();
 }
 
@@ -500,11 +517,11 @@ net::awaitable<void> XudpSession::WriteMultiBuffer(common::MultiBuffer mb) {
 
 size_t XudpRelay::AttachmentKeyHash::operator()(const AttachmentKey& key) const noexcept {
     return static_cast<size_t>(common::Mix64(
-        (uint64_t{key.slot} << 32 | key.generation) ^ (uint64_t{key.from} << 56)));
+        key.generation ^ (uint64_t{key.from} << 32 | key.slot)));
 }
 
 XudpRelay::XudpRelay(net::io_context& io_context, std::shared_ptr<Mesh> mesh, size_t index)
-    : endpoint_(*this, io_context, std::move(mesh), index) {}
+    : peers_(mesh->Size()), endpoint_(*this, io_context, std::move(mesh), index) {}
 
 XudpRelay::~XudpRelay() = default;
 
@@ -514,10 +531,7 @@ void XudpRelay::Shutdown() noexcept {
     endpoint_.Shutdown();
     tokens_.clear();
     attachments_.clear();
-    for (auto& slot : slots_) {
-        slot.client = nullptr;
-        slot.wake = nullptr;
-    }
+    peers_.clear();
 }
 
 uint32_t XudpRelay::Index() const noexcept { return static_cast<uint32_t>(endpoint_.Index()); }
@@ -533,94 +547,96 @@ void XudpRelay::ReleaseToken(uint64_t token) noexcept {
     common::MaybeShrinkHashContainer(tokens_);
 }
 
-void XudpRelay::BindAttachment(uint32_t from, uint32_t slot, uint32_t generation,
+void XudpRelay::BindAttachment(uint32_t from, uint32_t slot, uint64_t generation,
                                XudpSession& session) {
-    attachments_.insert_or_assign(AttachmentKey{from, slot, generation}, &session);
+    attachments_.emplace(AttachmentKey{from, slot, generation}, &session);
 }
 
-void XudpRelay::ForgetAttachment(uint32_t from, uint32_t slot, uint32_t generation) noexcept {
+void XudpRelay::ForgetAttachment(uint32_t from, uint32_t slot, uint64_t generation) noexcept {
     attachments_.erase(AttachmentKey{from, slot, generation});
     common::MaybeShrinkHashContainer(attachments_);
 }
 
-// Owner -> client control messages are bounded by construction: one Attached
-// and one Detached per attachment, and a client reuses an attachment slot only
-// after the Detached that ends it arrives.
-void XudpRelay::SendAttached(uint32_t to, uint32_t slot, uint32_t generation) noexcept {
-    (void)endpoint_.TryPost(to, XudpRelayMessage{
-        .kind = XudpRelayKind::Attached, .slot = slot,
-        .generation = generation, .token = 0, .payload = nullptr}, SIZE_MAX);
+bool XudpRelay::SendControl(uint32_t to, XudpRelayMessage message) noexcept {
+    using Result = decltype(endpoint_)::DirectPostResult;
+    const auto result = endpoint_.TryPostDirect(to, message);
+    if (result == Result::Full) {
+        common::FailRuntime("xudp-relay", "reserved attachment capacity exhausted");
+    }
+    return result == Result::Posted;
 }
 
-void XudpRelay::SendReply(uint32_t to, uint32_t slot, uint32_t generation,
+void XudpRelay::SendAttached(uint32_t to, uint32_t slot, uint64_t generation) noexcept {
+    (void)SendControl(to, XudpRelayMessage{
+        .kind = XudpRelayKind::Attached, .slot = slot, .generation = generation});
+}
+
+void XudpRelay::SendReply(uint32_t to, uint32_t slot, uint64_t generation,
                           common::MultiBuffer datagram) noexcept {
     if (datagram.empty()) return;
-    (void)endpoint_.TryPost(to, XudpRelayMessage{
+    (void)endpoint_.TryPostDirect(to, XudpRelayMessage{
         .kind = XudpRelayKind::Reply, .slot = slot, .generation = generation,
-        .token = 0, .payload = datagram.pop_front().release()}, kMaxRelayBacklog);
+        .payload = datagram.pop_front().release()}, kDatagramWatermark);
 }
 
-void XudpRelay::SendDetached(uint32_t to, uint32_t slot, uint32_t generation) noexcept {
-    (void)endpoint_.TryPost(to, XudpRelayMessage{
-        .kind = XudpRelayKind::Detached, .slot = slot,
-        .generation = generation, .token = 0, .payload = nullptr}, SIZE_MAX);
+void XudpRelay::SendDetached(uint32_t to, uint32_t slot, uint64_t generation) noexcept {
+    (void)SendControl(to, XudpRelayMessage{
+        .kind = XudpRelayKind::Detached, .slot = slot, .generation = generation});
 }
 
 XudpRelay::Attachment XudpRelay::Open(uint32_t owner, uint64_t token, XudpClient& client) {
-    uint32_t index;
-    if (!free_slots_.empty()) {
-        index = free_slots_.back();
-        free_slots_.pop_back();
-    } else if (slots_.size() < kMaxClientSlots) {
-        index = static_cast<uint32_t>(slots_.size());
-        slots_.emplace_back();
-    } else {
+    auto& peer = peers_[owner];
+    if (live_slots_ == kMaxClientSlots || peer.live == kClientSlotsPerPeer) {
         throw IoSystemError(io_error::no_buffer_space, "XUDP attachment slots exhausted");
     }
-    auto& slot = slots_[index];
+    if (!endpoint_.PrepareDirectPeer(owner)) {
+        throw IoSystemError(io_error::operation_aborted, "XUDP relay stopped");
+    }
+    uint32_t index = peer.free;
+    if (index == UINT32_MAX) {
+        index = static_cast<uint32_t>(peer.slots.size());
+        peer.slots.emplace_back();
+    } else {
+        peer.free = peer.slots[index].next_free;
+    }
+    ++peer.live;
+    ++live_slots_;
     if (++next_generation_ == 0) ++next_generation_;
-    const uint32_t generation = next_generation_;
-    slot = ClientSlot{};
-    slot.generation = generation;
-    slot.busy = true;
-    slot.client = &client;
-    try {
-        endpoint_.Post(owner, XudpRelayMessage{
+    const uint64_t generation = next_generation_;
+    peer.slots[index] = ClientSlot{.generation = generation, .client = &client};
+    if (!SendControl(owner, XudpRelayMessage{
             .kind = XudpRelayKind::Attach, .slot = index,
-            .generation = generation, .token = token, .payload = nullptr});
-    } catch (...) {
-        slot.busy = false;
-        slot.client = nullptr;
-        free_slots_.push_back(index);
-        throw;
+            .generation = generation, .token = token})) {
+        FreeSlot(owner, index);
+        throw IoSystemError(io_error::operation_aborted, "XUDP relay stopped");
     }
     return Attachment{owner, index, generation};
 }
 
 net::awaitable<bool> XudpRelay::AwaitAttached(
     const Attachment& attachment, common::CancellationSource& cancellation) {
-    common::SignalChannel wake(endpoint_.Context().get_executor(), 1);
-    auto* slot = SlotFor(attachment.slot, attachment.generation);
-    if (!slot) co_return false;
+    auto* slot = SlotFor(attachment.owner, attachment.slot, attachment.generation);
+    if (!slot || slot->detached || slot->closed || cancellation.Stopped()) co_return false;
+    if (slot->attached) co_return true;
+    net::steady_timer wake(endpoint_.Context(), net::steady_timer::time_point::max());
     slot->wake = &wake;
     struct Leave {
         XudpRelay& relay;
         const Attachment& attachment;
         ~Leave() {
-            if (auto* slot = relay.SlotFor(attachment.slot, attachment.generation)) {
+            if (auto* slot = relay.SlotFor(attachment.owner, attachment.slot, attachment.generation)) {
                 slot->wake = nullptr;
             }
         }
     } leave{*this, attachment};
-    ChannelWait watch(wake);
+    AttachmentWait watch(wake);
     watch.Resubscribe(cancellation);
     for (;;) {
-        slot = SlotFor(attachment.slot, attachment.generation);
-        if (!slot || slot->detached) co_return false;
+        slot = SlotFor(attachment.owner, attachment.slot, attachment.generation);
+        if (!slot || slot->detached || slot->closed) co_return false;
         if (slot->attached) co_return true;
         if (watch.cancelled) co_return false;
-        auto [error] = co_await wake.async_receive(net::as_tuple(net::use_awaitable));
-        (void)error;
+        (void)co_await wake.async_wait(net::as_tuple(net::use_awaitable));
         if ((co_await net::this_coro::cancellation_state).cancelled() !=
             net::cancellation_type::none) {
             co_return false;
@@ -629,53 +645,76 @@ net::awaitable<bool> XudpRelay::AwaitAttached(
 }
 
 void XudpRelay::SendUplink(const Attachment& attachment, common::MultiBuffer datagram) noexcept {
-    const auto* slot = SlotFor(attachment.slot, attachment.generation);
-    if (!slot || slot->detached || datagram.empty()) return;
-    (void)endpoint_.TryPost(attachment.owner, XudpRelayMessage{
+    const auto* slot = SlotFor(attachment.owner, attachment.slot, attachment.generation);
+    if (!slot || slot->detached || slot->closed || datagram.empty()) return;
+    (void)endpoint_.TryPostDirect(attachment.owner, XudpRelayMessage{
         .kind = XudpRelayKind::Uplink, .slot = attachment.slot,
-        .generation = attachment.generation, .token = 0,
-        .payload = datagram.pop_front().release()}, kMaxRelayBacklog);
+        .generation = attachment.generation,
+        .payload = datagram.pop_front().release()}, kDatagramWatermark);
 }
 
 // The slot stays reserved until the flow Worker's Detached ends the
 // attachment, so open/close churn toward a Worker that does not drain is
 // bounded by the slots rather than by its rate.
 void XudpRelay::Close(const Attachment& attachment) noexcept {
-    auto* slot = SlotFor(attachment.slot, attachment.generation);
-    if (!slot) return;
+    auto* slot = SlotFor(attachment.owner, attachment.slot, attachment.generation);
+    if (!slot || slot->closed) return;
     slot->client = nullptr;
-    slot->wake = nullptr;
+    WakeAttachment(std::exchange(slot->wake, nullptr));
     if (slot->detached) {
-        FreeSlot(attachment.slot);
+        FreeSlot(attachment.owner, attachment.slot);
         return;
     }
     slot->closed = true;
-    (void)endpoint_.TryPost(attachment.owner, XudpRelayMessage{
-        .kind = XudpRelayKind::Detach, .slot = attachment.slot,
-        .generation = attachment.generation, .token = 0, .payload = nullptr}, SIZE_MAX);
-}
-
-void XudpRelay::FreeSlot(uint32_t index) noexcept {
-    auto& slot = slots_[index];
-    slot.busy = false;
-    slot.closed = false;
-    slot.client = nullptr;
-    slot.wake = nullptr;
-    try {
-        free_slots_.push_back(index);
-        if (free_slots_.size() == slots_.size() && slots_.size() > 64) {
-            std::deque<ClientSlot>{}.swap(slots_);
-            std::vector<uint32_t>{}.swap(free_slots_);
-        }
-    } catch (...) {
-        // The slot stays unused; its generation still guards stale messages.
+    if (!SendControl(attachment.owner, XudpRelayMessage{
+            .kind = XudpRelayKind::Detach, .slot = attachment.slot,
+            .generation = attachment.generation})) {
+        FreeSlot(attachment.owner, attachment.slot);
     }
 }
 
-XudpRelay::ClientSlot* XudpRelay::SlotFor(uint32_t slot, uint32_t generation) noexcept {
-    if (slot >= slots_.size()) return nullptr;
-    auto& entry = slots_[slot];
-    return entry.busy && entry.generation == generation ? &entry : nullptr;
+void XudpRelay::FreeSlot(uint32_t owner, uint32_t index) noexcept {
+    auto& peer = peers_[owner];
+    --live_slots_;
+    if (--peer.live == 0 && peer.slots.size() > 64) {
+        std::vector<ClientSlot>{}.swap(peer.slots);
+        peer.free = UINT32_MAX;
+        return;
+    }
+    peer.slots[index] = ClientSlot{.next_free = std::exchange(peer.free, index)};
+}
+
+XudpRelay::ClientSlot* XudpRelay::SlotFor(
+    uint32_t owner, uint32_t slot, uint64_t generation) noexcept {
+    auto& slots = peers_[owner].slots;
+    if (generation == 0 || slot >= slots.size()) return nullptr;
+    auto& entry = slots[slot];
+    return entry.generation == generation ? &entry : nullptr;
+}
+
+void XudpRelay::DetachClient(uint32_t owner, uint32_t index, uint64_t generation) noexcept {
+    auto* slot = SlotFor(owner, index, generation);
+    if (!slot || slot->detached) return;
+    if (slot->closed) {
+        FreeSlot(owner, index);
+        return;
+    }
+    slot->detached = true;
+    WakeAttachment(slot->wake);
+    // A refused client still waiting for attachment may claim again. An
+    // accepted client ends its Mux sub-session without issuing another Detach.
+    if (slot->attached && slot->client) slot->client->Release();
+}
+
+void XudpRelay::ReceivePeerClosed(size_t from) noexcept {
+    // The mesh has drained the peer's final control messages. Any remaining
+    // clients cannot get a reply, so resolve their attachments locally.
+    auto& slots = peers_[from].slots;
+    for (uint32_t index = 0; index < slots.size(); ++index) {
+        const auto generation = slots[index].generation;
+        if (generation == 0) continue;
+        DetachClient(static_cast<uint32_t>(from), index, generation);
+    }
 }
 
 // Every attachment draws exactly one Detached from here: on refusal, when the
@@ -688,68 +727,55 @@ void XudpRelay::ReceiveAttach(uint32_t from, const XudpRelayMessage& message) no
     }
     try {
         found->second->AttachRemote(from, message.slot, message.generation);
-    } catch (...) {
-        found->second->DetachRemote(from, message.slot, message.generation);
+    } catch (const std::bad_alloc&) {
+        // A failed binding leaves the existing flow and its carrier intact.
         SendDetached(from, message.slot, message.generation);
     }
 }
 
 void XudpRelay::Receive(size_t from, XudpRelayMessage& message) noexcept {
     const auto source = static_cast<uint32_t>(from);
-    try {
-        switch (message.kind) {
-        case XudpRelayKind::Attach:
-            ReceiveAttach(source, message);
-            return;
-        case XudpRelayKind::Uplink: {
-            const auto found = attachments_.find(
-                AttachmentKey{source, message.slot, message.generation});
-            if (found == attachments_.end()) return;
-            found->second->PushUplink(common::MultiBuffer{
-                common::BufferGuard{std::exchange(message.payload, nullptr)}});
-            return;
-        }
-        case XudpRelayKind::Detach: {
-            const auto found = attachments_.find(
-                AttachmentKey{source, message.slot, message.generation});
-            // Unbound: its Detached was already sent when the flow let it go.
-            if (found == attachments_.end()) return;
-            found->second->DetachRemote(source, message.slot, message.generation);
-            SendDetached(source, message.slot, message.generation);
-            return;
-        }
-        case XudpRelayKind::Attached: {
-            auto* slot = SlotFor(message.slot, message.generation);
-            if (!slot) return;
-            slot->attached = true;
-            if (slot->wake) (void)slot->wake->try_send(IoErrorCode{});
-            return;
-        }
-        case XudpRelayKind::Reply: {
-            auto* slot = SlotFor(message.slot, message.generation);
-            if (!slot || slot->detached || !slot->client) return;
+    switch (message.kind) {
+    case XudpRelayKind::Attach:
+        ReceiveAttach(source, message);
+        return;
+    case XudpRelayKind::Uplink: {
+        const auto found = attachments_.find(
+            AttachmentKey{source, message.slot, message.generation});
+        if (found == attachments_.end()) return;
+        found->second->PushUplink(common::MultiBuffer{
+            common::BufferGuard{std::exchange(message.payload, nullptr)}});
+        return;
+    }
+    case XudpRelayKind::Detach: {
+        const auto found = attachments_.find(
+            AttachmentKey{source, message.slot, message.generation});
+        // Unbound: its Detached was already sent when the flow let it go.
+        if (found == attachments_.end()) return;
+        found->second->DetachRemote();
+        return;
+    }
+    case XudpRelayKind::Attached: {
+        auto* slot = SlotFor(source, message.slot, message.generation);
+        if (!slot || slot->detached || slot->closed) return;
+        slot->attached = true;
+        WakeAttachment(slot->wake);
+        return;
+    }
+    case XudpRelayKind::Reply: {
+        auto* slot = SlotFor(source, message.slot, message.generation);
+        if (!slot || slot->detached || !slot->client) return;
+        try {
             (void)slot->client->PushReply(common::MultiBuffer{
                 common::BufferGuard{std::exchange(message.payload, nullptr)}});
-            return;
+        } catch (const std::bad_alloc&) {
+            // Loss of a reply does not affect its attachment.
         }
-        case XudpRelayKind::Detached: {
-            auto* slot = SlotFor(message.slot, message.generation);
-            if (!slot) return;
-            if (slot->closed) {
-                FreeSlot(message.slot);
-                return;
-            }
-            if (slot->detached) return;
-            slot->detached = true;
-            if (slot->wake) (void)slot->wake->try_send(IoErrorCode{});
-            // Taken over or ended: the sub-session ends. A refused one is
-            // still waiting for its acknowledgement and claims anew.
-            if (slot->attached && slot->client) slot->client->Release();
-            return;
-        }
-        }
-    } catch (...) {
-        // Allocation failure drops the message like a lost datagram.
+        return;
+    }
+    case XudpRelayKind::Detached:
+        DetachClient(source, message.slot, message.generation);
+        return;
     }
 }
 

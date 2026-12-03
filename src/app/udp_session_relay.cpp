@@ -1,10 +1,9 @@
 #include "app/udp_session_relay.hpp"
 
 #include "app/udp_ingress.hpp"
-#include "common/hash.hpp"
 
 #include <algorithm>
-#include <cstring>
+#include <new>
 #include <utility>
 
 namespace app {
@@ -62,22 +61,60 @@ void UdpSessionRelay::ReleaseToken(uint64_t token) noexcept {
 }
 
 void UdpSessionRelay::SendGone(uint32_t to, uint64_t token) noexcept {
-    // Gone is idempotent and answers every datagram of an unknown session: a
-    // dropped one is drawn again by the forwarder's next datagram, so beyond
-    // the backlog it drops like a datagram instead of growing per datagram.
+    // Best-effort invalidation saves a coordinator lookup. The forwarding
+    // Worker's fixed lease also retires the cache entry without new traffic.
     constexpr size_t kMaxBacklog = 1024;
     (void)endpoint_.TryPost(to, UdpRelayMessage{.kind = UdpRelayKind::Gone, .token = token,
                                                 .packet_id = 0, .client = {}, .payload = nullptr},
                             kMaxBacklog);
 }
 
-void UdpSessionRelay::AddRoute(uint32_t owner, uint64_t token, UdpIngress& ingress) {
-    routes_.insert_or_assign({owner, token}, &ingress);
+void UdpSessionRelay::AddRoute(
+    UdpSocketState& socket, const ClientSessionKey& client_key,
+    const BuildRequest& prepared,
+    SessionOwner owner, std::chrono::steady_clock::time_point deadline) noexcept {
+    constexpr size_t kMaxCachedRoutes = 64 * 1024;
+    const std::pair key{owner.worker, owner.token};
+    if (const auto existing = socket.remote_routes.find(client_key);
+        existing != socket.remote_routes.end()) {
+        if (existing->second.owner == owner) return;
+        RemoveRoute(existing->second);
+    }
+    if (routes_.size() >= kMaxCachedRoutes || routes_.contains(key)) return;
+
+    auto& reclaimer = socket.owner->reclaimer_;
+    try {
+        reclaimer.ReserveRow();
+        auto node = socket.remote_routes.try_emplace(client_key).first;
+        auto& route = node->second;
+        try {
+            routes_.emplace(key, &route);
+        } catch (const std::bad_alloc&) {
+            socket.remote_routes.erase(node);
+            return;
+        }
+        route.owner = owner;
+        route.relay = this;
+        route.socket = &socket;
+        route.client_key = &node->first;
+        route.configuration = prepared.settings;
+        reclaimer.Register(route, deadline,
+            [](UdpReclaimHook& hook, UdpReclaimHook::TimePoint) noexcept {
+                auto& expired = static_cast<UdpRemoteRoute&>(hook);
+                expired.relay->RemoveRoute(expired);
+            });
+    } catch (const std::bad_alloc&) {
+        // The decoded datagrams still use the resolved owner; only caching failed.
+    }
 }
 
-void UdpSessionRelay::RemoveRoute(uint32_t owner, uint64_t token) noexcept {
-    routes_.erase({owner, token});
-    common::MaybeShrinkHashContainer(routes_);
+void UdpSessionRelay::RemoveRoute(UdpRemoteRoute& route) noexcept {
+    auto& socket = *route.socket;
+    routes_.erase({route.owner.worker, route.owner.token});
+    socket.owner->reclaimer_.Unregister(route);
+    socket.remote_routes.erase(*route.client_key);
+    if (socket.remote_routes.empty()) decltype(socket.remote_routes){}.swap(socket.remote_routes);
+    if (routes_.empty()) decltype(routes_){}.swap(routes_);
 }
 
 void UdpSessionRelay::Forward(uint32_t owner, uint64_t token, uint64_t packet_id,
@@ -107,10 +144,7 @@ void UdpSessionRelay::Receive(size_t from, UdpRelayMessage& message) noexcept {
     }
     case UdpRelayKind::Gone: {
         const auto found = routes_.find({source, message.token});
-        if (found == routes_.end()) return;
-        auto* ingress = found->second;
-        routes_.erase(found);
-        ingress->ForgetRemoteRoute(source, message.token);
+        if (found != routes_.end()) RemoveRoute(*found->second);
         return;
     }
     }

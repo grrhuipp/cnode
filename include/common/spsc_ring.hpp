@@ -20,11 +20,11 @@ template <typename T, size_t Capacity>
              ((Capacity & (Capacity - 1)) == 0)
 class SpscRing final {
 public:
-    [[nodiscard]] bool TryPush(const T& value) noexcept {
+    [[nodiscard]] bool TryPush(const T& value, size_t watermark = Capacity) noexcept {
         const size_t tail = producer_.tail.load(std::memory_order_relaxed);
-        if (tail - producer_.cached_head == Capacity) {
+        if (tail - producer_.cached_head >= watermark) {
             producer_.cached_head = consumer_.head.load(std::memory_order_acquire);
-            if (tail - producer_.cached_head == Capacity) return false;
+            if (tail - producer_.cached_head >= watermark) return false;
         }
         std::memcpy(Slot(tail), &value, sizeof(T));
         producer_.tail.store(tail + 1, std::memory_order_release);

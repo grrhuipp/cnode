@@ -257,13 +257,14 @@ void ExerciseDispatch(Case which, bool controlled, common::ErrorCode reason = co
     common::DetectRulePolicy request_policy;
     if (which == Case::PolicyBlockedForce || which == Case::PolicyBlockedRoute ||
         which == Case::PolicyAllowed) {
-        request_policy.UpdateRule(
+        request_policy.Prepare(
             ctx.inbound.tag,
             std::make_shared<const common::DetectRulePolicy::RuleList>(
                 common::DetectRulePolicy::RuleList{{
                     .Pattern = std::regex(which == Case::PolicyAllowed
                         ? "198\\.51\\.100\\.1" : "192\\.0\\.2\\.1"),
                 }}));
+        request_policy.Finish(true);
     }
     Outbounds outbound_handlers(outbounds, io, dns_worker);
     app::DefaultDispatcher dispatcher(

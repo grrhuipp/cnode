@@ -214,10 +214,16 @@ private:
     size_t payload_capacity_ = 0;
 };
 
-// Embedded in an association row; its address is stable while registered.
-struct UdpAssociationHook final {
+// Embedded in a stable association or remote-route row.
+struct UdpReclaimHook {
     using TimePoint = std::chrono::steady_clock::time_point;
+    using Reclaim = void (*)(UdpReclaimHook&, TimePoint) noexcept;
+    TimePoint deadline{};
+    std::size_t heap_index = 0;
+    Reclaim reclaim = nullptr;
+};
 
+struct UdpAssociationHook final : UdpReclaimHook {
     UdpIngress* owner = nullptr;
     UdpSocketState* socket = nullptr;
     const ClientSessionKey* client_key = nullptr;
@@ -226,24 +232,27 @@ struct UdpAssociationHook final {
     // reclaimer re-checks it lazily when the row's deadline passes, so packets
     // never re-key the maintenance heap.
     TimePoint last_active{};
-    // Earliest instant the row may need reclaiming. Activity does not move
-    // it; a due open row is re-checked against its last activity and
-    // re-armed. min() marks a closed row, max() an open row that never expires.
-    TimePoint deadline{};
-    std::size_t heap_index = 0;
+};
+
+struct UdpRemoteRoute final : UdpReclaimHook {
+    SessionOwner owner;
+    UdpSessionRelay* relay = nullptr;
+    UdpSocketState* socket = nullptr;
+    const ClientSessionKey* client_key = nullptr;
+    // Keep the identity in the map key alive until the cache entry retires.
+    std::shared_ptr<const PreparedInboundSettings> configuration;
 };
 
 // Idle expiry of a row last active at `last_active`; max() when disabled.
 [[nodiscard]] UdpAssociationHook::TimePoint UdpAssociationExpiry(
     UdpAssociationHook::TimePoint last_active, std::chrono::seconds idle_timeout) noexcept;
 
-// Worker-local min-heap over association rows embedded in UdpIngress maps.
-// One maintenance event sleeps until the nearest row deadline and reclaims at
-// most a bounded batch per wake; no timer runs while no row can expire.
+// Worker-local min-heap over association and remote-route rows. One event
+// sleeps until the nearest deadline and reclaims a bounded batch per wake.
 class UdpAssociationReclaimer final : private transport::TimeoutEvent {
 public:
     using FailureCallback = void (*)(void*, std::exception_ptr);
-    using TimePoint = UdpAssociationHook::TimePoint;
+    using TimePoint = UdpReclaimHook::TimePoint;
 
     UdpAssociationReclaimer(transport::TimeoutScheduler& scheduler,
                             void* failure_context,
@@ -255,18 +264,16 @@ public:
     // The only allocating step: call before inserting a row so Register
     // cannot fail once the row exists.
     void ReserveRow();
-    void Register(UdpAssociationHook& hook, UdpIngress& owner,
-                  UdpSocketState& socket, const ClientSessionKey& client_key,
-                  std::chrono::seconds idle_timeout, TimePoint deadline) noexcept;
+    void Register(UdpReclaimHook& hook, TimePoint deadline, UdpReclaimHook::Reclaim reclaim) noexcept;
     // Moves a registered row to a new deadline; unregistered hooks are ignored.
-    void Rearm(UdpAssociationHook& hook, TimePoint deadline) noexcept;
-    void Unregister(UdpAssociationHook& hook) noexcept;
+    void Rearm(UdpReclaimHook& hook, TimePoint deadline) noexcept;
+    void Unregister(UdpReclaimHook& hook) noexcept;
     void Stop() noexcept;
 
 private:
     void OnTimeout() noexcept override;
     void Schedule() noexcept;
-    void Place(std::size_t index, UdpAssociationHook* hook) noexcept;
+    void Place(std::size_t index, UdpReclaimHook* hook) noexcept;
     void SiftUp(std::size_t index) noexcept;
     void SiftDown(std::size_t index) noexcept;
     void Repair(std::size_t index) noexcept;
@@ -274,7 +281,7 @@ private:
     transport::TimeoutScheduler& scheduler_;
     void* failure_context_ = nullptr;
     FailureCallback on_failure_ = nullptr;
-    std::vector<UdpAssociationHook*> heap_;
+    std::vector<UdpReclaimHook*> heap_;
     TimePoint armed_deadline_{};
     bool stopped_ = false;
     bool failed_ = false;
@@ -293,6 +300,9 @@ struct UdpDatagramContext {
     uint32_t worker_id = 0;
     // Session environment of the listener that received the datagram.
     const app::DatagramSessionEnvironment& environment;
+    bool allow_new_sessions = true;
+    const DatagramSessionEnvironment* previous_environment = nullptr;
+    const UserStore::WorkerView* retiring_users = nullptr;
 };
 
 // Only authenticated identity and execution ownership metadata live here.
@@ -391,6 +401,10 @@ public:
     // Keep Worker-local sockets stable while replacing cold-path protocol state.
     [[nodiscard]] bool ReplaceHandler(
         std::unique_ptr<::proxy::Inbound> proxy) noexcept;
+    [[nodiscard]] bool StageHandler(std::unique_ptr<::proxy::Inbound> proxy,
+                                    const BuildRequest& configuration) noexcept;
+    void FinishHandler(bool commit, const DatagramSessionEnvironment& previous) noexcept;
+    void ReleasePreviousHandler() noexcept;
     void RequestStop() noexcept;
     [[nodiscard]] net::awaitable<void> AsyncJoin();
 
@@ -401,8 +415,6 @@ public:
     void ReceiveRelayedDatagram(uint32_t from, uint64_t token, uint64_t packet_id,
                                 const udp::endpoint& client,
                                 common::MultiBuffer payload) noexcept;
-    // Session `token` of `owner` ended: stop forwarding to it.
-    void ForgetRemoteRoute(uint32_t owner, uint64_t token) noexcept;
 
     [[nodiscard]] ReplyEnqueueResult EnqueueReply(
         const SocketStatePtr& socket,
@@ -450,11 +462,14 @@ public:
     void CloseSocket(SocketState& socket) noexcept;
 
 private:
-    friend class UdpAssociationReclaimer;
+    friend class UdpSessionRelay;
     void ReclaimAssociation(UdpAssociationHook& hook,
                             std::chrono::steady_clock::time_point now) noexcept;
     void RetireNativeJob(ClientSession& session) noexcept;
     static net::awaitable<void> RunNativeDispatch(ClientSessionPtr session);
+    [[nodiscard]] proxy::Inbound& HandlerFor(const UdpDatagramContext& datagram) noexcept;
+    [[nodiscard]] bool ProcessDatagramWith(const UdpDatagramContext& datagram,
+                                           proxy::Inbound& proxy);
     void ProcessDecoded(const UdpDatagramContext& datagram,
         proxy::InboundDatagramResult decoded,
         std::chrono::steady_clock::time_point now,
@@ -475,8 +490,6 @@ private:
     net::awaitable<void> RunSessionClaim(UdpHandoffIdentity identity,
         SessionOwnerKey key, uint64_t token, GroupCoordinator& coordinator);
     void ResolveSessionClaim(const UdpHandoffIdentity& identity, SessionClaim claim);
-    void AddRemoteRoute(const UdpHandoffIdentity& identity, SessionOwner owner);
-    void EraseRemoteRoutes(const SocketState& socket) noexcept;
     void ReleaseOwnedSession(ClientSession& session) noexcept;
     void RegisterNativeJob(const ClientSessionPtr& session);
     void DetachNativeJob(ClientSession& session) noexcept;
@@ -499,6 +512,10 @@ private:
     void CloseMatchingJobs(Pred&& match) noexcept;
     std::string tag_;
     std::unique_ptr<::proxy::Inbound> proxy_;
+    std::unique_ptr<::proxy::Inbound> staged_proxy_;
+    const BuildRequest* staged_configuration_ = nullptr;
+    std::unique_ptr<::proxy::Inbound> previous_proxy_;
+    DatagramSessionEnvironment previous_environment_;
     UdpAssociationReclaimer& reclaimer_;
     UdpResourceBudget& budget_;
     std::unordered_map<const SocketState*, SocketStatePtr> sockets_;
@@ -507,13 +524,6 @@ private:
     UdpHandoffDirectory handoff_directory_;
     // Null with a single Worker: every session then runs where it arrives.
     UdpSessionRelay* relay_ = nullptr;
-    struct RemoteRoute {
-        SessionOwner owner;
-    };
-    // Sessions other Workers run, with the reverse index their Gone uses.
-    std::unordered_map<UdpHandoffIdentity, RemoteRoute, UdpHandoffIdentityHash> remote_routes_;
-    std::unordered_map<std::pair<uint32_t, uint64_t>, UdpHandoffIdentity, UdpRouteKeyHash>
-        remote_route_keys_;
     std::unordered_map<UdpHandoffIdentity, std::unique_ptr<PendingSessionClaim>,
                        UdpHandoffIdentityHash> pending_claims_;
     // Tokens naming this Worker's sessions: a claim still pending, or the
@@ -553,6 +563,7 @@ struct UdpSocketState final : std::enable_shared_from_this<UdpSocketState> {
     proxy::InboundDatagramAssociationIndex associations;
     std::unordered_map<ClientSessionKey, UdpIngress::UdpClientSession,
                        ClientSessionKeyHash> sessions;
+    std::unordered_map<ClientSessionKey, UdpRemoteRoute, ClientSessionKeyHash> remote_routes;
     common::RingDeque<QueuedReply> pending;
     size_t queued_bytes = 0;
     uint64_t active_id = 0;
@@ -613,6 +624,7 @@ private:
         infra::TimeoutsConfig timeouts;
         // Owned copy of the authenticating credential's profile.
         common::UserProfile profile;
+        std::shared_ptr<InboundHandler> inbound;
     };
 
     struct QueuedInput {

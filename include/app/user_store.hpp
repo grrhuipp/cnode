@@ -29,6 +29,8 @@ struct VlessEncryptionConfig;
 
 namespace app {
 
+class Publication;
+
 // ============================================================================
 // BuildRequest - prepared inbound handler construction input
 // ============================================================================
@@ -259,6 +261,7 @@ public:
 
     struct VmessUsersView {
         std::shared_ptr<const VmessUserMap> users;
+        uint64_t revision = 0;
 
         [[nodiscard]] bool empty() const noexcept { return !users || users->empty(); }
         [[nodiscard]] size_t size() const noexcept { return users ? users->size() : 0; }
@@ -301,13 +304,15 @@ public:
     struct WorkerLease;
     using WorkerView = std::shared_ptr<const WorkerLease>;
     struct UserUpdate;
+    struct UserRemoval {
+        UserProtocol protocol;
+        std::string_view tag;
+    };
 
-    // Control-plane gate must serialize prepare/install/commit or rollback.
-    // Preparation never mutates global or Worker state; callers allocate every
-    // forward and rollback lease before starting bounded Worker operations.
+    // Control-plane preparation is serialized and never changes a visible view.
     [[nodiscard]] static PublishedSnapshot CaptureSnapshot();
     [[nodiscard]] static PublishedSnapshot PrepareUsers(
-        std::span<const UserUpdate> updates);
+        std::span<const UserUpdate> updates, std::optional<UserRemoval> removal = {});
     [[nodiscard]] static PublishedSnapshot PrepareUsers(
         std::string_view tag, const UserSet& users);
     [[nodiscard]] static PublishedSnapshot PrepareClearUsers(
@@ -317,7 +322,11 @@ public:
     [[nodiscard]] static WorkerView PrepareWorkerView(PublishedSnapshot snapshot);
     static void InstallWorkerView(WorkerView view) noexcept;
     static void ClearWorkerView() noexcept;
-    [[nodiscard]] static uint64_t WorkerViewRevision() noexcept;
+    // A staged view is invisible until the common publication commits.
+    // Finish releases the reference to the gate before its owner may destroy it.
+    static void StageWorkerView(WorkerView view, const Publication& publication) noexcept;
+    static void FinishWorkerView(bool commit) noexcept;
+    [[nodiscard]] static WorkerView PinWorkerView() noexcept;
     // Shared by Workers using the same protocol/tag credential publication;
     // negative authentication caches must not outlive that publication.
     [[nodiscard]] static uint64_t CredentialRevision(
@@ -334,7 +343,8 @@ public:
                   const std::array<uint8_t, 16>& uuid_bytes);
     [[nodiscard]] static std::shared_ptr<const TrojanCredential>
     FindTrojanUser(std::string_view tag, std::string_view password_hash);
-    [[nodiscard]] static ShadowsocksUsersView ShadowsocksUsers(std::string_view tag);
+    [[nodiscard]] static ShadowsocksUsersView ShadowsocksUsers(
+        std::string_view tag, const WorkerView* pinned = nullptr);
     [[nodiscard]] static std::shared_ptr<const AnyTlsCredential>
     FindAnyTlsUser(std::string_view tag,
                    const std::array<uint8_t, 32>& password_hash);

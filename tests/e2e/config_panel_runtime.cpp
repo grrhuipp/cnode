@@ -1,6 +1,7 @@
 #include "config_panel_common.hpp"
 #include "panel_http_fixture.hpp"
 
+#include <arpa/inet.h>
 #include <ctime>
 #include <iomanip>
 
@@ -293,7 +294,7 @@ TEST(Hysteria2TcpProbe, PanelNodeAcceptsAndClosesTcpWithoutSendingBytes) {
     ExpectPortsReleased(port, address);
 }
 
-TEST(Hysteria2TcpProbe, PanelNodeSkipsBusyTcpPortAndKeepsUdpReady) {
+TEST(Hysteria2TcpProbe, PanelNodeNeverJoinsAnExternalReuseportGroup) {
     TempDir directory;
     auto reservation = ReserveRuntimePort();
     const auto port = reservation.tcp.Port();
@@ -315,7 +316,19 @@ TEST(Hysteria2TcpProbe, PanelNodeSkipsBusyTcpPortAndKeepsUdpReady) {
         {"panels", Json::array({{{"name", "hy2-busy-tcp"}, {"type", "V2Board"},
             {"apiHost", "http://127.0.0.1:" + std::to_string(panel.Port())}, {"key", "probe-key"},
             {"nodeIDs", {1}}, {"nodeType", "hysteria2"}, {"listenIP", address}, {"tlsEnable", true}}})}});
-    // Keep reservation.tcp open without SO_REUSEPORT to simulate an external TCP server.
+    // The child runs under the same UID, so a reuseport-enabled probe could
+    // otherwise join this live group and increasingly steal production TCP.
+    Socket external(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    ASSERT_GE(external.Fd(), 0);
+    const int enabled = 1;
+    ASSERT_EQ(::setsockopt(external.Fd(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(port);
+    ASSERT_EQ(::inet_pton(AF_INET, address.c_str(), &endpoint.sin_addr), 1);
+    reservation.tcp.Close();
+    ASSERT_EQ(::bind(external.Fd(), reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)), 0);
+    ASSERT_EQ(::listen(external.Fd(), 16), 0);
     reservation.udp.Close();
     auto child = Start(directory.Path());
     child->WaitForLog("Panel configuration ready: tag=panel/hy2-busy-tcp/1/hysteria2/");
@@ -324,10 +337,12 @@ TEST(Hysteria2TcpProbe, PanelNodeSkipsBusyTcpPortAndKeepsUdpReady) {
         return Logs(directory.Path() / "logs").find("TCP probe listener skipped") != std::string::npos;
     }, 3s);
     // The external TCP listener still owns TCP connections on this port.
-    auto client = Socket::Connect(port, address, 2s);
-    auto accepted = reservation.tcp.Accept(2s);
-    client.Write("ok");
-    EXPECT_EQ(accepted.ReadExact(2), "ok");
+    for (int i = 0; i < 8; ++i) {
+        auto client = Socket::Connect(port, address, 2s);
+        auto accepted = external.Accept(2s);
+        client.Write("ok");
+        EXPECT_EQ(accepted.ReadExact(2), "ok");
+    }
     EXPECT_EQ(child->Stop(), 0);
     panel.Join();
     EXPECT_NO_THROW({ auto udp = Socket::BindUdp(port, address); });
@@ -362,6 +377,78 @@ TEST(Hysteria2TcpProbe, StaticHysteria2ProbesTcpWhileHysteriaV1StaysUdpOnly) {
     EXPECT_EQ(child->Stop(), 0);
     ExpectPortsReleased(v2_port, v2.address);
     ExpectPortsReleased(v1_port, v1.address);
+}
+
+TEST(Hysteria2TcpProbe, StaticProbeYieldsToRequiredPanelTcp) {
+    TempDir directory;
+    auto reservation = ReserveRuntimePort();
+    const auto port = reservation.tcp.Port();
+    std::atomic<bool> allow_panel{false};
+    LoopServer panel([&](Socket socket) {
+        const auto request = ReadHttp(socket);
+        if (request.path.find("/config?") != std::string::npos) {
+            Until([&] { return allow_panel.load(std::memory_order_relaxed); }, 5s);
+            Reply(socket, 200, Json{{"server_port", port}, {"network", "tcp"}, {"tls", 0}}.dump());
+        } else if (request.path.find("/user?") != std::string::npos) {
+            Reply(socket, 200, Json{{"users", Json::array({{{"id", 1}, {"uuid", UserA}}})}}.dump());
+        } else {
+            Reply(socket, 200, "{}");
+        }
+    });
+    LoopServer echo(EchoPeer);
+    PanelConfig(directory.Path(), panel.Port(), "priority");
+    auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
+    config["panels"][0]["listenIP"] = reservation.address;
+    config["panels"][0]["requestTimeout"] = 5;
+    WriteJson(directory.Path(), "config.json", config);
+    WriteJson(directory.Path(), "inbounds.json", Json::array({
+        {{"tag", "hy2-static"}, {"protocol", "hysteria2"}, {"listen", reservation.address},
+         {"port", port}, {"settings", {{"clients", Json::array({{{"password", "secret-v2"}}})}}},
+         {"streamSettings", {{"security", "tls"}}}},
+    }));
+    reservation.tcp.Close();
+    reservation.udp.Close();
+    auto child = Start(directory.Path());
+    child->WaitForServerStart();
+    ExpectSilentTcpProbeClose(port, reservation.address);
+    allow_panel.store(true, std::memory_order_relaxed);
+    child->WaitForLog("Panel configuration ready: tag=panel/priority/1/vless/");
+    for (int i = 0; i < 8; ++i)
+        EXPECT_TRUE(Echo(port, echo.Port(), UserA, "127.0.0.1", reservation.address));
+    EXPECT_THROW(Socket::BindUdp(port, reservation.address), std::exception);
+    EXPECT_EQ(child->Stop(), 0);
+}
+
+TEST(Hysteria2TcpProbe, AutoListenOmitsAFamilyWhereQuicCouldNotBind) {
+    TempDir directory;
+    Socket occupied_ipv6_udp;
+    try {
+        occupied_ipv6_udp = Socket::BindUdp(0, "::1");
+    } catch (const std::system_error& error) {
+        if (error.code() == std::errc::address_family_not_supported ||
+            error.code() == std::errc::address_not_available) GTEST_SKIP() << "no IPv6 loopback";
+        throw;
+    }
+    const auto port = occupied_ipv6_udp.Port();
+    auto tcp_reservation = Socket::Listen(port, "0.0.0.0");
+    auto udp_reservation = Socket::BindUdp(port, "0.0.0.0");
+    auto ipv6_tcp_reservation = Socket::Listen(port, "::");
+    WriteJson(directory.Path(), "config.json", {
+        {"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}}});
+    WriteJson(directory.Path(), "inbounds.json", Json::array({
+        {{"tag", "hy2-auto"}, {"protocol", "hysteria2"}, {"listen", "auto"}, {"port", port},
+         {"settings", {{"clients", Json::array({{{"password", "secret-v2"}}})}}},
+         {"streamSettings", {{"security", "tls"}}}},
+    }));
+    tcp_reservation.Close();
+    udp_reservation.Close();
+    ipv6_tcp_reservation.Close();
+    auto child = Start(directory.Path());
+    child->WaitForServerStart();
+    ExpectSilentTcpProbeClose(port, "127.0.0.1");
+    EXPECT_FALSE(Listening(port, "::1"));
+    EXPECT_THROW(Socket::BindUdp(port, "127.0.0.1"), std::exception);
+    EXPECT_EQ(child->Stop(), 0);
 }
 } // namespace
 } // namespace cnode::e2e::config_panel

@@ -51,7 +51,7 @@ constexpr std::string_view kTag = "udp-retirement-native";
 constexpr std::string_view kProtocol = "udp-retirement-fixture";
 constexpr std::string_view kDomain = "nativeJoin.example";
 constexpr uint8_t kMarker = 0xd7;
-constexpr std::string_view kAfterDrainTag = "delayed-after-drain";
+constexpr uint8_t kReplacementMarker = 0xd8;
 
 enum class RuntimeMode { Dns, DelayedRetirement, ShutdownDns, ShutdownDelayed };
 
@@ -84,27 +84,7 @@ struct FixtureState {
     std::promise<ProcessEntered> process_entered;
     ProcessEntered entered_metadata;
     bool gate_waiting = false;
-    bool stop_observed = false;
-    bool unregister_started = false;
-    bool unregister_done = false;
-    std::exception_ptr unregister_error;
-    ::net::cancellation_signal unregister_cancel;
-};
-
-struct DelayedRetirementResult {
-    ProcessEntered process;
-    ::app::WorkerRuntimeStatsSnapshot held_stats;
-    ::app::WorkerRuntimeStatsSnapshot final_stats;
-    unsigned response_created_before_release = 0;
-    unsigned response_destroyed_before_release = 0;
-    unsigned response_created_after_join = 0;
-    unsigned response_destroyed_after_join = 0;
-    bool same_tag_mutation_busy = false;
-    bool other_tag_mutation_busy = false;
-    bool still_joining_after_cancel = false;
-    bool stop_observed = false;
-    bool cancel_committed_then_aborted = false;
-    bool post_drain_mutations_succeeded = false;
+    std::optional<std::chrono::steady_clock::time_point> stop_observed;
 };
 
 class TrackedResponse final : public ::proxy::InboundDatagramResponse {
@@ -139,10 +119,12 @@ public:
     }
     tl::expected<::proxy::InboundDatagramResult, ::common::ErrorCode> Process(
         const ::proxy::InboundDatagramRequest& request) override {
-        if (request.payload.size() != 1 || request.payload.front() != kMarker)
+        if (request.payload.size() != 1 ||
+            (request.payload.front() != kMarker && request.payload.front() != kReplacementMarker))
             return tl::unexpected(::common::ErrorCode::PROTOCOL_AUTH_FAILED);
+        const bool replacement_probe = request.payload.front() == kReplacementMarker;
         ::proxy::InboundDatagramResult decoded;
-        decoded.target = state_.delayed_mode
+        decoded.target = state_.delayed_mode || replacement_probe
             ? ::common::TargetAddress(::net::ip::address_v4::loopback(), state_.target_port)
             : ::common::TargetAddress(kDomain, state_.target_port);
         decoded.session_id = 0x444e532d73657373;
@@ -152,7 +134,7 @@ public:
         auto* first = ::common::Buffer::New();
         if (!first) throw std::bad_alloc();
         first->data[0] = 0x51;
-        first->data[1] = 0x52;
+        first->data[1] = replacement_probe ? 0x53 : 0x52;
         first->Produce(2);
         decoded.payload.push_back(::common::BufferGuard(first));
         return decoded;
@@ -260,7 +242,7 @@ public:
         void Cancel() noexcept {
             if (stopped_) return;
             stopped_ = true;
-            state_.stop_observed = true;
+            state_.stop_observed = std::chrono::steady_clock::now();
             cancellation_.Stop(common::ErrorCode::CANCELLED);
             if (read_gate_) read_gate_->cancel();
         }
@@ -314,6 +296,16 @@ private:
     };
 }
 
+::app::PreparedOutboundConfig MakeFreedomOutbound() {
+    auto source = ::infra::OutboundSourceConfig{};
+    source.tag = "native-test";
+    source.protocol = "freedom";
+    source.settings = infra::FreedomSettings{.domain_strategy = proxy::DomainStrategy::UseIP};
+    auto prepared = ::app::PrepareOutboundConfig(source);
+    if (!prepared) Fail("production Freedom outbound preparation failed");
+    return std::move(*prepared);
+}
+
 struct DnsPacket {
     std::array<uint8_t, 512> bytes{};
     std::size_t size = 0;
@@ -359,6 +351,48 @@ void SendLateDnsReply(::udp::socket& socket, DnsPacket& query) {
     co_await timer.async_wait(::net::use_awaitable);
 }
 
+::net::awaitable<std::chrono::steady_clock::time_point> PublishUdpListener(
+    ::app::Worker& worker, uint16_t port, ::app::PreparedOutboundConfig outbound,
+    std::string_view previous_tag = {}) {
+    const auto listen = ::transport::InboundListen::Parse("127.0.0.1");
+    if (!listen) Fail("loopback inbound address could not be parsed");
+    const ::app::PreparedInbound inbound{
+        .binding = {.port = port, .protocol = std::string(kProtocol), .tag = std::string(kTag),
+                    .listen = *listen, .tcp_listener = ::app::TcpListenerMode::None},
+        .receiver = {
+            .inbound_tag = std::string(kTag), .inbound_tags = {}, .protocol = std::string(kProtocol),
+            .accounting_key = std::string(kTag),
+            .stream_settings = {},
+            .dispatch_policy = {.sniffing = {.enabled = false, .domains_excluded = {}},
+                                .outbound = ::routing::ForceOutbound{"native-test"}},
+        },
+        .build_request = {.tag = std::string(kTag), .protocol = std::string(kProtocol),
+                          .settings = std::make_shared<const ::app::PreparedInboundSettings>()},
+        .users = {},
+    };
+    const auto gate = std::make_shared<::app::Publication>();
+    const std::shared_ptr<const ::app::Publication> publication = gate;
+    const ::app::WorkerPublication candidate{
+        .tag = kTag, .previous_tag = previous_tag, .inbound = &inbound, .outbound = &outbound,
+        .rules = {},
+    };
+    ::app::PublicationPreparation prepared;
+    std::exception_ptr failure;
+    try {
+        prepared = worker.PreparePublication(publication, candidate, {});
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (failure || prepared.failure != ::app::InboundInstallFailure::None) {
+        co_await worker.FinishPublication(false);
+        if (failure) std::rethrow_exception(failure);
+        Fail(::app::InboundInstallFailureName(prepared.failure));
+    }
+    gate->Commit();
+    co_await worker.FinishPublication(true);
+    co_return gate->RetirementDeadline();
+}
+
 ::net::awaitable<void> WorkerJob(
     ::net::io_context& io, ::app::Worker& worker, FixtureState& state,
     uint16_t inbound_port, uint16_t target_port, RuntimeMode mode,
@@ -377,32 +411,8 @@ void SendLateDnsReply(::udp::socket& socket, DnsPacket& query) {
     }
     g_state = &state;
     worker.StartRuntime();
-    if (state.delayed_mode) {
-        worker.AddOutbound(MakeDelayedOutbound(state, "native-test"));
-    } else {
-        auto outbound_source = ::infra::OutboundSourceConfig{};
-        outbound_source.tag = "native-test";
-        outbound_source.protocol = "freedom";
-        outbound_source.settings = infra::FreedomSettings{.domain_strategy = proxy::DomainStrategy::UseIP};
-        auto prepared = ::app::PrepareOutboundConfig(outbound_source);
-        if (!prepared) Fail("production Freedom outbound preparation failed");
-        worker.AddOutbound(std::move(*prepared));
-    }
-
-    ::app::BuildRequest request{
-        .tag = std::string(kTag), .protocol = std::string(kProtocol),
-        .settings = std::make_shared<const ::app::PreparedInboundSettings>()};
-    ::app::ReceiverSettings receiver{
-        .inbound_tag = std::string(kTag), .inbound_tags = {}, .protocol = std::string(kProtocol),
-        .stream_settings = {},
-        .dispatch_policy = {.sniffing = {.enabled = false, .domains_excluded = {}}, .outbound = ::routing::ForceOutbound{"native-test"}}};
-    if (!worker.RegisterInbound(request, receiver))
-        Fail("real native inbound registration failed");
-    const auto listen = ::transport::InboundListen::Parse("127.0.0.1");
-    if (!listen) Fail("loopback inbound address could not be parsed");
-    if (!co_await worker.AddUdpListenerTask(
-            ::app::PortBinding{.port = inbound_port, .protocol = std::string(kProtocol), .tag = std::string(kTag), .listen = *listen}, request))
-        Fail("real native UDP listener failed to bind");
+    (void)co_await PublishUdpListener(worker, inbound_port,
+        state.delayed_mode ? MakeDelayedOutbound(state, "native-test") : MakeFreedomOutbound());
     state.shutdown_signal->expires_at(::net::steady_timer::time_point::max());
     ready.set_value();
     ::IoErrorCode ec;
@@ -442,187 +452,75 @@ template <typename Predicate>
     deadline.cancel();
 }
 
-::app::BuildRequest BuildFixtureRequest(std::string tag) {
-    return {.tag = std::move(tag), .protocol = std::string(kProtocol),
-            .settings = std::make_shared<const ::app::PreparedInboundSettings>()};
+bool UdpListeners(const ::app::WorkerRuntimeStatsSnapshot& stats, size_t expected) {
+    return stats.resources && stats.resources->udp_listeners == expected &&
+        stats.resources->udp_receive_loops == expected;
 }
 
-::app::ReceiverSettings BuildFixtureReceiver(
-    std::string tag, std::string outbound_tag) {
-    return {.inbound_tag = std::move(tag), .inbound_tags = {}, .protocol = std::string(kProtocol),
-            .stream_settings = {},
-            .dispatch_policy = {
-                .sniffing = {.enabled = false, .domains_excluded = {}},
-                .outbound = ::routing::ForceOutbound(std::move(outbound_tag))}};
+bool UdpDrained(const ::app::WorkerRuntimeStatsSnapshot& stats, size_t listeners) {
+    return UdpListeners(stats, listeners) && stats.resources->udp_native_dispatches == 0 &&
+        stats.resources->udp_associations == 0 && stats.resources->udp_closed_associations == 0 &&
+        stats.resources->udp_reply_senders == 0;
 }
 
-bool IsBusy(const std::exception_ptr& error) {
-    if (!error) return false;
-    try { std::rethrow_exception(error); }
-    catch (const std::system_error& e) {
-        return e.code() == std::make_error_code(std::errc::device_or_resource_busy);
-    } catch (...) { return false; }
-}
-
-struct UnregisterCompletion {
-    FixtureState* state;
-    void operator()(std::exception_ptr error) const noexcept {
-        state->unregister_error = std::move(error);
-        state->unregister_done = true;
-    }
-};
-
-::net::awaitable<DelayedRetirementResult> RunDelayedRetirementOwner(
-    ::app::Worker& worker) {
+::net::awaitable<ProcessEntered> RunDelayedRetirementOwner(
+    ::app::Worker& worker, uint16_t replacement_port) {
     if (!g_state || !g_state->owner_io || !g_state->cleanup_gate)
         Fail("delayed fixture state is not initialized on Worker owner");
     FixtureState& state = *g_state;
-    DelayedRetirementResult result;
-    result.process = state.entered_metadata;
-    if (!result.process.first_payload_ok ||
-        result.process.inbound_tag != kTag ||
-        result.process.outbound_tag != "native-test" ||
-        result.process.outbound_handler_tag != "native-test" ||
-        result.process.user_id != 71 ||
-        result.process.user_email != "udp-owner@example.test")
+    const auto process = state.entered_metadata;
+    if (!process.first_payload_ok || process.inbound_tag != kTag ||
+        process.outbound_tag != "native-test" || process.outbound_handler_tag != "native-test" ||
+        process.user_id != 71 || process.user_email != "udp-owner@example.test")
         Fail("DefaultDispatcher did not preserve the initial payload and session metadata");
 
-    state.unregister_started = true;
-    ::net::co_spawn(*state.owner_io,
-        worker.UnregisterListenerTask(std::string(kTag)),
-        asio::bind_cancellation_slot(state.unregister_cancel.slot(),
-            UnregisterCompletion{&state}));
-    co_await WaitTestPredicate(*state.owner_io,
-        [&state] { return state.stop_observed && state.gate_waiting; },
-        3s, "listener retirement did not stop the active native Link job");
+    const auto deadline =
+        co_await PublishUdpListener(worker, replacement_port, MakeFreedomOutbound(), kTag);
+    const auto committed = worker.CollectRuntimeStats(true);
+    if (!committed.resources || committed.resources->udp_listeners != 1 ||
+        state.stop_observed || !state.gate_waiting)
+        Fail("publication did not leave the old association running during its drain window");
 
-    result.held_stats = worker.CollectRuntimeStats(true);
-    if (!result.held_stats.resources ||
-        result.held_stats.resources->udp_associations != 0 ||
-        result.held_stats.resources->udp_native_dispatches != 1 ||
-        result.held_stats.resources->udp_listeners != 0)
-        Fail("retirement did not expose drained RX with its native dispatch still pending");
-    result.response_created_before_release = state.created;
-    result.response_destroyed_before_release = state.destroyed;
+    co_await WaitTestPredicate(*state.owner_io, [&] {
+        return state.stop_observed && UdpListeners(worker.CollectRuntimeStats(true), 1);
+    }, 4s, "old endpoint did not stop receiving and cancel its Link at the drain deadline");
+    if (*state.stop_observed < deadline)
+        Fail("old endpoint canceled its Link before the published drain deadline");
     if (state.created == 0 || state.destroyed != 0)
-        Fail("native response owner was reclaimed before the held outbound completed");
+        Fail("the retired response owner did not survive cancellation of the held Link");
 
-    std::exception_ptr same_tag_error;
-    try {
-        (void)worker.RegisterInbound(
-            BuildFixtureRequest(std::string(kTag)),
-            BuildFixtureReceiver(std::string(kTag), "native-test"));
-    } catch (...) { same_tag_error = std::current_exception(); }
-    result.same_tag_mutation_busy = IsBusy(same_tag_error);
-
-    std::exception_ptr other_tag_error;
-    try {
-        worker.AddOutbound(MakeDelayedOutbound(state, "cross-tag-busy"));
-    } catch (...) { other_tag_error = std::current_exception(); }
-    result.other_tag_mutation_busy = IsBusy(other_tag_error);
-    if (!result.same_tag_mutation_busy || !result.other_tag_mutation_busy)
-        Fail("Worker cold mutation gate admitted a write while retirement was suspended");
-
-    // Parent cancellation is delivered on the owner executor while the
-    // outbound's empty-slot gate remains held; join must still await cleanup.
-    state.unregister_cancel.emit(::net::cancellation_type::terminal);
-    if (state.shutdown_worker) worker.RequestStop();
-    co_await Pause(*state.owner_io, 40ms);
-    result.held_stats = worker.CollectRuntimeStats(true);
-    result.still_joining_after_cancel = !state.unregister_done &&
-        result.held_stats.resources &&
-        result.held_stats.resources->udp_native_dispatches == 1;
-    if (!result.still_joining_after_cancel)
-        Fail("canceled unregister returned before the delayed outbound completed");
+    if (state.shutdown_worker) {
+        worker.RequestDrain();
+        co_await WaitTestPredicate(*state.owner_io, [&] {
+            return UdpListeners(worker.CollectRuntimeStats(true), 0);
+        }, 3s, "Worker drain did not stop the replacement listener");
+        if (state.destroyed != 0)
+            Fail("Worker drain destroyed the response owner before the held Link completed");
+    }
 
     state.cleanup_gate->cancel();
-    co_await WaitTestPredicate(*state.owner_io,
-        [&state] { return state.unregister_done; },
-        3s, "unregister task did not complete after releasing outbound cleanup gate");
-    result.stop_observed = state.stop_observed;
-    if (!result.stop_observed)
-        Fail("native Link did not observe RequestStop before cleanup gate release");
-    result.cancel_committed_then_aborted = false;
-    try {
-        if (state.unregister_error) std::rethrow_exception(state.unregister_error);
-    } catch (const ::IoSystemError& e) {
-        result.cancel_committed_then_aborted =
-            e.code() == ::net::error::operation_aborted;
-    } catch (...) {}
-    if (!result.cancel_committed_then_aborted) {
-        if (!state.unregister_error)
-            Fail("UnregisterListenerTask returned success despite owner cancellation");
-        try { std::rethrow_exception(state.unregister_error); }
-        catch (const std::system_error& e) {
-            Fail(std::string("UnregisterListenerTask returned unexpected system error: ") +
-                 e.code().message());
-        } catch (const std::exception& e) {
-            Fail(std::string("UnregisterListenerTask returned unexpected error: ") + e.what());
-        } catch (...) {
-            Fail("UnregisterListenerTask returned an unknown error");
-        }
-    }
-
-    result.final_stats = worker.CollectRuntimeStats(true);
-    if (!result.final_stats.resources ||
-        result.final_stats.resources->udp_native_dispatches != 0 ||
-        result.final_stats.resources->udp_listeners != 0 ||
-        result.final_stats.resources->udp_receive_loops != 0 ||
-        result.final_stats.resources->udp_associations != 0 ||
-        result.final_stats.resources->udp_closed_associations != 0 ||
-        result.final_stats.resources->udp_reply_senders != 0 ||
-        state.created != state.destroyed)
-        Fail("retirement completion left a native job, resource row, or response owner");
-    result.response_created_after_join = state.created;
-    result.response_destroyed_after_join = state.destroyed;
-
-    if (!state.shutdown_worker) {
-        (void)worker.RegisterInbound(
-            BuildFixtureRequest(std::string(kAfterDrainTag)),
-            BuildFixtureReceiver(std::string(kAfterDrainTag), "native-test"));
-        worker.AddOutbound(MakeDelayedOutbound(state, "after-drain"));
-        result.post_drain_mutations_succeeded = true;
-    }
-    state.shutdown_signal->cancel();
-    co_return result;
+    const size_t listeners = state.shutdown_worker ? 0 : 1;
+    co_await WaitTestPredicate(*state.owner_io, [&] {
+        return state.created == state.destroyed &&
+            UdpDrained(worker.CollectRuntimeStats(true), listeners);
+    }, 3s, "retired Link resources did not drain after releasing the outbound");
+    if (state.wrong_destructor_thread)
+        Fail("retirement destroyed the response owner off its Worker");
+    if (state.shutdown_worker) state.shutdown_signal->cancel();
+    co_return process;
 }
 
-struct RetirementSnapshot {
-    ::app::WorkerRuntimeStatsSnapshot stats;
-    unsigned responses_created = 0;
-    unsigned responses_destroyed = 0;
-    bool wrong_destructor_thread = false;
-};
-
-::net::awaitable<RetirementSnapshot> UnregisterAndSnapshot(
-    ::app::Worker& worker) {
-    co_await worker.UnregisterListenerTask(std::string(kTag));
+::net::awaitable<void> ReplaceAndDrainDns(::app::Worker& worker, uint16_t replacement_port) {
     if (!g_state || !g_state->owner_io)
         Fail("Worker-local fixture state is unavailable during retirement");
-
-    auto expired = std::make_shared<bool>(false);
-    ::net::steady_timer deadline(*g_state->owner_io);
-    deadline.expires_after(3s);
-    deadline.async_wait([expired](const ::IoErrorCode& ec) {
-        if (!ec) *expired = true;
-    });
-    RetirementSnapshot result;
-    for (;;) {
-        result.stats = worker.CollectRuntimeStats(true);
-        const auto& resources = result.stats.resources;
-        if (resources && resources->udp_native_dispatches == 0 &&
-            resources->udp_listeners == 0 && resources->udp_receive_loops == 0 &&
-            resources->udp_associations == 0 && resources->udp_closed_associations == 0 &&
-            resources->udp_reply_senders == 0)
-            break;
-        if (*expired) Fail("Worker-owned UDP jobs/resources did not drain before test deadline");
-        co_await Pause(*g_state->owner_io, 2ms);
-    }
-    deadline.cancel();
-    result.responses_created = g_state->created;
-    result.responses_destroyed = g_state->destroyed;
-    result.wrong_destructor_thread = g_state->wrong_destructor_thread;
-    co_return result;
+    FixtureState& state = *g_state;
+    (void)co_await PublishUdpListener(worker, replacement_port, MakeFreedomOutbound(), kTag);
+    co_await WaitTestPredicate(*state.owner_io, [&] {
+        return state.created != 0 && state.created == state.destroyed &&
+            UdpDrained(worker.CollectRuntimeStats(true), 1);
+    }, 4s, "DNS dispatch and old listener resources did not drain at replacement");
+    if (state.wrong_destructor_thread)
+        Fail("retirement destroyed the DNS request's response owner off its Worker");
 }
 
 void StopOwner() {
@@ -631,46 +529,63 @@ void StopOwner() {
     g_state->shutdown_signal->cancel();
 }
 
-::net::awaitable<void> AbortWorkerTask(::app::Worker& worker) {
+void AbortOwner() {
     if (!g_state) Fail("Worker-local fixture state is unavailable during abort cleanup");
-    FixtureState& state = *g_state;
-    std::exception_ptr failure;
-    if (state.delayed_mode) {
-        if (state.cleanup_gate) {
-            state.cleanup_gate->cancel();
-        }
-        if (state.unregister_started) {
-            state.unregister_cancel.emit(::net::cancellation_type::terminal);
-            try {
-                co_await WaitTestPredicate(*state.owner_io,
-                    [&state] { return state.unregister_done; },
-                    3s, "aborted delayed unregister failed to join its native job");
-            } catch (...) { failure = std::current_exception(); }
-        } else {
-            try { co_await worker.UnregisterListenerTask(std::string(kTag)); }
-            catch (...) { failure = std::current_exception(); }
-        }
-    } else {
-        try { (void)co_await UnregisterAndSnapshot(worker); }
-        catch (...) { failure = std::current_exception(); }
-    }
+    if (g_state->cleanup_gate) g_state->cleanup_gate->cancel();
     StopOwner();
-    if (failure) std::rethrow_exception(failure);
 }
 
-uint16_t BindUdp(::net::io_context& io, ::udp::socket& socket) {
+uint16_t BindUdp(::udp::socket& socket) {
     ::IoErrorCode ec;
     socket.open(::udp::v4(), ec);
     if (ec) Fail("opening loopback UDP socket failed");
     socket.bind({::net::ip::address_v4::loopback(), 0}, ec);
     if (ec) Fail("binding loopback UDP socket failed");
-    return socket.local_endpoint(ec).port();
+    const auto endpoint = socket.local_endpoint(ec);
+    if (ec) Fail("querying bound UDP endpoint failed");
+    return endpoint.port();
+}
+
+::net::awaitable<void> ProbeReplacement(
+    ::net::io_context& io, ::udp::socket& observer, uint16_t replacement_port) {
+    const std::array<uint8_t, 1> marker{kReplacementMarker};
+    ::udp::socket client(io, ::udp::v4());
+    ::IoErrorCode ec;
+    client.send_to(asio::buffer(marker),
+        {::net::ip::address_v4::loopback(), replacement_port}, 0, ec);
+    if (ec) Fail("sending through the replacement UDP listener failed");
+
+    observer.non_blocking(true, ec);
+    if (ec) Fail("could not make the loopback observer nonblocking");
+    std::array<uint8_t, 32> received{};
+    ::udp::endpoint peer;
+    size_t size = 0;
+    co_await WaitTestPredicate(io, [&] {
+        size = observer.receive_from(asio::buffer(received), peer, 0, ec);
+        if (ec == ::net::error::would_block || ec == ::net::error::try_again) return false;
+        if (ec) Fail("receiving replacement UDP output failed");
+        return true;
+    }, 3s, "committed replacement UDP listener did not forward a datagram");
+    if (size != 2 || received[0] != 0x51 || received[1] != 0x53)
+        Fail("replacement listener did not forward the replacement payload");
+}
+
+::net::awaitable<ProcessEntered> RunDelayedControl(
+    ::net::io_context& io, ::app::Worker& worker, ::udp::socket& observer,
+    uint16_t replacement_port, bool shutdown_worker) {
+    auto process = co_await worker.PostTask(RunDelayedRetirementOwner(worker, replacement_port));
+    if (!shutdown_worker) {
+        co_await ProbeReplacement(io, observer, replacement_port);
+        co_await worker.PostCall([] { StopOwner(); });
+    }
+    co_return process;
 }
 
 ::net::awaitable<void> RunControl(
     ::net::io_context& control_io, ::app::DNSWorker& dns,
     ::app::Worker& worker, ::udp::socket& dns_peer, DnsPacket& held_query,
-    uint16_t inbound_port, ::udp::socket& echo_observer, bool shutdown_worker) {
+    uint16_t inbound_port, uint16_t replacement_port, ::udp::socket& echo_observer,
+    bool shutdown_worker) {
     // Send one valid datagram through the real listener; its owned first Link
     // payload enters DefaultDispatcher and the frozen Freedom outbound.
     const std::array<uint8_t, 1> marker{kMarker};
@@ -688,18 +603,9 @@ uint16_t BindUdp(::net::io_context& io, ::udp::socket& socket) {
         co_return;
     }
 
-    // DNS query delivery itself is the synchronization point: now retirement
-    // must cancel the real resolver wait, await its child task, then join RX.
-    const auto retired = co_await worker.PostTask(UnregisterAndSnapshot(worker));
-    const auto& final = retired.stats;
-    if (!final.resources || final.resources->udp_native_dispatches != 0 ||
-        final.resources->udp_listeners != 0 || final.resources->udp_receive_loops != 0 ||
-        final.resources->udp_associations != 0 || final.resources->udp_closed_associations != 0)
-        Fail("retirement returned before native dispatch/listener/association rows drained");
-    if (retired.responses_created == 0 ||
-        retired.responses_created != retired.responses_destroyed ||
-        retired.wrong_destructor_thread)
-        Fail("response ownership was not reclaimed on the live Worker before return");
+    // The first DNS query proves dispatch is blocked in the resolver when its
+    // old endpoint starts draining. The new endpoint stays published.
+    co_await worker.PostTask(ReplaceAndDrainDns(worker, replacement_port));
     SendLateDnsReply(dns_peer, held_query);
     co_await Pause(control_io, 200ms);
     std::array<uint8_t, 32> received{};
@@ -711,6 +617,7 @@ uint16_t BindUdp(::net::io_context& io, ::udp::socket& socket) {
         Fail("a late DNS response launched an outbound UDP request after cancellation");
     if (ec != ::net::error::would_block && ec != ::net::error::try_again)
         Fail("echo observer failed for a reason other than no late UDP request");
+    co_await ProbeReplacement(control_io, echo_observer, replacement_port);
     co_await worker.PostCall([] { StopOwner(); });
 
 }
@@ -758,16 +665,19 @@ TEST_P(WorkerUdpRetirementRuntime, Lifecycle) {
         ::net::io_context control_io;
         WorkerCoordinatorFixture coordinator(control_io);
         ::udp::socket dns_peer(control_io);
-        const auto dns_port = BindUdp(control_io, dns_peer);
+        const auto dns_port = BindUdp(dns_peer);
         ::app::DnsConfig dns_config{
             .servers = {{::net::ip::address_v4::loopback(), dns_port}},
             .timeout_sec = 15};
         ::app::DNSWorker dns(control_io, dns_config, 8);
 
         ::udp::socket echo_observer(control_io);
-        const auto echo_port = BindUdp(control_io, echo_observer);
+        const auto echo_port = BindUdp(echo_observer);
         ::udp::socket reservation(control_io);
-        const auto inbound_port = BindUdp(control_io, reservation);
+        const auto inbound_port = BindUdp(reservation);
+        ::udp::socket replacement_reservation(control_io);
+        const auto replacement_port = BindUdp(replacement_reservation);
+        replacement_reservation.close();
         reservation.close();
 
         ::app::WorkerRuntimeConfig runtime;
@@ -826,8 +736,6 @@ TEST_P(WorkerUdpRetirementRuntime, Lifecycle) {
 
         if (mode == RuntimeMode::DelayedRetirement || mode == RuntimeMode::ShutdownDelayed) {
             std::exception_ptr failure;
-            DelayedRetirementResult delayed;
-            bool have_result = false;
             std::future<ProcessEntered> entered;
             try { entered = shared.entered_handoff_future.get(); }
             catch (...) { failure = std::current_exception(); }
@@ -848,26 +756,23 @@ TEST_P(WorkerUdpRetirementRuntime, Lifecycle) {
                 try {
                     const auto process = entered.get();
                     auto retirement = asio::co_spawn(control_io,
-                        shared.worker->PostTask(RunDelayedRetirementOwner(*shared.worker)),
+                        RunDelayedControl(control_io, *shared.worker, echo_observer,
+                            replacement_port, mode == RuntimeMode::ShutdownDelayed),
                         asio::use_future);
-                    if (!PollUntilReady(control_io, retirement, 8s))
-                        failure = std::make_exception_ptr(std::runtime_error(
-                            "delayed retirement scenario exceeded test watchdog"));
-                    else {
-                        delayed = retirement.get();
-                        if (delayed.process.first_payload_ok != process.first_payload_ok ||
-                            delayed.process.outbound_tag != process.outbound_tag ||
-                            delayed.process.outbound_handler_tag != process.outbound_handler_tag ||
-                            delayed.process.user_id != process.user_id)
-                            Fail("owner DTO differed from actual outbound entry metadata");
-                        have_result = true;
-                    }
+                    if (!PollUntilReady(control_io, retirement, 10s))
+                        Fail("delayed retirement scenario exceeded test watchdog");
+                    const auto delayed = retirement.get();
+                    if (delayed.first_payload_ok != process.first_payload_ok ||
+                        delayed.outbound_tag != process.outbound_tag ||
+                        delayed.outbound_handler_tag != process.outbound_handler_tag ||
+                        delayed.user_id != process.user_id)
+                        Fail("owner DTO differed from actual outbound entry metadata");
                 } catch (...) { failure = std::current_exception(); }
             }
             if (failure) {
                 control_io.restart();
                 auto cleanup = asio::co_spawn(control_io,
-                    shared.worker->PostTask(AbortWorkerTask(*shared.worker)), asio::use_future);
+                    shared.worker->PostCall([] { AbortOwner(); }), asio::use_future);
                 (void)PollUntilReady(control_io, cleanup, std::chrono::hours(1));
                 try { cleanup.get(); } catch (...) {}
             }
@@ -875,15 +780,7 @@ TEST_P(WorkerUdpRetirementRuntime, Lifecycle) {
             shared.release_shell.set_value();
             data_thread.join();
             if (failure) std::rethrow_exception(failure);
-            if (!have_result || !worker_exit.clean ||
-                !delayed.same_tag_mutation_busy || !delayed.other_tag_mutation_busy ||
-                !delayed.still_joining_after_cancel || !delayed.stop_observed ||
-                !delayed.cancel_committed_then_aborted ||
-                (delayed.post_drain_mutations_succeeded != (mode == RuntimeMode::DelayedRetirement)) ||
-                delayed.response_created_before_release == 0 ||
-                delayed.response_destroyed_before_release != 0 ||
-                delayed.response_created_after_join == 0 ||
-                delayed.response_created_after_join != delayed.response_destroyed_after_join ||
+            if (!worker_exit.clean || worker_exit.responses_created == 0 ||
                 worker_exit.wrong_destructor_thread ||
                 worker_exit.responses_created != worker_exit.responses_destroyed)
                 Fail("delayed retirement completion/gate/cancellation contract failed");
@@ -906,7 +803,7 @@ TEST_P(WorkerUdpRetirementRuntime, Lifecycle) {
         std::exception_ptr control_error;
         ::net::co_spawn(control_io,
             RunControl(control_io, dns, *shared.worker, dns_peer, held,
-                       inbound_port, echo_observer, mode == RuntimeMode::ShutdownDns),
+                       inbound_port, replacement_port, echo_observer, mode == RuntimeMode::ShutdownDns),
             [&control_complete, &control_error](std::exception_ptr error) {
                 control_error = error;
                 control_complete = true;
@@ -927,7 +824,7 @@ TEST_P(WorkerUdpRetirementRuntime, Lifecycle) {
         if (control_error) {
             control_io.restart();
             auto cleanup = asio::co_spawn(control_io,
-                shared.worker->PostTask(AbortWorkerTask(*shared.worker)), asio::use_future);
+                shared.worker->PostCall([] { AbortOwner(); }), asio::use_future);
             (void)PollUntilReady(control_io, cleanup, std::chrono::hours(1));
             try { cleanup.get(); }
             catch (...) { cleanup_error = std::current_exception(); }

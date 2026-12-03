@@ -1,14 +1,17 @@
-#include "app/udp_session_relay.hpp"
-#include "common/error.hpp"
+#include "app/udp_ingress.hpp"
 #include "proxy/mux/xudp.hpp"
 
 #include <gtest/gtest.h>
-#include <mimalloc.h>
+#include <asio/co_spawn.hpp>
 
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
 #include <optional>
+#include <utility>
 
 namespace {
 
@@ -32,76 +35,192 @@ struct WorkerPair {
         Poll();
     }
     Subsystem& First() { return *common::FindWorkerMesh<Subsystem>(first); }
+    Subsystem& Second() { return *common::FindWorkerMesh<Subsystem>(second); }
     void Poll() {
-        for (auto* io : {&first, &second}) {
-            if (io->stopped()) io->restart();
-            io->poll();
-        }
+        // Draining the destination can wake the producer to flush the next batch.
+        size_t ready;
+        do {
+            ready = 0;
+            for (auto* io : {&first, &second}) {
+                if (io->stopped()) io->restart();
+                ready += io->poll();
+            }
+        } while (ready != 0);
     }
 };
 
-size_t CommittedBytes() {
-    size_t elapsed = 0, user = 0, system = 0, rss = 0, peak_rss = 0;
-    size_t commit = 0, peak_commit = 0, faults = 0;
-    mi_process_info(&elapsed, &user, &system, &rss, &peak_rss, &commit, &peak_commit, &faults);
-    return commit;
-}
-
-// Far beyond any bounded backlog, small next to one held message per call.
-constexpr size_t kFlood = 1'000'000;
-constexpr size_t kBoundedGrowth = 16u << 20;
-
-// A Gone answers every datagram of an unknown session; a Worker that does
-// not drain must not make its peer hold one per datagram.
-TEST(WorkerRelayBacklog, UdpGoneTowardStalledWorkerStaysBounded) {
+TEST(WorkerRelayBacklog, DroppedGoneRetiresRemoteRoutesInBoundedBatches) {
+    using Clock = std::chrono::steady_clock;
     WorkerPair<app::UdpSessionRelay> workers;
-    auto& relay = workers.First();
-    const size_t before = CommittedBytes();
-    for (size_t token = 1; token <= kFlood; ++token) relay.SendGone(1, token);
-    const size_t after = CommittedBytes();
-    const size_t growth = after > before ? after - before : 0;
-    EXPECT_LT(growth, kBoundedGrowth) << "Gone backlog grew with every message";
+    auto& scheduler = transport::TimeoutScheduler::ForIoContext(workers.second);
+    app::UdpAssociationReclaimer reclaimer{scheduler, nullptr,
+        [](void*, std::exception_ptr) { std::terminate(); }};
+    app::UdpResourceBudget budget;
+    app::UdpIngress ingress{"relay", {}, reclaimer, budget, workers.second};
+    const auto socket = ingress.AttachSocket(app::UdpIngress::MakeSocket(workers.second));
+    ASSERT_TRUE(socket);
+    const app::BuildRequest settings{
+        .tag = {}, .protocol = {}, .settings = std::make_shared<app::PreparedInboundSettings>()};
+    proxy::InboundDatagramOwner authenticated;
+    ASSERT_TRUE(authenticated.Assign(std::array<uint8_t, 1>{0x42}));
+    const auto key = [&](uint64_t token) -> app::ClientSessionKey {
+        return {authenticated, token, {}, settings.settings.get()};
+    };
+
+    // More than two timer batches of already due routes. No subsequent
+    // datagrams arrive, and their Gone messages are behind the drop limit.
+    constexpr uint64_t expired = 130;
+    const auto now = Clock::now();
+    for (uint64_t token = 1; token <= expired; ++token) {
+        workers.Second().AddRoute(*socket, key(token), settings, {0, token}, now - 1s);
+    }
+    constexpr uint64_t live = expired + 1;
+    workers.Second().AddRoute(*socket, key(live), settings, {0, live}, now + 1h);
+    ASSERT_EQ(socket->remote_routes.size(), expired + 1);
+    for (uint64_t token = 10000; token < 14096; ++token) workers.First().SendGone(1, token);
+    for (uint64_t token = 1; token <= live; ++token) workers.First().SendGone(1, token);
+
+    size_t reclaim_turns = 0;
+    while (socket->remote_routes.size() > 1) {
+        const auto before = socket->remote_routes.size();
+        ASSERT_EQ(workers.second.poll_one(), 1u);
+        const auto reclaimed = before - socket->remote_routes.size();
+        if (reclaimed != 0) {
+            ++reclaim_turns;
+            EXPECT_LE(reclaimed, 64u);
+        }
+    }
+    EXPECT_GE(reclaim_turns, 3u);
     workers.Poll();
+    // The live route's Gone was dropped by the very same backlog.
+    ASSERT_TRUE(socket->remote_routes.contains(key(live)));
+
+    constexpr uint64_t replacement = live + 1;
+    workers.Second().AddRoute(*socket, key(live), settings, {0, replacement}, now + 1h);
+    workers.First().SendGone(1, live);
+    workers.Poll();
+    ASSERT_TRUE(socket->remote_routes.contains(key(live)));
+    EXPECT_EQ(socket->remote_routes.at(key(live)).owner.token, replacement);
+    workers.First().SendGone(1, replacement);
+    workers.Poll();
+    EXPECT_TRUE(socket->remote_routes.empty());
+    EXPECT_EQ(scheduler.GetResourceStats().active_events, 0u);
 }
 
 struct IdleClient final : proxy::XudpClient {};
 
-// Rapid XUDP sub-session open/close toward a Worker that does not drain:
-// attachments wait for that Worker's acknowledgement, so the slots, not the
-// open/close rate, bound what is held; once it drains, the slots return.
-TEST(WorkerRelayBacklog, XudpAttachChurnTowardStalledWorkerStaysBounded) {
-    WorkerPair<proxy::XudpRelay> workers;
-    auto& relay = workers.First();
-    IdleClient client;
-    const size_t before = CommittedBytes();
-    bool refused = false;
-    for (size_t cycle = 0; cycle < kFlood / 4; ++cycle) {
-        try {
-            const auto attachment = relay.Open(1, 7, client);
-            relay.Close(attachment);
-        } catch (const IoSystemError&) {
-            refused = true;
-            break;
-        }
+void FloodXudp(proxy::XudpRelay& relay, const proxy::XudpRelay::Attachment& attachment) {
+    const std::array<uint8_t, 1> bytes{0x42};
+    for (size_t i = 0; i < 4096; ++i) {
+        common::MultiBuffer datagram;
+        ASSERT_TRUE(datagram.AppendSpan(bytes));
+        relay.SendUplink(attachment, std::move(datagram));
     }
-    const size_t after = CommittedBytes();
-    const size_t growth = after > before ? after - before : 0;
-    EXPECT_TRUE(refused) << "unacknowledged attachments were never bounded";
-    EXPECT_LT(growth, kBoundedGrowth) << "attach/detach backlog grew with every cycle";
+}
 
-    // The stalled Worker refuses every attachment of its unknown flow; each
-    // refusal frees one slot.
-    std::optional<proxy::XudpRelay::Attachment> recovered;
-    for (int round = 0; round < 10000 && !recovered; ++round) {
-        workers.Poll();
+// Closed slots wait for their acknowledgement, so stalled peers force
+// backpressure even when clients churn without ever waiting for Attached.
+size_t ExhaustXudp(proxy::XudpRelay& relay, uint32_t owner, IdleClient& client) {
+    for (size_t count = 0; count < 4096; ++count) {
         try {
-            recovered = relay.Open(1, 7, client);
-        } catch (const IoSystemError&) {
+            relay.Close(relay.Open(owner, 7, client));
+        } catch (const IoSystemError& error) {
+            EXPECT_EQ(error.code(), io_error::no_buffer_space);
+            return count;
         }
     }
-    ASSERT_TRUE(recovered) << "acknowledged attachments did not return their slots";
-    relay.Close(*recovered);
+    ADD_FAILURE() << "no backpressure with a stalled peer";
+    return 4096;
+}
+
+TEST(WorkerRelayBacklog, XudpReclaimsAllClosedSlotsUnderDuplexPressure) {
+    WorkerPair<proxy::XudpRelay> workers;
+    IdleClient client;
+    auto& first = workers.First();
+    auto& second = workers.Second();
+    const auto uplink = first.Open(1, 7, client);
+    const auto downlink = second.Open(0, 7, client);
+    FloodXudp(first, uplink);
+    FloodXudp(second, downlink);
+    first.Close(uplink);
+    second.Close(downlink);
+    const size_t first_window = 1 + ExhaustXudp(first, 1, client);
+    const size_t second_window = 1 + ExhaustXudp(second, 0, client);
     workers.Poll();
+    EXPECT_EQ(ExhaustXudp(first, 1, client), first_window);
+    EXPECT_EQ(ExhaustXudp(second, 0, client), second_window);
+    workers.Poll();
+}
+
+TEST(WorkerRelayBacklog, XudpAcknowledgementsSurviveSaturatedDataAndAllocationFailure) {
+    WorkerPair<proxy::XudpRelay> workers;
+    IdleClient client;
+    auto& first = workers.First();
+    auto& second = workers.Second();
+    const auto uplink = first.Open(1, 7, client);
+    const auto downlink = second.Open(0, 7, client);
+    FloodXudp(first, uplink);
+    FloodXudp(second, downlink);
+    {
+        struct AllocationFailure {
+            std::ptrdiff_t old_budget = std::exchange(common::process_allocation_budget, 0);
+            ~AllocationFailure() { common::process_allocation_budget = old_budget; }
+        } reject_queue_allocations;
+        first.Close(uplink);
+        second.Close(downlink);
+        workers.Poll();
+    }
+    const auto next_up = first.Open(1, 7, client);
+    const auto next_down = second.Open(0, 7, client);
+    EXPECT_EQ(next_up.slot, uplink.slot);
+    EXPECT_EQ(next_down.slot, downlink.slot);
+    first.Close(next_up);
+    second.Close(next_down);
+    workers.Poll();
+}
+
+TEST(WorkerRelayBacklog, XudpStaleDetachedCannotFreeReusedSlot) {
+    WorkerPair<proxy::XudpRelay> workers;
+    IdleClient client;
+    auto& first = workers.First();
+    const auto old = first.Open(1, 7, client);
+    first.Close(old);
+    workers.Poll();
+
+    const auto current = first.Open(1, 7, client);
+    ASSERT_EQ(current.slot, old.slot);
+    ASSERT_NE(current.generation, old.generation);
+    first.Close(current);
+    const auto window = 1 + ExhaustXudp(first, 1, client);
+    workers.Second().SendDetached(0, old.slot, old.generation);
+    // Only consume the injected old acknowledgement; this generation's
+    // real acknowledgement cannot arrive while the remote Worker stalls.
+    workers.first.poll();
+    EXPECT_THROW((void)first.Open(1, 7, client), IoSystemError);
+    workers.Poll();
+    EXPECT_EQ(ExhaustXudp(first, 1, client), window);
+    workers.Poll();
+}
+
+TEST(WorkerRelayBacklog, XudpOwnerStopWakesClientWaitingForAttachment) {
+    WorkerPair<proxy::XudpRelay> workers;
+    IdleClient client;
+    common::CancellationSource cancellation;
+    auto& first = workers.First();
+    const auto attachment = first.Open(1, 7, client);
+    std::optional<bool> attached;
+    net::co_spawn(workers.first, first.AwaitAttached(attachment, cancellation),
+        [&](std::exception_ptr failure, bool accepted) {
+            if (!failure) attached = accepted;
+        });
+    workers.first.poll();
+    workers.Second().Stop();
+    workers.first.poll();
+    const auto result = attached;
+    cancellation.Stop();
+    workers.first.poll();
+    first.Close(attachment);
+    EXPECT_EQ(result, std::optional{false});
 }
 
 }  // namespace

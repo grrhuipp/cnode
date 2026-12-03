@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -69,32 +70,28 @@ struct Http1HeadReadLimits {
     size_t max_line_bytes = 0;
 };
 
-// `initial` holds bytes already consumed while sniffing the protocol.
-[[nodiscard]] net::awaitable<tl::expected<void, common::ErrorCode>>
-ReadHttp1MessageHead(AsyncStream& stream,
-                     Http1MessageHead& head,
-                     std::span<const uint8_t> initial = {},
-                     Http1HeadReadLimits limits = {});
+// How a received HTTP/1 message body ends (RFC 9112 6.3).
+struct Http1BodyUntilClose {};
+struct Http1BodyChunked {};
+struct Http1BodyContentLength {
+    uint64_t bytes = 0;
+};
+using Http1ReadFraming =
+    std::variant<Http1BodyUntilClose, Http1BodyChunked, Http1BodyContentLength>;
 
-[[nodiscard]] std::string_view ExtractStartLine(std::string_view head);
 struct Http1RequestLine {
     std::string_view method;
     std::string_view target;
     std::string_view version;
 };
-// Preserves the transport's space-delimited target semantics; ignores trailing
-// tokens. Log validation does not change which requests the protocol accepts.
-[[nodiscard]] Http1RequestLine ParseHttp1RequestLine(std::string_view request_line);
 [[nodiscard]] std::string_view ExtractHeaderValueCI(std::string_view head,
                                                     std::string_view name);
 [[nodiscard]] size_t CountHeadersCI(std::string_view head, std::string_view name);
-[[nodiscard]] bool HeaderContainsTokenCI(std::string_view value, std::string_view token);
 // RFC 9110 5.3: repeated `name` field lines form one list; true when `token`
 // is a member of any of them.
 [[nodiscard]] bool HeaderListContainsTokenCI(std::string_view head,
                                              std::string_view name,
                                              std::string_view token);
-[[nodiscard]] bool HasStatusCode(std::string_view status_line, std::string_view code);
 void RecordExtractedRealIp(std::string_view head,
                            std::string_view header_name,
                            InboundTransportMetadata* metadata);
@@ -114,11 +111,18 @@ struct Http1Request {
     Http1RequestLine line;
     // Host 字段值，已去除首尾空白。
     std::string_view host;
+    // No framing fields means a valid empty request; requests are never
+    // close-delimited. Explicit Content-Length: 0 is distinct from absence.
+    std::optional<Http1ReadFraming> body_framing;
+
+    [[nodiscard]] bool MayHaveBody() const noexcept {
+        if (!body_framing) return false;
+        const auto* length = std::get_if<Http1BodyContentLength>(&*body_framing);
+        return !length || length->bytes != 0;
+    }
 };
 
-// HTTP、HTTPUpgrade、WebSocket 与 XHTTP 服务端共用的请求头前导：读取请求头、解析
-// 请求行与 Host，并以 `scope`（如 "HTTP server"）为日志前缀记录读失败原因与脱敏后的
-// 请求行。失败语义同 ReadHttp1MessageHead。
+// 各 HTTP/1 传输共用的请求头入口：协议错误在这里响应，配置匹配由调用方处理。
 [[nodiscard]] net::awaitable<tl::expected<Http1Request, common::ErrorCode>> ReadHttp1Request(
     AsyncStream& stream,
     std::string_view scope,
@@ -183,15 +187,6 @@ ExecuteHttp1UpgradeClientHandshake(
 [[nodiscard]] net::awaitable<bool> WriteFullToStream(AsyncStream& stream,
                                                      std::string_view bytes);
 
-// How a received HTTP/1 message body ends (RFC 9112 6.3).
-struct Http1BodyUntilClose {};
-struct Http1BodyChunked {};
-struct Http1BodyContentLength {
-    uint64_t bytes = 0;
-};
-using Http1ReadFraming =
-    std::variant<Http1BodyUntilClose, Http1BodyChunked, Http1BodyContentLength>;
-
 struct Http1ResponseHead {
     Http1MessageHead head;
     int status = 0;
@@ -199,10 +194,11 @@ struct Http1ResponseHead {
     size_t header_bytes = 0; // Includes all interim heads and the final head.
 };
 
-// Reads the final response, consuming bounded interim heads. Applies RFC 9112
-// message-length precedence and rejects unsupported transfer codings.
-[[nodiscard]] net::awaitable<tl::expected<Http1ResponseHead, common::ErrorCode>>
-ReadHttp1ResponseHead(AsyncStream& stream, Http1HeadReadLimits limits = {});
+// Reads the final response, consuming bounded interim heads. The caller owns
+// partial head state so a non-terminal I/O cancellation can resume the read.
+[[nodiscard]] net::awaitable<tl::expected<void, common::ErrorCode>>
+ReadHttp1ResponseHead(AsyncStream& stream, Http1ResponseHead& response,
+                      Http1HeadReadLimits limits = {});
 
 struct Http1BodyReadOptions {
     uint64_t max_body_bytes = std::numeric_limits<uint64_t>::max();

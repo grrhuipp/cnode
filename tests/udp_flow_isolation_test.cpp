@@ -126,9 +126,10 @@ AssociationOutcome RunAssociation(const AssociationScenario& scenario) {
     TargetProbe probe;
     NoRoutes router;
     common::DetectRulePolicy request_policy;
-    request_policy.UpdateRule("udp-flow-test",
+    request_policy.Prepare("udp-flow-test",
         std::make_shared<const common::DetectRulePolicy::RuleList>(
             common::DetectRulePolicy::RuleList{{.Pattern = std::regex("192\\.0\\.2\\.")}}));
+    request_policy.Finish(true);
     app::SessionTrackingState session_tracking;
     udp::socket dns_peer(io, udp::endpoint(net::ip::address_v4::loopback(), 0));
     app::DnsConfig dns_config{.servers = {dns_peer.local_endpoint()}};

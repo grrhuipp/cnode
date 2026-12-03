@@ -15,7 +15,6 @@
 #include <asio/use_awaitable.hpp>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -68,57 +67,33 @@ struct NodeSnapshot {
     std::shared_ptr<const app::PreparedOutboundConfig> outbound;
 };
 
-enum class NodeRuntimePhase { Stopped, Ready, Updating, RecoveryRequired };
+struct PendingNodePublication {
+    std::shared_ptr<const NodeSnapshot> previous;
+    std::shared_ptr<const NodeSnapshot> candidate;
+    std::shared_ptr<app::Publication> gate;
+    bool inbound_changed;
+    uint8_t quic_families = 0;
+};
 
 struct NodeState {
     std::shared_ptr<const NodeSnapshot> committed;
-    NodeRuntimePhase phase = NodeRuntimePhase::Stopped;
-    // A failed transition can leave only its old and candidate tags behind.
-    // No new transition starts until both have been cleaned successfully.
-    std::array<std::shared_ptr<const NodeSnapshot>, 2> pending_cleanup;
-    std::optional<app::UserPublicationRollback> user_recovery;
+    std::optional<PendingNodePublication> pending;
 
-    [[nodiscard]] bool HasPendingCleanup() const noexcept {
-        return pending_cleanup[0] || pending_cleanup[1] || user_recovery.has_value();
-    }
+    [[nodiscard]] bool HasPendingCleanup() const noexcept { return pending.has_value(); }
 
-    // Controller-executor admission uses the same snapshots as recovery.
-    // Keep both endpoints reserved until every old/candidate Worker effect is
-    // joined and either committed, compensated or cleaned.
     [[nodiscard]] bool ReservesPort(uint16_t port) const noexcept {
-        if (phase != NodeRuntimePhase::Stopped && committed && committed->config.Port == port) {
-            return true;
-        }
-        for (const auto& target : pending_cleanup) {
-            if (target && target->config.Port == port) return true;
-        }
-        return false;
+        return (committed && committed->config.Port == port)
+            || (pending && pending->inbound_changed &&
+                (pending->candidate->config.Port == port ||
+                 (pending->previous && pending->previous->config.Port == port)));
     }
 };
 
-enum class NodeTransitionMode {
-    Refresh,
-    Create,
-    Recover,
-    StageNewEndpoint,
-    ReplaceInPlace,
-    SwapSameEndpoint,
-};
-
-struct NodeTransitionPlan {
-    NodeTransitionMode mode = NodeTransitionMode::Refresh;
-
-    [[nodiscard]] bool Transitioning() const noexcept {
-        return mode != NodeTransitionMode::Refresh;
-    }
-
-    [[nodiscard]] bool DestructiveSwap() const noexcept {
-        return mode == NodeTransitionMode::SwapSameEndpoint;
-    }
-
-    [[nodiscard]] bool RetireOldInboundBeforeCommit() const noexcept {
-        return mode == NodeTransitionMode::StageNewEndpoint;
-    }
+struct NodePublicationChange {
+    bool inbound;
+    bool outbound;
+    bool users;
+    bool rules;
 };
 
 [[nodiscard]] inline bool NodeConfigChanged(
@@ -140,28 +115,6 @@ struct NodeTransitionPlan {
         || current.PaddingScheme != candidate.PaddingScheme
         || current.HysteriaUpMbps != candidate.HysteriaUpMbps
         || current.HysteriaDownMbps != candidate.HysteriaDownMbps;
-}
-
-[[nodiscard]] inline NodeTransitionPlan PlanNodeTransition(
-    const api::NodeInfo* current,
-    bool current_started,
-    const api::NodeInfo& candidate) noexcept {
-    if (current == nullptr) {
-        return {NodeTransitionMode::Create};
-    }
-    if (!current_started) {
-        return {NodeTransitionMode::Recover};
-    }
-    if (!NodeConfigChanged(*current, candidate)) {
-        return {NodeTransitionMode::Refresh};
-    }
-    if (current->Port != candidate.Port) {
-        return {NodeTransitionMode::StageNewEndpoint};
-    }
-    if (current->NodeType == candidate.NodeType) {
-        return {NodeTransitionMode::ReplaceInPlace};
-    }
-    return {NodeTransitionMode::SwapSameEndpoint};
 }
 
 [[nodiscard]] constexpr std::chrono::seconds PanelInterval(
@@ -202,11 +155,8 @@ BuildOnlineSnapshot(std::vector<app::OnlineDevice> devices) {
     return result;
 }
 
-// One address-stable wait slot belongs to each panel fixed before Start. FIFO
-// admission spans the complete all-Worker transaction, not just one publication:
-// preparing a whole authentication snapshot must not race another panel's
-// commit or compensation. An incomplete rollback retains exclusive recovery
-// ownership without discarding the other panels' places in the queue.
+// Serialize the local publication and its finalization across all panels.
+// An incomplete cleanup keeps its place ahead of new staging operations.
 class NodeMutationGate {
 public:
     NodeMutationGate() = default;
@@ -343,197 +293,69 @@ private:
     bool closed_ = false;
 };
 
-// Operations are supplied by NodeRuntime in production. Its completion boundary
-// includes all started Worker mutations, even when an operation throws.
 template <typename Runtime>
 net::awaitable<void> CleanPendingNodeRuntime(Runtime& runtime, NodeState& state) {
-    if (!state.HasPendingCleanup()) co_return;
-    if (runtime.IsStopping()) throw IoSystemError(net::error::operation_aborted);
-    state.phase = NodeRuntimePhase::RecoveryRequired;
-    co_await runtime.RecoverUsers();
-    for (size_t i = 0; i < state.pending_cleanup.size(); ++i) {
-        const auto& target = state.pending_cleanup[i];
-        if (!target || (i != 0 && state.pending_cleanup[0] &&
-                       target->tag == state.pending_cleanup[0]->tag)) continue;
-        co_await runtime.RemoveInbound(target->tag);
-        co_await runtime.RemoveOutbound(target->tag);
-        co_await runtime.ClearUsers(target->tag, target->config.NodeType);
-        co_await runtime.UpdateRules(target->tag, {});
-    }
-    if (runtime.IsStopping()) throw IoSystemError(net::error::operation_aborted);
-    // Retain every target until the complete cleanup succeeds. Repeating a
-    // completed removal is safe; forgetting an unfinished candidate is not.
-    state.pending_cleanup = {};
-    state.phase = NodeRuntimePhase::Stopped;
+    if (!state.pending) co_return;
+    co_await runtime.Finish(*state.pending);
+    state.pending.reset();
 }
 
 template <typename Runtime>
 net::awaitable<void> ApplyNodeChange(
     Runtime& runtime, NodeState& state, std::shared_ptr<const NodeSnapshot> next) {
+    co_await CleanPendingNodeRuntime(runtime, state);
     const auto old = state.committed;
-    if (!next) throw std::logic_error("node change requires a prepared snapshot");
-    const auto plan = PlanNodeTransition(old ? &old->config : nullptr,
-        state.phase == NodeRuntimePhase::Ready, next->config);
-    if (!next->inbound || !next->outbound || !next->inbound->users ||
-        (old && (!old->inbound || !old->outbound || !old->inbound->users))) {
+    if (!next || !next->inbound || !next->outbound || !next->inbound->users) {
         throw std::logic_error("node change requires complete prepared runtime snapshots");
     }
+    const bool different_tag = !old || old->tag != next->tag;
+    const NodePublicationChange changed{
+        .inbound = !old || NodeConfigChanged(old->config, next->config),
+        .outbound = different_tag || old->outbound != next->outbound,
+        .users = different_tag || old->inbound->users != next->inbound->users,
+        .rules = different_tag || old->rules != next->rules,
+    };
+    const auto cancellation = co_await net::this_coro::cancellation_state;
+    if (runtime.IsStopping() || cancellation.cancelled() != net::cancellation_type::none) {
+        throw IoSystemError(net::error::operation_aborted);
+    }
+    if (!changed.inbound && !changed.outbound && !changed.users && !changed.rules) {
+        state.committed = std::move(next);
+        co_return;
+    }
 
-    co_await CleanPendingNodeRuntime(runtime, state);
-    if (runtime.IsStopping()) throw IoSystemError(net::error::operation_aborted);
-    const bool recovering_old = old && state.phase != NodeRuntimePhase::Ready;
-    const auto& tag = next->tag;
-    const std::string empty_tag;
-    const auto& old_tag = old ? old->tag : empty_tag;
-    const bool different_tag = old_tag != tag;
-
-    // These shared snapshots are already allocated. Recording cleanup and
-    // publishing success cannot introduce an allocation failure after effects.
-    state.pending_cleanup = {recovering_old ? nullptr : old, next};
-    state.phase = NodeRuntimePhase::Updating;
-    struct IncompleteOnExit {
-        NodeState& state;
-        ~IncompleteOnExit() {
-            if (state.phase == NodeRuntimePhase::Updating) {
-                state.phase = NodeRuntimePhase::RecoveryRequired;
-            }
-        }
-    } incomplete{state};
-
-    struct MutationProgress {
-        bool users_attempted = false;
-        bool rules_attempted = false;
-        bool outbound_attempted = false;
-        bool inbound_attempted = false;
-        bool old_inbound_retired = false;
-        bool old_outbound_retired = false;
-        bool old_users_cleared = false;
-        bool old_rules_retired = false;
-    } progress{};
+    state.pending.emplace(PendingNodePublication{
+        .previous = old,
+        .candidate = next,
+        .gate = std::make_shared<app::Publication>(),
+        .inbound_changed = changed.inbound,
+    });
     std::exception_ptr failure;
     try {
-        if (!plan.Transitioning()) {
-            if (next->rules != old->rules) {
-                progress.rules_attempted = true;
-                co_await runtime.UpdateRules(tag, next->rules);
-            }
-            if (next->inbound->users != old->inbound->users) {
-                progress.users_attempted = true;
-                co_await runtime.ApplyUsers(tag, *next->inbound->users);
-            }
-        } else {
-            if (plan.DestructiveSwap()) {
-                progress.old_inbound_retired = true;
-                co_await runtime.RemoveInbound(old_tag);
-            }
-            progress.users_attempted = true;
-            co_await runtime.ApplyUsers(tag, *next->inbound->users);
-            progress.outbound_attempted = true;
-            co_await runtime.AddOutbound(*next->outbound);
-            if (different_tag || recovering_old) {
-                progress.rules_attempted = true;
-                co_await runtime.UpdateRules(tag, next->rules);
-            }
-            progress.inbound_attempted = true;
-            if (!co_await runtime.AddInbound(*next->inbound)) {
-                throw std::runtime_error("candidate inbound creation failed");
-            }
-            if (old && !recovering_old && different_tag) {
-                if (plan.RetireOldInboundBeforeCommit()) {
-                    progress.old_inbound_retired = true;
-                    co_await runtime.RemoveInbound(old_tag);
-                }
-                progress.old_outbound_retired = true;
-                co_await runtime.RemoveOutbound(old_tag);
-                progress.old_users_cleared = true;
-                co_await runtime.ClearUsers(old_tag, old->config.NodeType);
-                progress.old_rules_retired = true;
-                co_await runtime.UpdateRules(old_tag, {});
-            }
-            if (!different_tag && !recovering_old) {
-                progress.rules_attempted = true;
-                co_await runtime.UpdateRules(tag, next->rules);
-            }
+        auto users = co_await runtime.Prepare(*state.pending, changed);
+        if (runtime.IsStopping() || cancellation.cancelled() != net::cancellation_type::none) {
+            throw IoSystemError(net::error::operation_aborted);
         }
-        if (runtime.IsStopping()) throw IoSystemError(net::error::operation_aborted);
-        state.committed = next;
-        state.pending_cleanup = {};
-        state.phase = NodeRuntimePhase::Ready;
-        co_return;
+        // No suspension or throwing operations split the data-plane gate and
+        // the last committed panel snapshot, including both validators.
+        state.pending->gate->Commit(std::move(users));
+        state.committed = std::move(next);
     } catch (...) {
         failure = std::current_exception();
     }
 
-    // Every started Worker task has already joined. Shutdown closes admission
-    // and tears down the Workers; retain recovery leases rather than posting
-    // fresh compensation into their closed mailboxes.
-    if (runtime.IsStopping()) std::rethrow_exception(failure);
-    // An ordinary cancelled pull still completes rollback while admission is
-    // open, independently of the cancelled operation that triggered it.
-    co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
-
-    bool restored = true;
-    try { co_await runtime.RecoverUsers(); }
-    catch (...) { restored = false; }
-    if (plan.Transitioning()) {
-        if (progress.inbound_attempted) {
-            try { co_await runtime.RemoveInbound(tag); }
-            catch (...) { restored = false; }
+    if (!runtime.IsStopping()) {
+        // Cancellation before the gate rolls back; after it, only retirement
+        // remains. Neither is interrupted by the pull that triggered it.
+        co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
+        try {
+            co_await CleanPendingNodeRuntime(runtime, state);
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
         }
-        if (progress.rules_attempted && (different_tag || recovering_old)) {
-            try { co_await runtime.UpdateRules(tag, {}); }
-            catch (...) { restored = false; }
-        }
-        if (progress.outbound_attempted && (different_tag || recovering_old)) {
-            try { co_await runtime.RemoveOutbound(tag); }
-            catch (...) { restored = false; }
-        }
-        if (progress.users_attempted && (different_tag || recovering_old)) {
-            try { co_await runtime.ClearUsers(tag, next->config.NodeType); }
-            catch (...) { restored = false; }
-        }
+        co_await net::this_coro::reset_cancellation_state(net::enable_terminal_cancellation());
     }
-    if (old && !recovering_old) {
-        if ((!different_tag && progress.users_attempted) || progress.old_users_cleared) {
-            try { co_await runtime.ApplyUsers(old_tag, *old->inbound->users); }
-            catch (...) { restored = false; }
-        }
-        if ((!different_tag && progress.outbound_attempted) || progress.old_outbound_retired) {
-            try { co_await runtime.AddOutbound(*old->outbound); }
-            catch (...) { restored = false; }
-        }
-        if ((!different_tag && progress.rules_attempted) || progress.old_rules_retired) {
-            try { co_await runtime.UpdateRules(old_tag, old->rules); }
-            catch (...) { restored = false; }
-        }
-        if ((!different_tag && progress.inbound_attempted) || progress.old_inbound_retired) {
-            try {
-                if (!co_await runtime.AddInbound(*old->inbound)) restored = false;
-            } catch (...) { restored = false; }
-        }
-    }
-    if (restored) {
-        state.pending_cleanup = {};
-        state.phase = (old && !recovering_old)
-            ? NodeRuntimePhase::Ready
-            : NodeRuntimePhase::Stopped;
-    }
-    // The controller may recover from an ordinary mutation failure and keep
-    // serving pulls. Only rollback, not the remaining loop, shields cancellation.
-    co_await net::this_coro::reset_cancellation_state(net::enable_terminal_cancellation());
-    std::rethrow_exception(failure);
-}
-
-// 本地恢复只依赖保留的快照，不等待面板：先清理失败转换遗留的新旧资源，再以最后
-// 提交快照重建节点；无提交快照时只清理。重建按 ApplyNodeChange 的准备—提交—回滚
-// 执行：失败且补偿完整时节点停止、保留快照；补偿未完成则继续保留待清理目标。
-template <typename Runtime>
-net::awaitable<void> RecoverNodeRuntime(Runtime& runtime, NodeState& state) {
-    if (!state.committed) {
-        co_await CleanPendingNodeRuntime(runtime, state);
-        co_return;
-    }
-    co_await ApplyNodeChange(runtime, state, state.committed);
+    if (failure) std::rethrow_exception(failure);
 }
 
 }  // namespace controller

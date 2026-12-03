@@ -20,7 +20,8 @@ class HysteriaConnection final : public std::enable_shared_from_this<HysteriaCon
 public:
     static std::shared_ptr<HysteriaConnection> Create(
         HysteriaIngress& listener, HysteriaSocketState& socket,
-        const udp::endpoint& remote, const ngtcp2_pkt_hd& header);
+        const udp::endpoint& remote, const ngtcp2_pkt_hd& header,
+        const std::shared_ptr<const HysteriaAdmission>& admission);
     ~HysteriaConnection() noexcept { Close(); }
     HysteriaConnection(const HysteriaConnection&) = delete;
     HysteriaConnection& operator=(const HysteriaConnection&) = delete;
@@ -120,7 +121,9 @@ private:
     };
     enum class PhysicalAdmission : uint8_t { Pending, Admitted, Rejected };
     enum class AdmitResult : uint8_t { Admitted, AuthFailed, Limited, DeviceLimited };
-    HysteriaConnection(HysteriaIngress& listener, HysteriaSocketState& socket, const udp::endpoint& remote);
+    HysteriaConnection(HysteriaIngress& listener, HysteriaSocketState& socket,
+                       const udp::endpoint& remote,
+                       const std::shared_ptr<const HysteriaAdmission>& admission);
     static ngtcp2_conn* GetConn(ngtcp2_crypto_conn_ref* ref) {
         return static_cast<HysteriaConnection*>(ref->user_data)->core_->quic;
     }
@@ -211,6 +214,7 @@ private:
     static int PathValidated(ngtcp2_conn*, uint32_t, const ngtcp2_path*, const ngtcp2_path*,
         ngtcp2_path_validation_result, void*);
     HysteriaIngress* listener_;
+    std::shared_ptr<const HysteriaAdmission> admission_;
     std::vector<ConnectionId> connection_ids_;
     common::AwaitableTaskGroup* tasks_ = nullptr;
     common::SignalChannel closed_signal_;

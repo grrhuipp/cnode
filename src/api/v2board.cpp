@@ -222,14 +222,16 @@ net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
         }
     }
     std::string{}.swap(request);
-    auto response = co_await transport::ReadHttp1ResponseHead(*stream,
-        {.max_head_bytes = kMaxHeaderSize, .max_line_bytes = kMaxLineSize});
-    if (!response)
-        co_return PanelHttpResponse{.status = -1, .body = "invalid HTTP response headers"};
+    transport::Http1ResponseHead response;
+    if (auto read = co_await transport::ReadHttp1ResponseHead(*stream, response,
+            {.max_head_bytes = kMaxHeaderSize, .max_line_bytes = kMaxLineSize}); !read)
+        co_return PanelHttpResponse{.status = -1,
+            .body = read.error() == common::ErrorCode::PROTOCOL_UNSUPPORTED
+                ? "unsupported HTTP transfer coding" : "invalid HTTP response headers"};
 
-    PanelHttpResponse result{.status = response->status};
+    PanelHttpResponse result{.status = response.status};
     result.not_modified = result.status == 304;
-    const auto head = response->head.Text();
+    const auto head = response.head.Text();
     if (transport::CountHeadersCI(head, "ETag") > 1)
         co_return PanelHttpResponse{.status = -1, .body = "duplicate ETag"};
     auto etag = transport::ExtractHeaderValueCI(head, "ETag");
@@ -240,16 +242,16 @@ net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
         }))
         co_return PanelHttpResponse{.status = -1, .body = "invalid ETag"};
     result.etag.assign(etag);
-    if (const auto* length = std::get_if<transport::Http1BodyContentLength>(&response->framing);
+    if (const auto* length = std::get_if<transport::Http1BodyContentLength>(&response.framing);
         length && length->bytes > kMaxBodySize)
         co_return PanelHttpResponse{.status = -1, .body = "HTTP body too large"};
 
-    auto body = transport::MakeHttp1BodyStream(std::move(stream), response->framing, false,
-        response->head.TakeReadAheadMultiBuffer(),
+    auto body = transport::MakeHttp1BodyStream(std::move(stream), response.framing, false,
+        response.head.TakeReadAheadMultiBuffer(),
         {.max_body_bytes = kMaxBodySize,
          .max_line_bytes = kMaxLineSize,
          .max_trailer_lines = std::numeric_limits<size_t>::max(),
-         .max_trailer_bytes = kMaxHeaderSize - response->header_bytes,
+         .max_trailer_bytes = kMaxHeaderSize - response.header_bytes,
          .count_trailer_terminator = true,
          .reject_trailing_read_ahead = result.status != 204 && result.status != 304});
     for (;;) {

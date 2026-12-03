@@ -446,7 +446,7 @@ net::awaitable<app::RelayResult> ProcessInbound(
                 if (auto* mux = std::get_if<MuxSessionPlan>(&**prepared)) {
                     co_return co_await ServeMuxInbound(
                         context.io_context, mux->link, mux->control, context.dispatcher,
-                        context.settings.dispatch_policy, context.admission, context.session,
+                        context.settings, context.admission, context.session,
                         stats, context.timeouts, context.pressure_idle_timeout, mux->allowed_network);
                 }
             }

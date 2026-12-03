@@ -136,7 +136,8 @@ void Case(bool outbound, bool tls, bool upgrade, bool fragmented, bool abortive)
     const std::string request = "GET /up HTTP/1.1\r\nHost: localhost\r\n" +
         std::string(upgrade ? "Connection: Upgrade\r\nUpgrade: websocket\r\n" : "") + "\r\n";
     const std::string response = upgrade
-        ? "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        ? "HTTP/1.1 103 Early Hints\r\nLink: </styles.css>; rel=preload\r\n\r\n"
+          "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
         : "HTTP/1.1 200 OK\r\n\r\n";
     bool peer_eof = false, cancelled = false;
     size_t completed = 0;
@@ -1307,12 +1308,12 @@ TEST_P(HttpInboundDiagnostics, RedactsUntrustedInputWithoutChangingHandshakeAcce
         case DiagnosticRequest::TrailingSecret: line = start + " HTTP/1.1 " + std::string(kSecretUrl); accepted = !ws; break;
         case DiagnosticRequest::VersionAfterSecret: line = start + " HTTP/1.1 " + std::string(kSecretUrl) + " HTTP/1.1"; break;
         case DiagnosticRequest::MissingVersion: line = start; accepted = false; break;
-        case DiagnosticRequest::EmptyVersion: line = start + " "; accepted = !ws; break;
-        case DiagnosticRequest::SecretVersion: line = start + " " + std::string(kSecretUrl); accepted = !ws; break;
+        case DiagnosticRequest::EmptyVersion: line = start + " "; accepted = false; break;
+        case DiagnosticRequest::SecretVersion: line = start + " " + std::string(kSecretUrl); accepted = false; break;
         case DiagnosticRequest::MalformedVersion:
-            line = start + " HTTP/1.review_password?review_token#review_fragment"; accepted = !ws; break;
+            line = start + " HTTP/1.review_password?review_token#review_fragment"; accepted = false; break;
         case DiagnosticRequest::QuerySecret: line = start + "?token=review_token#review_fragment HTTP/1.1"; break;
-        case DiagnosticRequest::SecretHost: host = kSecretUrl; break;
+        case DiagnosticRequest::SecretHost: host = kSecretUrl; accepted = false; break;
         case DiagnosticRequest::SecretMethod: line = std::string(kSecretUrl) + " " + target + " HTTP/1.1"; accepted = false; break;
         default: {
             constexpr const char* invalid_targets[]{
@@ -1387,6 +1388,107 @@ INSTANTIATE_TEST_SUITE_P(NetworksAndPaths, HttpUpgradePath, testing::Combine(
         UpgradePath{"GET /?ed=2048 HTTP/1.1", "/", true},
         UpgradePath{"GET /up HTTP/1.1", "/", false},
         UpgradePath{"GET /up?ed=2048 HTTP/1.1", "/", false})));
+
+struct HostRequest {
+    std::string_view wire;
+    bool valid;
+};
+class Http1HostField : public TransportBehavior, public testing::WithParamInterface<HostRequest> {};
+TEST_P(Http1HostField, RequiresAValidFieldWithoutTreatingHttp10AbsenceAsAnError) {
+    net::io_context io;
+    ::tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+    ::tcp::socket socket(io), peer(io);
+    socket.connect(acceptor.local_endpoint());
+    acceptor.accept(peer);
+    auto raw = std::make_unique<::transport::TcpStream>(std::move(socket));
+    raw->SetIdleTimeout(1s);
+    const auto [wire, valid] = GetParam();
+    net::write(peer, net::buffer(wire));
+    peer.shutdown(::tcp::socket::shutdown_send);
+
+    auto check = [&]() -> net::awaitable<void> {
+        const auto request = co_await ::transport::ReadHttp1Request(*raw, "test HTTP", 0);
+        EXPECT_EQ(request.has_value(), valid);
+        if (!valid) {
+            raw->Close();
+            constexpr std::string_view status = "HTTP/1.1 400 Bad Request\r\n";
+            std::array<char, status.size()> response;
+            co_await net::async_read(peer, net::buffer(response), net::use_awaitable);
+            EXPECT_EQ(std::string_view(response.data(), response.size()), status);
+        }
+    };
+    std::exception_ptr failure;
+    net::co_spawn(io, check(), [&](std::exception_ptr error) {
+        failure = error;
+        raw->Close();
+    });
+    io.run();
+    if (failure) std::rethrow_exception(failure);
+}
+INSTANTIATE_TEST_SUITE_P(Authorities, Http1HostField, testing::Values(
+    HostRequest{"GET / HTTP/1.0\r\n\r\n", true},
+    HostRequest{"GET / HTTP/1.1\r\n\r\n", false},
+    HostRequest{"GET / HTTP/1.1\r\nHost:\r\n\r\n", true},
+    HostRequest{"GET / HTTP/1.1\r\nHost: \t[2001:db8::3]:8080\t\r\n\r\n", true},
+    HostRequest{"GET / HTTP/1.1\r\nHost: [v1.sample:addr]:\r\n\r\n", true},
+    HostRequest{"GET / HTTP/1.1\r\nHost: r%65g-name.example\r\n\r\n", true},
+    HostRequest{"GET / HTTP/1.0\r\nHost: localhost\r\nhost: localhost\r\n\r\n", false},
+    HostRequest{"GET / HTTP/1.1\r\nHost : localhost\r\n\r\n", false},
+    HostRequest{"GET / HTTP/1.1\r\nHost: [not-ipv6]:80\r\n\r\n", false},
+    HostRequest{"GET / HTTP/1.1\r\nHost: example.org:port\r\n\r\n", false},
+    HostRequest{"GET / HTTP/1.1\r\nHost: example.org/path\r\n\r\n", false}));
+
+struct ResponseBoundary {
+    std::string_view wire;
+    int status;
+    std::string_view body;
+};
+class Http1ResponseFraming : public TransportBehavior,
+    public testing::WithParamInterface<ResponseBoundary> {};
+TEST_P(Http1ResponseFraming, ReadsOnlyTheFinalResponseBody) {
+    net::io_context io;
+    ::tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+    ::tcp::socket socket(io), peer(io);
+    socket.connect(acceptor.local_endpoint());
+    acceptor.accept(peer);
+    auto raw = std::make_unique<::transport::TcpStream>(std::move(socket));
+    raw->SetIdleTimeout(1s);
+    const auto [wire, status, body] = GetParam();
+    net::write(peer, net::buffer(wire));
+
+    auto check = [&]() -> net::awaitable<void> {
+        ::transport::Http1ResponseHead response;
+        const auto read = co_await ::transport::ReadHttp1ResponseHead(*raw, response);
+        EXPECT_EQ(read.has_value(), status != 0);
+        if (!read || status == 0) co_return;
+        EXPECT_EQ(response.status, status);
+        auto stream = ::transport::MakeHttp1BodyStream(std::move(raw), response.framing, false,
+            response.head.TakeReadAheadMultiBuffer());
+        std::string received;
+        for (;;) {
+            auto next = co_await stream->ReadMultiBuffer();
+            if (next.empty()) break;
+            received += Flatten(next);
+        }
+        EXPECT_EQ(received, body);
+    };
+    std::exception_ptr failure;
+    net::co_spawn(io, check(), [&](std::exception_ptr error) {
+        failure = error;
+        if (raw) raw->Close();
+    });
+    io.run();
+    if (failure) std::rethrow_exception(failure);
+}
+INSTANTIATE_TEST_SUITE_P(Receivers, Http1ResponseFraming, testing::Values(
+    ResponseBoundary{"HTTP/1.1 103 Early Hints\r\nLink: </styles.css>; rel=preload\r\n\r\n"
+                     "HTTP/1.1 200 OK\r\nContent-Length: 2, 02\r\ncontent-length: 2\r\n\r\nOK", 200, "OK"},
+    ResponseBoundary{"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nOK", 200, "OK"},
+    ResponseBoundary{"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 0, ""},
+    ResponseBoundary{"HTTP/1.0 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", 0, ""},
+    ResponseBoundary{"HTTP/1.1 204 No Content\r\n\r\n", 204, ""},
+    ResponseBoundary{"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n", 304, ""},
+    ResponseBoundary{"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 304, ""}));
 
 TEST_F(TransportBehavior, WebSocketServerRejectsMismatchedConfiguredHost) {
     for (const bool expected_host : {false, true}) {

@@ -23,9 +23,10 @@ protected:
         context.inbound.user_id = 42;
         context.inbound.user_email = "alice@example.com";
         context.outbound.target = ::common::TargetAddress("blocked.example", 443);
-        policy.UpdateRule(tag, MakeRules({::common::DetectRule{
+        policy.Prepare(tag, MakeRules({::common::DetectRule{
             .Pattern = std::regex("blocked\\.example"),
         }}));
+        policy.Finish(true);
     }
     static constexpr std::string_view tag = "panel|vmess|443";
     ::common::DetectRulePolicy policy;
@@ -44,15 +45,23 @@ TEST_F(RuleLifecycle, MatchesTargetOnlyForAuthenticatedInboundIdentity) {
     EXPECT_FALSE(policy.Blocked(context));
 }
 
-TEST_F(RuleLifecycle, ReplacementAndRemovalTakeEffectWithoutRetainingOldRules) {
+TEST_F(RuleLifecycle, ReplacementAndRemovalStayPrivateUntilCommit) {
     EXPECT_TRUE(policy.Blocked(context));
-    policy.UpdateRule(tag, MakeRules({::common::DetectRule{
+    policy.Prepare(tag, MakeRules({::common::DetectRule{
         .Pattern = std::regex("replacement\\.example"),
     }}));
+    EXPECT_TRUE(policy.Blocked(context));
+    EXPECT_FALSE(policy.Blocked(context, true));
+    policy.Finish(true);
     EXPECT_FALSE(policy.Blocked(context));
     context.outbound.target = ::common::TargetAddress("replacement.example", 443);
     EXPECT_TRUE(policy.Blocked(context));
-    policy.UpdateRule(tag, {});
+    policy.Prepare(tag, {});
+    EXPECT_TRUE(policy.Blocked(context));
+    policy.Finish(false);
+    EXPECT_TRUE(policy.Blocked(context));
+    policy.Prepare(tag, {});
+    policy.Finish(true);
     EXPECT_FALSE(policy.Blocked(context));
 }
 
@@ -68,9 +77,10 @@ TEST_F(RuleLifecycle, RouteOnlyAndOriginalTargetsCannotBypassBlocking) {
 }
 
 TEST_F(RuleLifecycle, ResolvedAddressCannotBypassIpBlocking) {
-    policy.UpdateRule(tag, MakeRules({::common::DetectRule{
+    policy.Prepare(tag, MakeRules({::common::DetectRule{
         .Pattern = std::regex("192\\.0\\.2\\.99"),
     }}));
+    policy.Finish(true);
     context.outbound.target = ::common::TargetAddress("allowed.example", 443);
     context.outbound.target.resolved_addr = ::net::ip::make_address("192.0.2.99");
     EXPECT_TRUE(policy.Blocked(context));

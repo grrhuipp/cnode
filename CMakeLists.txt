@@ -232,7 +232,8 @@ foreach(name IN ITEMS
         allocator anytls_codec_errors anytls_outbound_lifecycle buffer_ownership
         buffer_span_builder dispatcher_cancellation dns_cache dns_datagram http_handshake_read_ahead
         quic_stream relay_initial_payload substream_inbound_lifecycle tcp_read
-        tls_record_buffer udp_socket_owner uot_ss2022 vless_udp_framing ss2022_salt_pool)
+        tls_record_buffer udp_socket_owner uot_ss2022 vless_udp_framing ss2022_salt_pool
+        worker_relay_backlog)
     cnode_unit(${name} LIBRARY cnode_test_core)
 endforeach()
 foreach(name IN ITEMS protocol_registration inbound_tls_policy runtime_sampling worker_udp_retirement_runtime)

@@ -3,6 +3,7 @@
 #include "app/prepared_inbound.hpp"
 #include "app/rate_limiter.hpp"
 #include "app/request_load.hpp"
+#include "app/tcp_probe_listeners.hpp"
 #include "transport/quic_listener.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "app/stats.hpp"
@@ -37,6 +38,7 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -56,14 +58,52 @@ namespace app {
 
 namespace {
 
+struct TcpProbeSocket : std::enable_shared_from_this<TcpProbeSocket> {
+    explicit TcpProbeSocket(net::io_context& io) : acceptor(io), retry(io) {}
+
+    void Accept() noexcept {
+        try {
+            acceptor.async_accept([self = shared_from_this()](IoErrorCode error, tcp::socket socket) {
+                if (!self->acceptor.is_open() || error == net::error::operation_aborted) return;
+                if (!error) {
+                    socket.close(error);
+                    self->Accept();
+                    return;
+                }
+                self->Retry();
+            });
+        } catch (const std::exception&) {
+            Close();
+        }
+    }
+
+    void Retry() noexcept {
+        try {
+            retry.expires_after(std::chrono::milliseconds(100));
+            retry.async_wait([self = shared_from_this()](IoErrorCode error) {
+                if (!error && self->acceptor.is_open()) self->Accept();
+            });
+        } catch (const std::exception&) {
+            Close();
+        }
+    }
+
+    void Close() noexcept {
+        IoErrorCode ignored;
+        acceptor.close(ignored);
+        retry.cancel();
+    }
+
+    tcp::acceptor acceptor;
+    net::steady_timer retry;
+};
+
 // 同一监听 tag 的数据报入口成对持有“活跃 + 退役”两个位置（原生 UDP 与 QUIC 两个调用方）。
 // 退役入口在其全部原生任务实际结束前保持存活，之后才释放。
 template <class Ingress>
 struct RetirableIngress {
     std::unique_ptr<Ingress> active;
     std::unique_ptr<Ingress> retiring;
-
-    [[nodiscard]] bool Empty() const noexcept { return !active && !retiring; }
 
     void RequestStop() noexcept {
         if (active) active->RequestStop();
@@ -100,26 +140,139 @@ struct RetirableIngress {
 
 }  // namespace
 
+struct TcpProbeListeners::State {
+    struct Probe {
+        std::string tag;
+        tcp::endpoint endpoint;
+        std::shared_ptr<TcpProbeSocket> socket;
+    };
+    net::io_context& io;
+    std::vector<Probe> probes;
+    std::vector<PortBinding> reservations;
+    bool stopping = false;
+
+    static bool Overlaps(const tcp::endpoint& endpoint, const PortBinding& binding) noexcept {
+        return endpoint.port() == binding.port &&
+            std::ranges::any_of(binding.listen.Candidates(), [&](const auto& address) {
+                const auto local = endpoint.address();
+                return local.is_v4() == address.is_v4() &&
+                    (local == address || local.is_unspecified() || address.is_unspecified());
+            });
+    }
+
+    void Refresh() {
+        if (stopping) return;
+        for (auto& probe : probes) {
+            if (probe.socket && probe.socket->acceptor.is_open()) continue;
+            if (std::ranges::any_of(reservations, [&](const auto& binding) {
+                    return Overlaps(probe.endpoint, binding);
+                })) continue;
+
+            auto socket = std::make_shared<TcpProbeSocket>(io);
+            IoErrorCode error;
+            socket->acceptor.open(probe.endpoint.protocol(), error);
+            if (!error && probe.endpoint.address().is_v6())
+                socket->acceptor.set_option(net::ip::v6_only(true), error);
+            if (!error)
+                socket->acceptor.set_option(net::socket_base::reuse_address(true), error);
+            // Deliberately no SO_REUSEPORT: bind either acquires the endpoint
+            // exclusively or loses to the existing TCP listener, even at the same UID.
+            if (!error) socket->acceptor.bind(probe.endpoint, error);
+            if (!error) socket->acceptor.listen(net::socket_base::max_listen_connections, error);
+            if (error) {
+                LOG_WARN("TCP probe listener skipped tag={} endpoint={} > {}", probe.tag,
+                    common::FormatEndpointForLog(
+                        common::AddressText(probe.endpoint.address()).View(), probe.endpoint.port()),
+                    error.message());
+                continue;
+            }
+            socket->Accept();
+            probe.socket = std::move(socket);
+        }
+    }
+};
+
+TcpProbeListeners::TcpProbeListeners(net::io_context& io)
+    : state_(new State{.io = io, .probes = {}, .reservations = {}}) {}
+
+TcpProbeListeners::~TcpProbeListeners() { RequestStop(); }
+
+void TcpProbeListeners::ReserveRequired(const PortBinding& binding) {
+    if (state_->stopping || binding.tcp_listener != TcpListenerMode::Required) return;
+    state_->reservations.push_back(binding);
+    for (auto& probe : state_->probes) {
+        if (!probe.socket || !State::Overlaps(probe.endpoint, binding)) continue;
+        std::exchange(probe.socket, {})->Close();
+    }
+}
+
+void TcpProbeListeners::Finish(std::string_view previous_tag, const PortBinding& binding,
+                               uint8_t quic_families, bool commit) noexcept {
+    if (state_->stopping) return;
+    std::erase_if(state_->reservations, [&](const auto& item) { return item.tag == binding.tag; });
+    try {
+        if (commit) {
+            std::erase_if(state_->probes, [&](auto& probe) {
+                if (probe.tag != previous_tag && probe.tag != binding.tag) return false;
+                if (probe.socket) probe.socket->Close();
+                return true;
+            });
+            if (binding.tcp_listener == TcpListenerMode::AcceptClose) {
+                for (const auto& address : binding.listen.Candidates()) {
+                    if (quic_families & (address.is_v4() ? 1 : 2))
+                        state_->probes.push_back({binding.tag, tcp::endpoint(address, binding.port), {}});
+                }
+            }
+        }
+        state_->Refresh();
+    } catch (const std::exception& error) {
+        try { LOG_WARN("TCP probe listener skipped tag={} > {}", binding.tag, error.what()); }
+        catch (const std::bad_alloc&) {} // An optional probe cannot fail an already committed listener.
+    }
+}
+
+void TcpProbeListeners::RequestStop() noexcept {
+    if (std::exchange(state_->stopping, true)) return;
+    for (auto& probe : state_->probes) {
+        if (probe.socket) probe.socket->Close();
+    }
+    state_->probes.clear();
+    state_->reservations.clear();
+}
+
 }  // namespace app
 
 struct app::Worker::ListenerSlot {
     struct SocketBinding {
         uint16_t port;
         transport::InboundListen listen;
-        app::TcpListenerMode tcp_listener = app::TcpListenerMode::Required;
-        // Protocol/credentials are handler state and do not change the bound
-        // socket; the slot key already fixes the tag.
         [[nodiscard]] bool UsesSameSocket(const app::PortBinding& candidate) const noexcept {
             return port == candidate.port && listen == candidate.listen;
-        }
-        [[nodiscard]] bool UsesSameTcpSocket(const app::PortBinding& candidate) const noexcept {
-            return UsesSameSocket(candidate) && tcp_listener == candidate.tcp_listener;
         }
     };
     // Registry owns active slots; listener frames lease retired slots until
     // their native close completions finish. No per-request slot leases.
     std::shared_ptr<app::InboundHandler> handler;
     app::DatagramSessionEnvironment datagram_environment;
+    app::DatagramSessionEnvironment staged_environment;
+    app::DatagramSessionEnvironment old_udp_environment;
+    app::UserStore::WorkerView old_udp_users;
+    const app::Publication* publication = nullptr;
+    bool tcp_enabled = true;
+    bool udp_enabled = true;
+    bool staged_tcp = false;
+    bool staged_udp = false;
+    uint8_t quic_families = 0;
+    std::optional<net::steady_timer> retirement;
+
+    [[nodiscard]] bool Committed() const noexcept {
+        return publication && publication->Committed();
+    }
+    [[nodiscard]] std::shared_ptr<app::InboundHandler> TcpHandler() const noexcept {
+        if (!Committed()) return tcp_enabled ? handler : nullptr;
+        if (!staged_tcp) return nullptr;
+        return staged_environment.handler ? staged_environment.handler : handler;
+    }
     std::vector<std::shared_ptr<tcp::acceptor>> tcp_acceptors;
     RetirableIngress<app::UdpIngress> udp;
     RetirableIngress<transport::QuicListener> quic;
@@ -143,13 +296,20 @@ struct app::Worker::ListenerState {
         std::string, SlotPtr, common::TransparentStringHash, common::TransparentStringEq>;
 
     ListenerSlotMap listener_slots;
-    [[nodiscard]] auto FindOrCreateSlot(std::string_view tag) {
-        const auto existing = listener_slots.find(tag);
-        if (existing != listener_slots.end()) return std::pair{existing, false};
-        auto slot = std::make_shared<ListenerSlot>();
-        return listener_slots.try_emplace(
-            std::string(tag), std::move(slot));
-    }
+    struct PreparedListener {
+        SlotPtr previous;
+        ListenerSlotMap::node_type candidate;
+        std::string previous_tag;
+        bool had_tcp = false;
+        bool had_udp = false;
+        bool had_quic = false;
+        bool tcp = false;
+        bool udp = false;
+        bool quic = false;
+    };
+    std::optional<PreparedListener> prepared;
+    std::vector<SlotPtr> retired;
+    size_t retirement_tasks = 0;
     uint64_t udp_resource_drops = 0;
     size_t udp_receive_loops = 0;
     size_t tcp_tasks = 0;
@@ -218,23 +378,25 @@ struct app::Worker::ListenerState {
         }
     }
 
-    [[nodiscard]] bool StartListening(app::Worker& worker, const app::PortBinding& binding);
-    void StopListening(std::string_view tag) noexcept;
-    net::awaitable<bool> StartUdpListening(
+    [[nodiscard]] bool StartListening(app::Worker& worker, const app::PortBinding& binding,
+                                      const SlotPtr& slot);
+    [[nodiscard]] bool StartUdpListening(
         app::Worker& worker,
         const app::PortBinding& binding,
-        std::unique_ptr<proxy::Inbound> handler);
-    net::awaitable<bool> StartQuicListening(
-        app::Worker& worker,
-        const app::PortBinding& binding);
-    net::awaitable<void> RetireUdpListening(std::string_view tag);
+        std::unique_ptr<proxy::Inbound> handler,
+        const SlotPtr& slot);
+    [[nodiscard]] bool StartQuicListening(app::Worker& worker,
+        const app::PortBinding& binding, const SlotPtr& slot);
+    enum class DatagramRetirement { ReplacedEndpoint, RemovedTransport, ReplacedHandler };
+    void DrainDatagramSlot(app::Worker& worker, const SlotPtr& slot,
+                           std::chrono::steady_clock::time_point deadline, DatagramRetirement mode);
+    net::awaitable<void> JoinDatagramRetirement(SlotPtr slot, DatagramRetirement mode);
 
     net::awaitable<void> AcceptLoop(
         app::Worker& worker,
         std::string tag,
         std::shared_ptr<tcp::acceptor> acceptor,
-        SlotPtr slot,
-        bool accept_close);
+        SlotPtr slot);
 
     static net::awaitable<void> ProcessReceivedConnection(
         app::Worker& worker,
@@ -254,7 +416,7 @@ private:
         const app::Worker& worker,
         const app::PortBinding& binding,
         bool tcp,
-        bool warn_only = false) const;
+        const ListenerSlot* same = nullptr) const;
     [[nodiscard]] static bool OpenAndBindUdpSocket(
         const app::Worker& worker,
         std::string_view listener_kind,
@@ -320,6 +482,8 @@ struct app::Worker::RuntimeState {
     std::unique_ptr<const app::WorkerRuntimeConfig> startup_config;
     const infra::TimeoutsConfig timeouts;
     app::UserStore::WorkerView initial_user_view;
+    std::shared_ptr<const app::Publication> publication;
+    bool users_staged = false;
     app::StatsShard& stats;
     app::RequestLoadState request_load;
     app::DNSWorker& dns;
@@ -419,6 +583,7 @@ Worker::ColdMutation Worker::BeginColdMutation() {
 }
 
 void Worker::RunEventLoop() noexcept {
+    const infra::Log::WorkerAccessScope access_log(id_);
     for (;;) {
         try {
             io_context_.run();
@@ -459,12 +624,19 @@ net::awaitable<void> Worker::DrainRuntimeTask() {
         IoErrorCode ec;
         co_await listeners.changed.async_wait(net::redirect_error(net::use_awaitable, ec));
     }
+    while (listeners.retirement_tasks) {
+        IoErrorCode ec;
+        co_await listeners.changed.async_wait(net::redirect_error(net::use_awaitable, ec));
+    }
     std::vector<ListenerState::SlotPtr> slots;
     slots.reserve(listeners.listener_slots.size());
     for (auto& [tag, slot] : listeners.listener_slots) {
         (void)tag;
         if (slot) slots.push_back(slot);
     }
+    if (listeners.prepared && listeners.prepared->candidate &&
+        listeners.prepared->candidate.mapped() != listeners.prepared->previous)
+        slots.push_back(listeners.prepared->candidate.mapped());
     for (const auto& slot : slots) {
         co_await slot->udp.AsyncJoin();
         co_await slot->quic.AsyncJoin();
@@ -501,11 +673,16 @@ void Worker::BeginStopOnWorker() noexcept {
     auto& listeners = *runtime_->listener_state;
     if (listeners.stopping) return;
     listeners.stopping = true;
-    for (auto& [tag, slot] : listeners.listener_slots) {
+    const auto stop_slot = [](const ListenerState::SlotPtr& slot) {
         slot->CloseTcpAcceptors();
         slot->udp.RequestStop();
         slot->quic.RequestStop();
-    }
+        if (slot->retirement) slot->retirement->cancel();
+    };
+    for (const auto& [tag, slot] : listeners.listener_slots) stop_slot(slot);
+    for (const auto& slot : listeners.retired) stop_slot(slot);
+    if (listeners.prepared && listeners.prepared->candidate)
+        stop_slot(listeners.prepared->candidate.mapped());
     for (auto* task = listeners.tasks; task; task = task->next) {
         if (task->stream) task->stream->Cancel();
         task->signal.emit(net::cancellation_type::all);
@@ -538,8 +715,8 @@ net::awaitable<void> Worker::StopRuntimeTask() {
     common::StopWorkerMesh<proxy::XudpRelay>(io_context_);
     co_await transport::JoinXHttpClientTasks(io_context_);
     co_await transport::TimeoutScheduler::AsyncReleaseForIoContext(io_context_);
-    runtime_.reset();
     UserStore::ClearWorkerView();
+    runtime_.reset();
     group_coordinator_.reset();
 }
 
@@ -603,23 +780,20 @@ bool Worker::ListenerState::HasBindingConflict(
     const Worker& worker,
     const PortBinding& binding,
     bool tcp,
-    bool warn_only) const {
-    for (const auto& [tag, slot] : listener_slots) {
+    const ListenerSlot* same) const {
+    const auto overlaps = [&](const SlotPtr& slot) {
+        if (slot.get() == same) return false;
         const auto& existing = tcp ? slot->tcp_binding : slot->udp_binding;
-        if (tag != std::string_view(binding.tag) && existing &&
-            existing->port == binding.port &&
-            existing->listen.Overlaps(binding.listen)) {
-            if (warn_only) {
-                LOG_WARN("{} listener conflict worker={} tag={} owner={} port={}",
-                         tcp ? "TCP" : "UDP", worker.id_, binding.tag, tag, binding.port);
-            } else {
-                LOG_ERROR("{} listener conflict worker={} tag={} owner={} port={}",
-                          tcp ? "TCP" : "UDP", worker.id_, binding.tag, tag, binding.port);
-            }
-            return true;
-        }
+        return existing && existing->port == binding.port &&
+            existing->listen.Overlaps(binding.listen);
+    };
+    for (const auto& [tag, slot] : listener_slots) {
+        if (!overlaps(slot)) continue;
+        LOG_ERROR("{} listener conflict worker={} tag={} owner={} port={}",
+                  tcp ? "TCP" : "UDP", worker.id_, binding.tag, tag, binding.port);
+        return true;
     }
-    return false;
+    return std::ranges::any_of(retired, overlaps);
 }
 
 bool Worker::ListenerState::OpenAndBindUdpSocket(
@@ -688,41 +862,11 @@ bool Worker::ListenerState::OpenAndBindUdpSocket(
     return false;
 }
 
-bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& binding) {
-    if (binding.tcp_listener == TcpListenerMode::None) {
-        StopListening(binding.tag);
-        return true;
-    }
-    const bool accept_close = binding.tcp_listener == TcpListenerMode::AcceptClose;
+bool Worker::ListenerState::StartListening(
+    Worker& worker, const PortBinding& binding, const SlotPtr& slot) {
+    if (HasBindingConflict(worker, binding, true, slot.get())) return false;
 
-    auto inbound_handler = worker.runtime_->inbound_handlers->GetHandler(binding.tag);
-    if (!inbound_handler) {
-        if (accept_close) {
-            LOG_WARN("TCP probe listener unavailable worker={} tag={} > no inbound handler",
-                     worker.id_, binding.tag);
-        } else {
-            LOG_ERROR("TCP listener unavailable worker={} tag={} > no inbound handler",
-                      worker.id_, binding.tag);
-        }
-        return false;
-    }
-
-    if (HasBindingConflict(worker, binding, true, accept_close)) {
-        if (accept_close) StopListening(binding.tag);
-        return false;
-    }
-
-    auto existing_slot = listener_slots.find(binding.tag);
-    const bool replacing = existing_slot != listener_slots.end() &&
-        !existing_slot->second->tcp_acceptors.empty() &&
-        existing_slot->second->tcp_binding.has_value();
-    if (replacing &&
-        existing_slot->second->tcp_binding->UsesSameTcpSocket(binding)) {
-        return true;
-    }
-
-    ListenerSlot::SocketBinding committed_binding{
-        binding.port, binding.listen, binding.tcp_listener};
+    ListenerSlot::SocketBinding committed_binding{binding.port, binding.listen};
     struct PreparedListener {
         std::string key;
         std::shared_ptr<tcp::acceptor> acceptor;
@@ -752,13 +896,6 @@ bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& bi
                          common::FormatEndpointForLog(listen_addr, binding.port),
                          msg);
                 return true;
-            }
-            if (accept_close) {
-                LOG_WARN("TCP probe listener operation failed worker={} operation={} endpoint={} > {}",
-                         worker.id_, op,
-                         common::FormatEndpointForLog(listen_addr, binding.port),
-                         msg);
-                return false;
             }
             LOG_ERROR("TCP listener operation failed worker={} operation={} endpoint={} > {}",
                       worker.id_, op,
@@ -807,30 +944,17 @@ bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& bi
             break;
         }
 
-
         prepared_listeners.push_back({std::move(listener_key), std::move(candidate_acceptor)});
         ++bound_count;
     }
 
     if (bound_count == 0) {
-        if (accept_close) {
-            StopListening(binding.tag);
-            LOG_WARN("TCP probe listener skipped worker={} tag={} protocol={} port={} > continuing without TCP listener",
-                     worker.id_, binding.tag, binding.protocol, binding.port);
-        } else {
-            LOG_ERROR("no TCP listener bound worker={} tag={} protocol={}",
-                      worker.id_, binding.tag, binding.protocol);
-        }
+        LOG_ERROR("no TCP listener bound worker={} tag={} protocol={}",
+                  worker.id_, binding.tag, binding.protocol);
         return false;
     }
 
-    auto slot_it = FindOrCreateSlot(binding.tag).first;
-    auto& listener_slot = *slot_it->second;
-
-    if (replacing) {
-        LOG_WARN("replacing existing TCP listeners worker={} tag={}", worker.id_, binding.tag);
-    }
-    listener_slot.CloseTcpAcceptors();
+    auto& listener_slot = *slot;
     listener_slot.tcp_acceptors.reserve(prepared_listeners.size());
     for (const auto& prepared : prepared_listeners) {
         listener_slot.tcp_acceptors.push_back(prepared.acceptor);
@@ -842,34 +966,13 @@ bool Worker::ListenerState::StartListening(Worker& worker, const PortBinding& bi
         auto registration = std::make_unique<TaskCancellation>(*this);
         Spawn(worker, AcceptLoop(worker,
                                  std::string(binding.tag),
-                                 std::move(prepared.acceptor), slot_it->second,
-                                 accept_close),
+                                 std::move(prepared.acceptor), slot),
               true, std::move(registration));
 
-        LOG_DEBUG("TCP listener ready worker={} key={} tag={} protocol={} mode={} accept=SO_REUSEPORT",
-                  worker.id_, listener_key, binding.tag, binding.protocol,
-                  accept_close ? "accept-close" : "inbound");
+        LOG_DEBUG("TCP listener ready worker={} key={} tag={} protocol={} accept=SO_REUSEPORT",
+                  worker.id_, listener_key, binding.tag, binding.protocol);
     }
     return true;
-}
-
-void Worker::ListenerState::StopListening(std::string_view tag) noexcept {
-    auto slot_it = listener_slots.find(tag);
-    if (slot_it == listener_slots.end()) return;
-    slot_it->second->CloseTcpAcceptors();
-    slot_it->second->tcp_binding.reset();
-}
-
-net::awaitable<void> Worker::ListenerState::RetireUdpListening(std::string_view tag) {
-    const auto slot_it = listener_slots.find(tag);
-    if (slot_it == listener_slots.end()) co_return;
-    // 退役期间持有槽位本身，不依赖可能失效的表迭代器。
-    const SlotPtr slot = slot_it->second;
-    slot->udp.BeginRetire("udp-retirement");
-    slot->quic.BeginRetire("quic-retirement");
-    slot->udp_binding.reset();
-    co_await slot->udp.JoinRetired("udp-join");
-    co_await slot->quic.JoinRetired("quic-join");
 }
 
 // ============================================================================
@@ -886,8 +989,7 @@ net::awaitable<void> Worker::ListenerState::AcceptLoop(
     Worker& worker,
     std::string tag,
     std::shared_ptr<tcp::acceptor> acceptor,
-    SlotPtr slot,
-    bool accept_close) {
+    SlotPtr slot) {
     const auto owns_acceptor = [&]() noexcept {
         return !stopping && acceptor && acceptor->is_open() && slot &&
             std::find(slot->tcp_acceptors.begin(), slot->tcp_acceptors.end(), acceptor) !=
@@ -910,11 +1012,8 @@ net::awaitable<void> Worker::ListenerState::AcceptLoop(
             continue;
         }
 
-        if (accept_close) {
-            IoErrorCode close_ec;
-            socket.close(close_ec);
-            continue;
-        }
+        auto inbound_handler = slot->TcpHandler();
+        if (!inbound_handler) continue; // Candidate/retiring endpoint is not admitting.
 
         // A peer that reset before getpeername has no attributable source;
         // per-IP limits and logs must never key it as 0.0.0.0.
@@ -922,13 +1021,6 @@ net::awaitable<void> Worker::ListenerState::AcceptLoop(
         const auto remote_ep = socket.remote_endpoint(ep_ec);
         if (ep_ec) {
             socket.close(ep_ec);
-            continue;
-        }
-
-        auto inbound_handler = slot ? slot->handler : nullptr;
-        if (!inbound_handler) {
-            LOG_ERROR("TCP connection rejected worker={} tag={} > no inbound handler", worker.id_, tag);
-            socket.close();
             continue;
         }
 
@@ -987,116 +1079,278 @@ net::awaitable<void> Worker::ListenerState::ProcessReceivedConnection(
 // 冷路径控制面（主线程经 mailbox 投递到 Worker 线程执行）
 // ============================================================================
 
-bool Worker::AddListener(PortBinding binding) {
+InboundInstallFailure Worker::PrepareInboundPublication(
+    const PreparedInbound& inbound, std::string_view previous_tag, const Publication& publication) {
     auto mutation = BeginColdMutation();
-    return runtime_->listener_state->StartListening(*this, binding);
-}
+    auto& listeners = *runtime_->listener_state;
+    if (listeners.prepared) throw std::logic_error("inbound publication already prepared");
+    const auto& binding = inbound.binding;
+    const auto previous_it = listeners.listener_slots.find(previous_tag);
+    const auto occupied = listeners.listener_slots.find(binding.tag);
+    if (occupied != listeners.listener_slots.end() && occupied != previous_it)
+        return InboundInstallFailure::Register;
+    ListenerState::SlotPtr previous = previous_it == listeners.listener_slots.end()
+        ? nullptr : previous_it->second;
+    if ((previous && previous->retirement) ||
+        std::ranges::any_of(listeners.retired, [&](const auto& slot) {
+            return slot->handler->ReceiverSettings().accounting_key == inbound.receiver.accounting_key;
+        }))
+        return InboundInstallFailure::Register;
 
-bool Worker::RegisterInbound(
-    BuildRequest req,
-    ReceiverSettings receiver) {
-    auto mutation = BeginColdMutation();
-    auto prepared = std::make_shared<const BuildRequest>(req);
-    auto handler = runtime_->inbound_handlers->NewHandler(req);
-    if (!handler) {
-        LOG_WARN("failed to create inbound handler worker={} tag={} protocol={}",
-                 id_, receiver.inbound_tag, req.protocol);
-        return false;
-    }
-    auto inbound_handler =
-        std::make_unique<InboundHandler>(
-            std::move(receiver), std::move(handler), *runtime_->admission);
-    const auto& settings = inbound_handler->ReceiverSettings();
-    const std::string key(settings.inbound_tag);
-    auto [slot_it, slot_inserted] =
-        runtime_->listener_state->FindOrCreateSlot(key);
-    std::shared_ptr<InboundHandler> registered;
-    try {
-        registered = runtime_->inbound_handlers->ReplaceHandler(
-            std::move(inbound_handler));
-    } catch (...) {
-        if (slot_inserted) {
-            runtime_->listener_state->listener_slots.erase(slot_it);
-        }
-        throw;
-    }
-    if (!registered) {
-        if (slot_inserted) {
-            runtime_->listener_state->listener_slots.erase(slot_it);
-        }
-        LOG_WARN("failed to install inbound handler worker={} tag={}", id_, key);
-        return false;
-    }
-    slot_it->second->handler = registered;
-    slot_it->second->datagram_environment = app::DatagramSessionEnvironment{
+    auto handler = runtime_->inbound_handlers->NewHandler(inbound.build_request);
+    if (!handler) return InboundInstallFailure::Register;
+    auto candidate_handler = std::make_shared<InboundHandler>(
+        inbound.receiver, std::move(handler), *runtime_->admission);
+    auto environment = DatagramSessionEnvironment{
         .timeouts = runtime_->timeouts,
         .dispatcher = runtime_->dispatcher.get(),
         .admission = &*runtime_->admission,
         .request_load = &runtime_->request_load,
-        .handler = registered,
-        .prepared = std::move(prepared),
+        .handler = candidate_handler,
+        .prepared = std::make_shared<const BuildRequest>(inbound.build_request),
     };
-    return true;
-}
-
-void Worker::AddOutbound(PreparedOutboundConfig config) {
-    auto mutation = BeginColdMutation();
-    runtime_->outbound_handlers->Replace(config);
-
-    LOG_DEBUG("registered dynamic outbound worker={} protocol={} tag={}",
-              id_, config.protocol, config.tag);
-}
-
-void Worker::RemoveOutbound(std::string_view tag) {
-    auto mutation = BeginColdMutation();
-    runtime_->outbound_handlers->Remove(tag);
-}
-
-void Worker::InstallUserView(UserStore::WorkerView view) {
-    auto mutation = BeginColdMutation();
-    UserStore::InstallWorkerView(std::move(view));
-}
-
-net::awaitable<void> Worker::UnregisterListenerTask(std::string tag) {
-    auto mutation = BeginColdMutation();
-    const auto cancel_throwing = co_await net::this_coro::throw_if_cancelled();
-    auto cancellation = co_await net::this_coro::cancellation_state;
-    if (cancellation.cancelled() != net::cancellation_type::none) {
-        throw IoSystemError(net::error::operation_aborted);
+    const bool tcp = binding.tcp_listener == TcpListenerMode::Required;
+    const bool quic = RegisteredDatagramTransport(inbound.build_request.protocol) ==
+        DatagramTransport::Quic;
+    DatagramHandlerBuildResult datagram;
+    if (!quic) {
+        datagram = runtime_->inbound_handlers->NewDatagramHandler(inbound.build_request);
+        if (datagram.status == DatagramHandlerBuildStatus::Failed)
+            return InboundInstallFailure::UdpListen;
     }
-    co_await net::this_coro::throw_if_cancelled(false);
-    try {
-        runtime_->listener_state->StopListening(tag);
-        co_await runtime_->listener_state->RetireUdpListening(tag);
-    } catch (const std::exception& error) {
-        common::FailRuntime("udp-retirement", error.what());
-    } catch (...) {
-        common::FailRuntime("udp-retirement", "unknown UDP retirement failure");
-    }
+    const bool udp = datagram.status == DatagramHandlerBuildStatus::Ready;
 
-    runtime_->inbound_handlers->RemoveHandler(tag);
-    if (auto slot_it = runtime_->listener_state->listener_slots.find(tag);
-            slot_it != runtime_->listener_state->listener_slots.end()) {
-        slot_it->second->handler.reset();
-        slot_it->second->datagram_environment = {};
-        if (!slot_it->second->tcp_binding && !slot_it->second->udp_binding &&
-            slot_it->second->udp.Empty() && slot_it->second->quic.Empty()) {
-            runtime_->listener_state->listener_slots.erase(slot_it);
+    const bool same_socket = previous &&
+        ((previous->tcp_binding && previous->tcp_binding->UsesSameSocket(binding)) ||
+         (previous->udp_binding && previous->udp_binding->UsesSameSocket(binding)));
+    if (same_socket && ((quic && previous->udp.active) || (udp && previous->quic.active)))
+        return InboundInstallFailure::UdpListen; // A live UDP group cannot switch transport.
+    const auto slot = same_socket ? previous : std::make_shared<ListenerSlot>();
+
+    // Allocate the registry node and space for any retired endpoint before
+    // opening a new listener or altering the old admission gate.
+    ListenerState::ListenerSlotMap nodes;
+    nodes.emplace(binding.tag, slot);
+    listeners.listener_slots.reserve(listeners.listener_slots.size() + 1);
+    listeners.retired.reserve(listeners.retired.size() + 1);
+    auto& prepared = listeners.prepared.emplace(ListenerState::PreparedListener{
+        .previous = previous,
+        .candidate = nodes.extract(binding.tag),
+        .previous_tag = std::string(previous_tag),
+        .had_tcp = same_socket && previous->tcp_binding.has_value(),
+        .had_udp = same_socket && previous->udp.active != nullptr,
+        .had_quic = same_socket && previous->quic.active != nullptr,
+        .tcp = tcp, .udp = udp, .quic = quic,
+    });
+    if (previous && previous->udp.active) previous->old_udp_users = UserStore::PinWorkerView();
+    if (previous && previous != slot) {
+        previous->publication = &publication;
+        previous->staged_tcp = false;
+        previous->staged_udp = false;
+        if (previous->quic.active) previous->quic.active->StageAdmission(publication, true, false);
+    }
+    slot->publication = &publication;
+    slot->tcp_enabled = prepared.had_tcp;
+    slot->udp_enabled = prepared.had_udp;
+    slot->staged_tcp = tcp;
+    slot->staged_udp = udp;
+    slot->staged_environment = std::move(environment);
+
+    if (prepared.had_quic) {
+        slot->quic.active->StageAdmission(publication, true, quic,
+            quic ? &slot->staged_environment : nullptr);
+    }
+    if (tcp && !prepared.had_tcp && !listeners.StartListening(*this, binding, slot))
+        return InboundInstallFailure::TcpListen;
+    if (quic && !prepared.had_quic && !listeners.StartQuicListening(*this, binding, slot))
+        return InboundInstallFailure::UdpListen;
+    if (udp) {
+        if (prepared.had_udp) {
+            if (!slot->udp.active->StageHandler(std::move(datagram.handler),
+                    *slot->staged_environment.prepared))
+                return InboundInstallFailure::UdpListen;
+        } else if (!listeners.StartUdpListening(*this, binding,
+                       std::move(datagram.handler), slot)) {
+            return InboundInstallFailure::UdpListen;
         }
     }
-    common::MaybeShrinkHashContainer(runtime_->listener_state->listener_slots, 8);
-    co_await net::this_coro::throw_if_cancelled(cancel_throwing);
-    if (cancellation.cancelled() != net::cancellation_type::none) {
-        throw IoSystemError(net::error::operation_aborted);
-    }
-    co_return;
+    return InboundInstallFailure::None;
 }
 
-void Worker::UpdateRule(
-    std::string_view tag,
-    std::shared_ptr<const std::vector<common::DetectRule>> rules) {
-    auto mutation = BeginColdMutation();
-    runtime_->detect_rule_policy->UpdateRule(tag, std::move(rules));
+uint8_t Worker::PreparedQuicFamilies() const noexcept {
+    const auto& prepared = runtime_->listener_state->prepared;
+    return prepared && prepared->quic ? prepared->candidate.mapped()->quic_families : 0;
+}
+
+net::awaitable<void> Worker::FinishInboundPublication(bool commit) {
+    co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
+    if (!runtime_ || !runtime_->listener_state->prepared) co_return;
+    auto& listeners = *runtime_->listener_state;
+    auto mutation = ColdMutation(runtime_->cold_mutation_active, listeners);
+    auto& staged = *listeners.prepared;
+    const auto& slot = staged.candidate.mapped();
+    const auto& previous = staged.previous;
+    const bool reused = slot == previous;
+    const auto deadline = commit ? slot->publication->RetirementDeadline()
+                                 : std::chrono::steady_clock::time_point{};
+    slot->publication = nullptr;
+    if (slot->quic.active) slot->quic.active->FinishAdmission(commit);
+    if (previous && !reused) {
+        previous->publication = nullptr;
+        if (previous->quic.active) previous->quic.active->FinishAdmission(commit);
+    }
+    if (staged.had_udp)
+        slot->udp.active->FinishHandler(commit, slot->datagram_environment);
+
+    if (!commit) {
+        if (previous) previous->old_udp_users.reset();
+        slot->staged_environment = {};
+        if (!staged.had_tcp) {
+            slot->CloseTcpAcceptors();
+            slot->tcp_binding.reset();
+        }
+        if (!staged.had_udp) slot->udp.BeginRetire("udp-candidate-retirement");
+        if (!staged.had_quic) slot->quic.BeginRetire("quic-candidate-retirement");
+        co_await slot->udp.JoinRetired("udp-candidate-join");
+        co_await slot->quic.JoinRetired("quic-candidate-join");
+        if (!staged.had_udp && !staged.had_quic) {
+            slot->udp_binding.reset();
+            slot->quic_families = 0;
+        }
+        listeners.prepared.reset();
+        co_return;
+    }
+
+    if (previous && staged.previous_tag != staged.candidate.key()) {
+        previous->handler->MarkRetiring(this, [](void* context, std::string_view tag) noexcept {
+            static_cast<Worker*>(context)->ReleaseRetiredPublication(tag);
+        });
+    }
+    if (previous && !reused) {
+        previous->CloseTcpAcceptors();
+        previous->tcp_binding.reset();
+        previous->tcp_enabled = false;
+        previous->udp_enabled = false;
+        if (previous->udp.active || previous->quic.active)
+            listeners.DrainDatagramSlot(*this, previous, deadline,
+                ListenerState::DatagramRetirement::ReplacedEndpoint);
+    } else if (reused) {
+        if (!staged.tcp) {
+            slot->CloseTcpAcceptors();
+            slot->tcp_binding.reset();
+        }
+        if ((!staged.udp && staged.had_udp) || (!staged.quic && staged.had_quic)) {
+            if (staged.had_udp) slot->old_udp_environment = slot->datagram_environment;
+            listeners.DrainDatagramSlot(*this, slot, deadline,
+                ListenerState::DatagramRetirement::RemovedTransport);
+        } else if (staged.had_udp) {
+            listeners.DrainDatagramSlot(*this, slot, deadline,
+                ListenerState::DatagramRetirement::ReplacedHandler);
+        }
+    }
+    slot->tcp_enabled = staged.tcp;
+    slot->udp_enabled = staged.udp;
+    slot->handler = slot->staged_environment.handler;
+    slot->datagram_environment = std::move(slot->staged_environment);
+    if (const auto old = listeners.listener_slots.find(staged.previous_tag);
+        old != listeners.listener_slots.end())
+        listeners.listener_slots.erase(old);
+    listeners.listener_slots.insert(std::move(staged.candidate));
+    listeners.prepared.reset();
+}
+
+net::awaitable<void> Worker::ListenerState::JoinDatagramRetirement(SlotPtr slot, DatagramRetirement mode) {
+    co_await slot->retirement->async_wait(net::as_tuple(net::use_awaitable));
+    slot->old_udp_users.reset();
+    if (mode == DatagramRetirement::ReplacedHandler) {
+        slot->udp.active->ReleasePreviousHandler();
+        slot->retirement.reset();
+        co_return;
+    }
+    slot->udp.BeginRetire("udp-publication-retirement");
+    slot->quic.BeginRetire("quic-publication-retirement");
+    co_await slot->udp.JoinRetired("udp-publication-join");
+    co_await slot->quic.JoinRetired("quic-publication-join");
+    slot->old_udp_environment = {};
+    slot->udp_binding.reset();
+    slot->quic_families = 0;
+    slot->retirement.reset();
+}
+
+void Worker::ListenerState::DrainDatagramSlot(
+    Worker& worker, const SlotPtr& slot, std::chrono::steady_clock::time_point deadline,
+    DatagramRetirement mode) {
+    if (mode == DatagramRetirement::ReplacedEndpoint) retired.push_back(slot);
+    slot->retirement.emplace(worker.io_context_, deadline);
+    if (stopping) slot->retirement->expires_at(std::chrono::steady_clock::now());
+    ++retirement_tasks;
+    try {
+        net::co_spawn(worker.io_context_, JoinDatagramRetirement(slot, mode),
+            [this, &worker, slot, mode](std::exception_ptr error) {
+                if (mode == DatagramRetirement::ReplacedEndpoint) std::erase(retired, slot);
+                --retirement_tasks;
+                NotifyCompletion();
+                if (error) worker.ReportFailure(error);
+            });
+    } catch (...) {
+        --retirement_tasks;
+        worker.ReportFailure(std::current_exception());
+        throw;
+    }
+}
+
+PublicationPreparation Worker::PreparePublication(
+    const std::shared_ptr<const Publication>& publication,
+    const WorkerPublication& candidate,
+    UserStore::WorkerView users) {
+    {
+        auto mutation = BeginColdMutation();
+        if (runtime_->publication) {
+            throw std::logic_error("worker publication requires completed finalization");
+        }
+        // Retain the gate before touching any stage; a failed stage is also
+        // finalized, and worker shutdown may outlive the controller operation.
+        runtime_->publication = publication;
+        if (candidate.outbound) {
+            const auto retiring = candidate.previous_tag != candidate.tag
+                ? candidate.previous_tag : std::string_view{};
+            runtime_->outbound_handlers->Prepare(candidate.outbound, retiring);
+        }
+        if (candidate.rules) {
+            runtime_->detect_rule_policy->Prepare(candidate.tag, *candidate.rules);
+        }
+        if (users) {
+            UserStore::StageWorkerView(std::move(users), *publication);
+            runtime_->users_staged = true;
+        }
+        runtime_->dispatcher->SetPublication(publication.get());
+    }
+    if (!candidate.inbound) return {};
+    const auto failure = PrepareInboundPublication(
+        *candidate.inbound, candidate.previous_tag, *publication);
+    return PublicationPreparation{failure, PreparedQuicFamilies()};
+}
+
+net::awaitable<void> Worker::FinishPublication(bool commit) {
+    co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
+    if (!runtime_ || !runtime_->publication) co_return;
+    {
+        auto mutation = ColdMutation(runtime_->cold_mutation_active, *runtime_->listener_state);
+        runtime_->outbound_handlers->Finish(commit);
+        runtime_->detect_rule_policy->Finish(commit);
+        if (std::exchange(runtime_->users_staged, false)) {
+            UserStore::FinishWorkerView(commit);
+        }
+        runtime_->dispatcher->SetPublication(nullptr);
+    }
+    co_await FinishInboundPublication(commit);
+    runtime_->publication.reset();
+}
+
+void Worker::ReleaseRetiredPublication(std::string_view tag) noexcept {
+    if (!runtime_ || !runtime_->outbound_handlers) return;
+    runtime_->outbound_handlers->ReleaseRetired(tag);
+    runtime_->detect_rule_policy->Remove(tag);
 }
 
 // ============================================================================
@@ -1109,8 +1363,8 @@ app::UserTrafficCounters Worker::TakeTraffic(std::string_view tag) {
 }
 
 std::vector<OnlineDevice> Worker::GetOnlineDevices(std::string_view tag) const {
-    if (!runtime_ || !runtime_->inbound_handlers || !runtime_->online_users) return {};
-    if (!runtime_->inbound_handlers->GetHandler(tag)) return {};
+    if (!runtime_ || !runtime_->online_users) return {};
+    if (!runtime_->listener_state->listener_slots.contains(tag)) return {};
     return runtime_->online_users->GetOnlineDevices(tag);
 }
 
@@ -1164,55 +1418,17 @@ WorkerRuntimeStatsSnapshot Worker::CollectRuntimeStats(bool include_resources) c
 // socket 与当前 Worker-local UDP ingress 生命周期。
 // ============================================================================
 
-net::awaitable<bool> Worker::AddUdpListenerTask(
-    PortBinding binding,
-    BuildRequest req) {
-    auto mutation = BeginColdMutation();
-    if (RegisteredDatagramTransport(req.protocol) ==
-        DatagramTransport::Quic) {
-        co_return co_await runtime_->listener_state->StartQuicListening(
-            *this, binding);
-    }
-    auto result =
-        runtime_->inbound_handlers->NewDatagramHandler(req);
-    switch (result.status) {
-        case DatagramHandlerBuildStatus::Unsupported:
-            co_return true;
-        case DatagramHandlerBuildStatus::Failed:
-            co_return false;
-        case DatagramHandlerBuildStatus::Ready:
-            if (!result.handler) {
-                co_return false;
-            }
-            break;
-    }
-    co_return co_await runtime_->listener_state->StartUdpListening(
-        *this, binding, std::move(result.handler));
-}
-
-
-net::awaitable<bool> Worker::ListenerState::StartQuicListening(
-    Worker& worker,
-    const PortBinding& binding) {
-    // Every Worker binds its own SO_REUSEPORT socket; the kernel spreads new
-    // QUIC connections by 4-tuple and each Worker serves only the connections
-    // it accepted (no packet forwarding between Workers).
-    if (HasBindingConflict(worker, binding, false)) {
-        co_return false;
-    }
-    const auto slot_it = listener_slots.find(binding.tag);
-    if (slot_it == listener_slots.end() || !slot_it->second->handler ||
-        !slot_it->second->datagram_environment.prepared) {
-        LOG_ERROR("QUIC listener unavailable worker={} tag={} > missing prepared inbound",
-                  worker.id_, binding.tag);
-        co_return false;
-    }
+bool Worker::ListenerState::StartQuicListening(
+    Worker& worker, const PortBinding& binding, const SlotPtr& slot) {
+    // Linux reuseport indices are assigned in UDP bind order. Cold startup
+    // and publication bind every participating Worker in Worker ID order.
+    if (HasBindingConflict(worker, binding, false, slot.get())) return false;
     auto replacement = NewQuicListener(
         binding.protocol, worker.id_, worker.group_coordinator_->WorkerCount(),
-        worker.runtime_->io_context, slot_it->second->datagram_environment);
-    if (!replacement) co_return false;
+        worker.runtime_->io_context, slot->staged_environment);
+    if (!replacement) return false;
 
-    size_t bound = 0;
+    uint8_t families = 0;
     const auto candidates = binding.listen.Candidates();
     for (const auto& address : candidates) {
         const common::AddressText text(address);
@@ -1222,84 +1438,35 @@ net::awaitable<bool> Worker::ListenerState::StartQuicListening(
                 worker, "QUIC", *socket, address, listen_text, binding.port,
                 candidates.size() > 1)) {
             if (candidates.size() > 1) continue;
-            co_return false;
+            return false;
         }
         const auto key = BuildListenerKey(
             binding.tag, listen_text, binding.port);
         if (!replacement->AttachSocket(key, std::move(socket))) {
             LOG_ERROR("failed to attach QUIC socket worker={} key={}",
                       worker.id_, key);
-            co_return false;
+            return false;
         }
-        ++bound;
-        LOG_DEBUG("QUIC listener ready worker={} key={} tag={} protocol={}",
+        families |= address.is_v4() ? 1 : 2;
+        LOG_DEBUG("QUIC listener bound worker={} key={} tag={} protocol={}",
                   worker.id_, key, binding.tag, binding.protocol);
     }
-    if (bound == 0) co_return false;
-
-    auto cancellation = co_await net::this_coro::cancellation_state;
-    if (cancellation.cancelled() != net::cancellation_type::none) {
-        throw IoSystemError(net::error::operation_aborted);
-    }
-    const bool cancel_throwing = co_await net::this_coro::throw_if_cancelled();
-    co_await net::this_coro::throw_if_cancelled(false);
-    // 槽位本身在退役等待期间保持存活；冷变更守卫保证同 tag 无并发变更。
-    try {
-        co_await RetireUdpListening(binding.tag);
-    } catch (const std::exception& error) {
-        common::FailRuntime("quic-retirement", error.what());
-    } catch (...) {
-        common::FailRuntime("quic-retirement", "unknown QUIC retirement failure");
-    }
-    co_await net::this_coro::throw_if_cancelled(cancel_throwing);
-    cancellation = co_await net::this_coro::cancellation_state;
-    if (stopping ||
-        worker.stop_requested_.load(std::memory_order_acquire) ||
-        worker.drain_requested_.load(std::memory_order_relaxed) ||
-        cancellation.cancelled() != net::cancellation_type::none) {
-        throw IoSystemError(net::error::operation_aborted);
-    }
-    const SlotPtr slot = slot_it->second;
-    replacement->Start();
+    if (families == 0) return false;
+    replacement->StageAdmission(*slot->publication, false, true);
     slot->quic.active = std::move(replacement);
+    slot->quic_families = families;
     slot->udp_binding = ListenerSlot::SocketBinding{binding.port, binding.listen};
-    co_return true;
+    slot->quic.active->Start();
+    return true;
 }
 
-net::awaitable<bool> Worker::ListenerState::StartUdpListening(
+bool Worker::ListenerState::StartUdpListening(
     Worker& worker,
     const PortBinding& binding,
-    std::unique_ptr<proxy::Inbound> handler) {
+    std::unique_ptr<proxy::Inbound> handler, const SlotPtr& slot) {
     // TCP and UDP listeners both remain local to the Worker that bound them.
-    if (HasBindingConflict(worker, binding, false)) {
-        co_return false;
-    }
+    if (HasBindingConflict(worker, binding, false, slot.get())) return false;
 
-    auto existing_slot = listener_slots.find(binding.tag);
-    const bool replacing = existing_slot != listener_slots.end() &&
-        existing_slot->second->udp.active != nullptr &&
-        existing_slot->second->udp_binding.has_value();
-    if (replacing &&
-        existing_slot->second->udp_binding->UsesSameSocket(binding)) {
-        auto cancellation = co_await net::this_coro::cancellation_state;
-        if (stopping ||
-            worker.stop_requested_.load(std::memory_order_acquire) ||
-            worker.drain_requested_.load(std::memory_order_relaxed) ||
-            cancellation.cancelled() != net::cancellation_type::none)
-            throw IoSystemError(net::error::operation_aborted);
-        const bool replaced = existing_slot->second->udp.active->ReplaceHandler(std::move(handler));
-        if (stopping ||
-            worker.stop_requested_.load(std::memory_order_acquire) ||
-            worker.drain_requested_.load(std::memory_order_relaxed) ||
-            cancellation.cancelled() != net::cancellation_type::none)
-            throw IoSystemError(net::error::operation_aborted);
-        co_return replaced;
-    }
-
-    if (!worker.runtime_->udp_association_reclaimer) {
-        throw std::logic_error("UDP listener runtime is not started");
-    }
-    ListenerSlot::SocketBinding committed_binding{binding.port, binding.listen};
     auto replacement_ingress =
         std::make_unique<app::UdpIngress>(
             binding.tag, std::move(handler), *worker.runtime_->udp_association_reclaimer,
@@ -1307,6 +1474,7 @@ net::awaitable<bool> Worker::ListenerState::StartUdpListening(
     struct PreparedSocket {
         std::string key;
         app::UdpIngress::SocketStatePtr state;
+        net::awaitable<void> receive;
     };
     std::vector<PreparedSocket> prepared_sockets;
 
@@ -1332,120 +1500,47 @@ net::awaitable<bool> Worker::ListenerState::StartUdpListening(
                       worker.id_, binding.tag, socket_key);
             continue;
         }
-        prepared_sockets.push_back({std::move(socket_key), std::move(state)});
+        auto receive = UdpReceiveLoop(
+            worker, state->socket, state, slot, replacement_ingress.get());
+        prepared_sockets.push_back({std::move(socket_key), std::move(state), std::move(receive)});
     }
 
     if (prepared_sockets.empty()) {
         LOG_ERROR("no UDP listener bound worker={} tag={} protocol={}",
                   worker.id_, binding.tag, binding.protocol);
-        co_return false;
+        return false;
     }
 
-    struct PreparedReceive {
-        app::UdpIngress::SocketStatePtr state;
-        net::awaitable<void> receive;
-    };
-    std::vector<PreparedReceive> prepared_receives;
-    ListenerSlotMap::iterator slot_it;
-    bool inserted_slot = false;
-    try {
-        auto slot_entry = FindOrCreateSlot(binding.tag);
-        slot_it = slot_entry.first;
-        inserted_slot = slot_entry.second;
-        prepared_receives.reserve(prepared_sockets.size());
-        for (const auto& prepared : prepared_sockets) {
-            // Prepare frame and owned captures before retiring the old listener.
-            auto receive = UdpReceiveLoop(
-                worker, prepared.state->socket, prepared.state, slot_it->second,
-                replacement_ingress.get());
-            prepared_receives.push_back({prepared.state, std::move(receive)});
-        }
-        if (replacing) {
-            LOG_WARN("replacing existing UDP listeners worker={} tag={}", worker.id_, binding.tag);
-        }
-    } catch (...) {
-        if (inserted_slot) listener_slots.erase(slot_it);
-        throw;
-    }
-
-    const bool has_retiring_worker =
-        slot_it->second->udp.active != nullptr || slot_it->second->quic.active != nullptr;
-    const bool cancel_throwing = co_await net::this_coro::throw_if_cancelled();
-    auto cancellation = co_await net::this_coro::cancellation_state;
-    if (cancellation.cancelled() != net::cancellation_type::none) {
-        if (inserted_slot) listener_slots.erase(slot_it);
-        throw IoSystemError(net::error::operation_aborted);
-    }
-    if (replacing || has_retiring_worker) {
-        co_await net::this_coro::throw_if_cancelled(false);
-        try {
-            co_await RetireUdpListening(binding.tag);
-        } catch (const std::exception& error) {
-            common::FailRuntime("udp-retirement", error.what());
-        } catch (...) {
-            common::FailRuntime("udp-retirement", "unknown UDP retirement failure");
-        }
-    }
-    co_await net::this_coro::throw_if_cancelled(cancel_throwing);
-    cancellation = co_await net::this_coro::cancellation_state;
-    if (stopping ||
-        worker.stop_requested_.load(std::memory_order_acquire) ||
-        worker.drain_requested_.load(std::memory_order_relaxed) ||
-        cancellation.cancelled() != net::cancellation_type::none)
-        throw IoSystemError(net::error::operation_aborted);
-    try {
-        auto& listener_slot = *slot_it->second;
-        auto* committed_ingress = replacement_ingress.get();
-        listener_slot.udp.active = std::move(replacement_ingress);
-        listener_slot.udp_binding = std::move(committed_binding);
-        for (size_t index = 0; index < prepared_receives.size(); ++index) {
-            auto& prepared = prepared_receives[index];
-            const auto& socket_key = prepared_sockets[index].key;
-            auto completion = [this, &worker, slot = slot_it->second, committed_ingress,
-                               state = std::move(prepared.state)](std::exception_ptr error) {
-                --udp_receive_loops;
-                NotifyCompletion();
-                if (stopping) {
-                    if (error) {
-                        try { std::rethrow_exception(error); }
-                        catch (const IoSystemError& failure) {
-                            if (failure.code() == net::error::operation_aborted) return;
-                        } catch (...) {}
-                        worker.ReportFailure(error);
-                    }
-                    return;
-                }
-                if (!slot || slot->udp.active.get() != committed_ingress ||
-                    state->owner != committed_ingress) {
-                    return; // Formal retirement; never affect a replacement socket.
-                }
-                if (!error) error = std::make_exception_ptr(
-                    std::runtime_error("registered UDP receive loop stopped"));
-                worker.ReportFailure(error);
-            };
-            ++udp_receive_loops;
-            try {
-                net::co_spawn(worker.runtime_->io_context.get_executor(),
-                              std::move(prepared.receive), std::move(completion));
-            } catch (...) {
-                --udp_receive_loops;
-                throw;
+    auto* ingress = replacement_ingress.get();
+    slot->udp.active = std::move(replacement_ingress);
+    slot->udp_binding = ListenerSlot::SocketBinding{binding.port, binding.listen};
+    for (auto& prepared : prepared_sockets) {
+        auto completion = [this, &worker, slot, ingress, state = std::move(prepared.state)](
+                              std::exception_ptr error) {
+            --udp_receive_loops;
+            NotifyCompletion();
+            if (stopping) {
+                if (error && !common::IsOperationCancelled(error)) worker.ReportFailure(error);
+                return;
             }
-
-            LOG_DEBUG("UDP listener ready worker={} key={} tag={} protocol={} accept=SO_REUSEPORT",
-                      worker.id_, socket_key, binding.tag, binding.protocol);
+            if (slot->udp.active.get() != ingress || state->owner != ingress)
+                return; // Formal retirement; never affect a replacement socket.
+            if (!error) error = std::make_exception_ptr(
+                std::runtime_error("registered UDP receive loop stopped"));
+            worker.ReportFailure(error);
+        };
+        ++udp_receive_loops;
+        try {
+            net::co_spawn(worker.runtime_->io_context.get_executor(),
+                          std::move(prepared.receive), std::move(completion));
+        } catch (...) {
+            --udp_receive_loops;
+            throw;
         }
-    } catch (...) {
-        // A committed listener cannot be restored after a partial spawn.
-        // Stop the entire runtime, but let every successful spawn complete.
-        worker.ReportFailure(std::current_exception());
-        throw;
+        LOG_DEBUG("UDP listener ready worker={} key={} tag={} protocol={} accept=SO_REUSEPORT",
+                  worker.id_, prepared.key, binding.tag, binding.protocol);
     }
-    co_await net::this_coro::throw_if_cancelled(cancel_throwing);
-    if (cancellation.cancelled() != net::cancellation_type::none) {
-        throw IoSystemError(net::error::operation_aborted);
-    }
-    co_return true;
+    return true;
 }
 
 // ============================================================================
@@ -1472,8 +1567,14 @@ net::awaitable<void> Worker::ListenerState::UdpReceiveLoop(
                             listener_slot = std::move(listener_slot), expected_ingress](
         const udp::endpoint& client_ep, std::span<const uint8_t> received) {
         if (!listener_slot || listener_slot->udp.active.get() != expected_ingress) return;
-        const auto* receiver = listener_slot->handler
-            ? &listener_slot->handler->ReceiverSettings() : nullptr;
+        const bool committed = listener_slot->Committed();
+        const bool enabled = committed ? listener_slot->staged_udp : listener_slot->udp_enabled;
+        const auto& environment = committed && enabled && listener_slot->staged_environment.handler
+            ? listener_slot->staged_environment
+            : listener_slot->old_udp_environment.handler
+                ? listener_slot->old_udp_environment : listener_slot->datagram_environment;
+        if (!environment.handler) return;
+        const auto* receiver = &environment.handler->ReceiverSettings();
         expected_ingress->ProcessDatagram(app::UdpDatagramContext{
             .socket = socket_state.get(),
             .client_endpoint = client_ep,
@@ -1481,7 +1582,11 @@ net::awaitable<void> Worker::ListenerState::UdpReceiveLoop(
             .receiver = receiver,
             .io_context = worker.runtime_->io_context,
             .worker_id = worker.id_,
-            .environment = listener_slot->datagram_environment,
+            .environment = environment,
+            .allow_new_sessions = enabled,
+            .previous_environment = committed && enabled && listener_slot->datagram_environment.handler
+                && listener_slot->udp_enabled ? &listener_slot->datagram_environment : nullptr,
+            .retiring_users = listener_slot->old_udp_users ? &listener_slot->old_udp_users : nullptr,
         });
     };
     return transport::RunUdpReceiveLoop(

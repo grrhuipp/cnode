@@ -30,6 +30,11 @@ class DNSWorker;
 class Router;
 struct PortBinding;
 struct StatsShard;
+class Publication;
+struct PublicationPreparation;
+struct WorkerPublication;
+struct PreparedInbound;
+enum class InboundInstallFailure : uint8_t;
 struct WorkerRuntimeConfig {
     infra::TimeoutsConfig timeouts;
     infra::LimitsConfig limits;
@@ -103,30 +108,11 @@ public:
 
     // ── 冷路径变更：必须在所属 Worker executor 上执行（跨线程经 PostCall/PostTask）──
 
-    // 返回真实 bind 结果。
-    [[nodiscard]] bool AddListener(PortBinding binding);
-
-    // 注册 receiver settings + 协议处理器。
-    [[nodiscard]] bool RegisterInbound(
-        BuildRequest req,
-        ReceiverSettings receiver);
-
-    // 添加 UDP 监听（同端口 UDP socket，SO_REUSEPORT）。协议 handler 在
-    // Worker 线程内构造，避免跨线程触碰 Worker-local validator / allocator。
-    // 替换旧 socket 时等待旧原生分发任务实际结束，因此是协程。
-    net::awaitable<bool> AddUdpListenerTask(
-        PortBinding binding,
-        BuildRequest req);
-
-    // 动态出站：XrayR Controller 面板节点 addOutbound/removeOutbound。
-    void AddOutbound(PreparedOutboundConfig config);
-    void RemoveOutbound(std::string_view tag);
-
-    // 注销监听与 handler；等待 UDP 原生分发任务实际结束后才返回。
-    net::awaitable<void> UnregisterListenerTask(std::string tag);
-
-    void UpdateRule(std::string_view tag, std::shared_ptr<const std::vector<common::DetectRule>> rules);
-    void InstallUserView(UserStore::WorkerView view);
+    [[nodiscard]] PublicationPreparation PreparePublication(
+        const std::shared_ptr<const Publication>& publication,
+        const WorkerPublication& candidate,
+        UserStore::WorkerView users);
+    net::awaitable<void> FinishPublication(bool commit);
 
     // ── 数据收集（在所属 Worker 线程执行，无竞争）──
 
@@ -151,6 +137,12 @@ private:
     void BeginStopOnWorker() noexcept;
     net::awaitable<void> StopRuntimeTask();
     net::awaitable<void> DrainRuntimeTask();
+    [[nodiscard]] InboundInstallFailure PrepareInboundPublication(
+        const PreparedInbound& inbound, std::string_view previous_tag,
+        const Publication& publication);
+    net::awaitable<void> FinishInboundPublication(bool commit);
+    [[nodiscard]] uint8_t PreparedQuicFamilies() const noexcept;
+    void ReleaseRetiredPublication(std::string_view tag) noexcept;
     void ReportFailure(std::exception_ptr error) noexcept;
 
     // ── 成员 ────────────────────────────────────────────────────────────────

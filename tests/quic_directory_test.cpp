@@ -2,10 +2,12 @@
 
 #include "transport/hysteria_ingress.hpp"
 #include "common/asio_types.hpp"
+#include "common/defaults.hpp"
 
 #include <openssl/rand.h>
 #include <ngtcp2/ngtcp2.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <array>
 #include <vector>
 
@@ -14,35 +16,64 @@ using namespace ::transport;
 namespace {
 class QuicDirectory : public testing::TestWithParam<bool> {};
 
-TEST_P(QuicDirectory, ServerCidRoutesToWorkerAcrossClientPorts) {
-    constexpr uint32_t kWorkers = 4;
-    std::vector<net::io_context> ios(kWorkers);
-    std::vector<udp::socket> sockets;
-    sockets.reserve(kWorkers);
-    uint16_t port = 0;
-
-    for (uint32_t w = 0; w < kWorkers; ++w) {
-        udp::socket sock(ios[w]);
-        sock.open(udp::v4());
-        sock.set_option(net::socket_base::reuse_address(true));
-        int optval = 1;
-        ASSERT_EQ(::setsockopt(sock.native_handle(), SOL_SOCKET, SO_REUSEPORT,
-                               &optval, sizeof(optval)), 0);
-        sock.non_blocking(true);
-        sock.bind(udp::endpoint(net::ip::address_v4::loopback(), port));
-        if (port == 0) port = sock.local_endpoint().port();
-        ASSERT_TRUE(AttachQuicReuseportBpf(sock.native_handle(), kWorkers));
-        sockets.push_back(std::move(sock));
+class ReuseportSockets {
+public:
+    explicit ReuseportSockets(uint32_t count) {
+        sockets.reserve(count);
+        for (uint32_t worker = 0; worker < count; ++worker) {
+            auto& socket = sockets.emplace_back(io, udp::v4());
+            const int enabled = 1;
+            if (::setsockopt(socket.native_handle(), SOL_SOCKET, SO_REUSEPORT,
+                             &enabled, sizeof(enabled)) != 0)
+                throw std::system_error(errno, std::system_category(), "SO_REUSEPORT");
+            socket.non_blocking(true);
+            socket.bind(endpoint);
+            if (worker == 0) endpoint = socket.local_endpoint();
+        }
     }
 
-    for (uint32_t target_worker : {0u, 1u, 2u, 3u, 2u, 0u, 3u, 1u}) {
+    uint32_t Deliver(udp::socket& client, std::span<const uint8_t> packet) {
+        client.send_to(net::buffer(packet.data(), packet.size()), endpoint);
+        uint32_t delivery = UINT32_MAX;
+        std::array<uint8_t, 2048> received{};
+        udp::endpoint peer;
+        for (uint32_t worker = 0; worker < sockets.size(); ++worker) {
+            IoErrorCode error;
+            const auto size = sockets[worker].receive_from(net::buffer(received), peer, 0, error);
+            if (error) {
+                EXPECT_EQ(error, net::error::would_block);
+                continue;
+            }
+            EXPECT_EQ(delivery, UINT32_MAX);
+            delivery = worker;
+            EXPECT_EQ(size, packet.size());
+            EXPECT_EQ(peer, client.local_endpoint());
+            EXPECT_TRUE(std::equal(packet.begin(), packet.end(), received.begin()));
+        }
+        EXPECT_NE(delivery, UINT32_MAX);
+        return delivery;
+    }
+
+    net::io_context io;
+    std::vector<udp::socket> sockets;
+    udp::endpoint endpoint{net::ip::address_v4::loopback(), 0};
+};
+
+TEST_P(QuicDirectory, ServerCidRoutesAcrossClientPortsAtTheWorkerLimit) {
+    constexpr uint32_t kWorkers = common::kMaxWorkers;
+    rlimit descriptor_limit{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &descriptor_limit), 0);
+    if (descriptor_limit.rlim_cur < kWorkers + 64) GTEST_SKIP() << "not enough file descriptors";
+    ReuseportSockets group(kWorkers);
+    ASSERT_TRUE(AttachQuicReuseportBpf(group.sockets.front().native_handle(), kWorkers));
+
+    for (uint32_t target_worker : {0u, 1u, 255u, 256u, kWorkers - 1, 256u}) {
         ngtcp2_cid scid{};
         ASSERT_EQ(RAND_bytes(scid.data, kServerConnectionIdLength), 1);
         EncodeWorkerServerCid(scid, kServerConnectionIdLength, target_worker);
 
         SCOPED_TRACE(target_worker);
-        net::io_context client_io;
-        udp::socket client(client_io, udp::endpoint(net::ip::address_v4::loopback(), 0));
+        udp::socket client(group.io, udp::endpoint(net::ip::address_v4::loopback(), 0));
         const bool long_header = GetParam();
         const size_t cid_offset = long_header ? 6 : 1;
         std::vector<uint8_t> packet(cid_offset + kServerConnectionIdLength + 16, 0x42);
@@ -52,25 +83,28 @@ TEST_P(QuicDirectory, ServerCidRoutesToWorkerAcrossClientPorts) {
             packet[5] = static_cast<uint8_t>(kServerConnectionIdLength);
         }
         std::copy_n(scid.data, kServerConnectionIdLength, packet.begin() + cid_offset);
-        client.send_to(net::buffer(packet), udp::endpoint(net::ip::address_v4::loopback(), port));
-
-        size_t deliveries = 0;
-        std::array<uint8_t, 128> received{};
-        udp::endpoint peer;
-        for (uint32_t worker = 0; worker < kWorkers; ++worker) {
-            IoErrorCode error;
-            const auto size = sockets[worker].receive_from(net::buffer(received), peer, 0, error);
-            if (error) {
-                EXPECT_EQ(error, net::error::would_block);
-                continue;
-            }
-            ++deliveries;
-            EXPECT_EQ(worker, target_worker);
-            EXPECT_EQ(size, packet.size());
-            EXPECT_TRUE(std::equal(packet.begin(), packet.end(), received.begin()));
-        }
-        EXPECT_EQ(deliveries, 1u);
+        EXPECT_EQ(group.Deliver(client, packet), target_worker);
     }
+}
+
+TEST(QuicDirectory, UnknownInitialUsesTheSameWorkerAsTheKernelFlowHash) {
+    constexpr uint32_t kWorkers = 4;
+    ReuseportSockets group(kWorkers);
+    udp::socket client(group.io, udp::endpoint(net::ip::address_v4::loopback(), 0));
+    std::array<uint8_t, 1200> initial{0xc0, 0, 0, 0, 1, kServerConnectionIdLength};
+    const auto expected = group.Deliver(client, initial);
+    ASSERT_TRUE(AttachQuicReuseportBpf(group.sockets.front().native_handle(), kWorkers));
+    for (uint8_t dcid_first_byte = 0; dcid_first_byte < 16; ++dcid_first_byte) {
+        initial[6] = dcid_first_byte;
+        initial[9] = dcid_first_byte;
+        EXPECT_EQ(group.Deliver(client, initial), expected);
+    }
+
+    ngtcp2_cid invalid_worker{};
+    EncodeWorkerServerCid(invalid_worker, kServerConnectionIdLength, kWorkers);
+    std::copy_n(invalid_worker.data, kServerConnectionIdLength, initial.begin() + 6);
+    EXPECT_EQ(group.Deliver(client, initial), expected);
+    EXPECT_EQ(group.Deliver(client, std::span(initial).first(12)), expected);
 }
 
 INSTANTIATE_TEST_SUITE_P(Headers, QuicDirectory, testing::Bool(),

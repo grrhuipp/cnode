@@ -39,7 +39,23 @@ TEST_P(HttpUpgrade, PreservesReadAheadSegmentationAndDirectionalEof) {
               {"streamSettings", UpgradeTransport(secured, false)}};
     Config(root.Path(), Json::array({upgrade, raw}), Json::array({Direct(), next}));
     auto child = Start(root.Path());
-    const std::string header = "GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\ncOnNeCtIoN: UpGrAdE\r\nUpgrade: websocket\r\n\r\n";
+    const std::string header = "GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\ncOnNeCtIoN: UpGrAdE\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n";
+    if (mode.starts_with("coalesced")) {
+        const auto require_bad_request = [&](auto& stream) {
+            stream.Write("GET /up HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+            const auto response = ReadUntil(stream, "\r\n\r\n");
+            EXPECT_TRUE(response.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+            EXPECT_NE(response.find("\r\nConnection: close\r\n"), std::string::npos);
+        };
+        if (secured) {
+            TlsContext context(false);
+            WireTls stream(Socket::Connect(upgrade_port), context);
+            require_bad_request(stream);
+        } else {
+            auto stream = Socket::Connect(upgrade_port);
+            require_bad_request(stream);
+        }
+    }
     const auto request = VlessRequest(target.Port());
     auto exchange = [&](auto& stream) {
         if (mode.starts_with("coalesced")) stream.Write(header + request + payload.substr(0, 1024));

@@ -100,31 +100,33 @@ net::awaitable<void> Pause(net::io_context& io) {
     co_await timer.async_wait(net::use_awaitable);
 }
 
-void Register(app::Worker& worker, std::string tag) {
-    app::BuildRequest request{
-        .tag = tag, .protocol = std::string(kProtocol), .settings = {}};
-    app::ReceiverSettings receiver{
-        .inbound_tag = tag, .inbound_tags = {}, .protocol = std::string(kProtocol),
-        .stream_settings = {},
-        .dispatch_policy = {{}, routing::ForceOutbound{"unused"}},
-        .proxy_protocol = transport::ProxyProtocolMode::Off};
-    const bool registered = worker.RegisterInbound(std::move(request), std::move(receiver));
-    EXPECT_TRUE(registered);
-    if (!registered) throw std::runtime_error("inbound fixture registration failed");
+net::awaitable<void> PublishListener(
+    app::Worker& worker, std::string tag, uint16_t port, std::string_view previous_tag = {}) {
+    const auto listen = transport::InboundListen::Parse("127.0.0.1");
+    if (!listen) throw std::runtime_error("invalid loopback fixture address");
+    const app::PreparedInbound inbound{
+        .binding = {.port = port, .protocol = std::string(kProtocol), .tag = tag, .listen = *listen},
+        .receiver = {
+            .inbound_tag = tag, .inbound_tags = {}, .protocol = std::string(kProtocol),
+            .stream_settings = {},
+            .dispatch_policy = {{}, routing::ForceOutbound{"unused"}},
+            .proxy_protocol = transport::ProxyProtocolMode::Off},
+        .build_request = {.tag = tag, .protocol = std::string(kProtocol), .settings = {}}};
+    const app::WorkerPublication candidate{
+        .tag = inbound.binding.tag, .previous_tag = previous_tag, .inbound = &inbound};
+    auto publication = std::make_shared<app::Publication>();
+    const auto result = worker.PreparePublication(publication, candidate, {});
+    const bool ready = result.failure == app::InboundInstallFailure::None;
+    if (ready) publication->Commit();
+    co_await worker.FinishPublication(ready);
+    if (!ready) throw std::runtime_error("TCP fixture listener failed");
 }
 
 net::awaitable<uint16_t> Listen(net::io_context& io, app::Worker& worker, std::string tag) {
-    Register(worker, tag);
     tcp::acceptor reservation(io, {net::ip::address_v4::loopback(), 0});
     const auto port = reservation.local_endpoint().port();
     reservation.close();
-    const auto listen = transport::InboundListen::Parse("127.0.0.1");
-    EXPECT_TRUE((listen.has_value())) << "loopback listen parsing failed";
-    if (!listen) throw std::runtime_error("invalid loopback fixture address");
-    const bool listening = worker.AddListener(
-        app::PortBinding{.port = port, .protocol = std::string(kProtocol), .tag = tag, .listen = *listen});
-    EXPECT_TRUE(listening);
-    if (!listening) throw std::runtime_error("TCP fixture listener failed");
+    co_await PublishListener(worker, std::move(tag), port);
     co_return port;
 }
 
@@ -192,11 +194,10 @@ net::awaitable<void> Exercise(net::io_context& io, app::Worker& worker, FixtureS
         if (replace_handler) {
             // Reconfiguration must preserve reservations held by live sessions.
             worker.StartRuntime();
-            Register(worker, "first");
-            co_await worker.UnregisterListenerTask("first");
+            co_await PublishListener(worker, "first", first_port, "first");
             co_await WaitActive(io, worker, 1);
-            auto after_remove = co_await Connect(io, second_port, !limited);
-            after_remove.close();
+            auto after_replace = co_await Connect(io, second_port, !limited);
+            after_replace.close();
             co_await WaitActive(io, worker, 1);
         }
         ready.fetch_add(1, std::memory_order_release);
@@ -212,7 +213,7 @@ net::awaitable<void> Exercise(net::io_context& io, app::Worker& worker, FixtureS
         first.close();
         co_await WaitActive(io, worker, 0);
         shutdown_client.emplace(co_await Connect(io, second_port, true));
-        Register(worker, "idle");
+        (void)co_await Listen(io, worker, "idle");
     } catch (...) {
         failure = std::current_exception();
     }

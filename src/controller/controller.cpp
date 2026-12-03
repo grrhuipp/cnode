@@ -7,6 +7,7 @@
 #include "app/user_store.hpp"
 #include "app/outbound_handler.hpp"
 #include "app/worker.hpp"
+#include "app/tcp_probe_listeners.hpp"
 #include "common/asio_types.hpp"
 #include "common/ascii.hpp"
 #include "common/constants.hpp"
@@ -157,7 +158,8 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
     struct PanelRuntime;
     class NodeRuntime;
     Impl(net::io_context& io_context,
-         const std::vector<std::unique_ptr<app::Worker>>& workers);
+         const std::vector<std::unique_ptr<app::Worker>>& workers,
+         app::TcpProbeListeners& probes);
 
     void AddPanel(std::unique_ptr<api::API> panel, const infra::PanelConfig& panel_config);
     void Start();
@@ -181,6 +183,7 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
 
     net::io_context&                       io_context_;
     const std::vector<std::unique_ptr<app::Worker>>&  workers_;
+    app::TcpProbeListeners& probes_;
     bool stopping_ = false;
     controller::NodeMutationGate node_mutations_;
 
@@ -289,9 +292,10 @@ net::awaitable<std::invoke_result_t<Function&>> RunPreparation(
     if (rebuild_settings) {
         candidate->inbound = std::make_shared<const app::PreparedInbound>(app::PrepareInbound(
             controller::MapPanelInbound(panel_config, candidate->config, *candidate->users)));
-        candidate->outbound =
-            std::make_shared<const app::PreparedOutboundConfig>(
-                BuildPanelAutoOutbound(tag, panel_config));
+        candidate->outbound = old_state && old_state->tag == tag
+            ? old_state->outbound
+            : std::make_shared<const app::PreparedOutboundConfig>(
+                  BuildPanelAutoOutbound(tag, panel_config));
     } else if (users_changed) {
         // Only the users changed: keep every prepared setting and rebuild the
         // authentication payload through the same per-protocol builder.
@@ -346,123 +350,64 @@ void LogDroppedTraffic(const infra::PanelLogContext& log_context,
 
 }  // namespace controller
 
-// The concrete cold-path boundary for all-Worker mutations. Each asynchronous
-// operation joins every started Worker task before it completes or throws.
 class controller::Controller::Impl::NodeRuntime {
 public:
     NodeRuntime(net::io_context& io_context,
                 const std::vector<std::unique_ptr<app::Worker>>& workers,
+                app::TcpProbeListeners& probes,
                 PanelRuntime& panel,
                 const bool& stopping,
                 net::any_io_executor preparation_executor)
-        : io_context_(io_context), workers_(workers), panel_(panel),
+        : io_context_(io_context), workers_(workers), probes_(probes), panel_(panel),
           stopping_(stopping), preparation_executor_(std::move(preparation_executor)) {}
 
-    net::awaitable<void> RemoveInbound(const std::string& tag) {
-        return app::PostToEachWorker(io_context_.get_executor(), workers_, stopping_,
-            [&tag](app::Worker& worker, size_t) {
-                return worker.PostTask(worker.UnregisterListenerTask(tag));
+    net::awaitable<app::UserStore::PublishedSnapshot> Prepare(
+        controller::PendingNodePublication& pending,
+        controller::NodePublicationChange changed) {
+        const auto& next = *pending.candidate;
+        const auto* old = pending.previous.get();
+        app::WorkerPublication plan{
+            .tag = next.tag,
+            .previous_tag = old ? std::string_view(old->tag) : std::string_view{},
+            .inbound = changed.inbound ? next.inbound.get() : nullptr,
+            .outbound = changed.outbound ? next.outbound.get() : nullptr,
+        };
+        if (changed.rules) plan.rules = next.rules;
+
+        app::UserStore::PublishedSnapshot users;
+        if (changed.users) {
+            users = co_await RunPreparation(preparation_executor_, [&plan, &next, old] {
+                const app::UserStore::UserUpdate update{plan.tag, *next.inbound->users};
+                std::optional<app::UserStore::UserRemoval> removal;
+                if (old && old->tag != plan.tag) {
+                    removal.emplace(app::UserStore::UserRemoval{
+                        app::UserProtocolOf(*old->inbound->users), old->tag});
+                }
+                return app::UserStore::PrepareUsers(std::span{&update, size_t{1}}, removal);
             });
-    }
-
-    net::awaitable<void> RemoveOutbound(const std::string& tag) {
-        return app::PostToEachWorker(io_context_.get_executor(), workers_, stopping_,
-            [&tag](app::Worker& worker, size_t) {
-                return worker.PostCall([&worker, tag] { worker.RemoveOutbound(tag); });
-            });
-    }
-
-    net::awaitable<void> AddOutbound(
-        const app::PreparedOutboundConfig& prepared) {
-        return app::PostToEachWorker(io_context_.get_executor(), workers_, stopping_,
-            [&prepared](app::Worker& worker, size_t) {
-                return worker.PostCall([&worker, config = prepared]() mutable {
-                    worker.AddOutbound(std::move(config));
-                });
-            });
-    }
-
-    net::awaitable<bool> AddInbound(const app::PreparedInbound& inbound) {
-        const auto& log_context = panel_.log_context;
-        const auto& tag = inbound.binding.tag;
-
-        std::exception_ptr publish_failure;
-        try {
-            // Every Worker attempts the install even after another failed, so
-            // the single RemoveInbound below sees one consistent outcome.
-            const auto installed = co_await app::PostToEachWorkerInOrder(workers_, stopping_,
-                [&inbound](app::Worker& worker, size_t) {
-                    return worker.PostTask(app::InstallInbound(worker, inbound));
-                });
-
-            const auto failed = std::ranges::find_if(
-                installed, [](app::InboundInstallFailure result) {
-                    return result != app::InboundInstallFailure::None;
-                });
-            if (failed != installed.end()) {
-                LOG_PANEL_WARN(log_context, "Inbound install failed: stage={} protocol={} tag={}",
-                         app::InboundInstallFailureName(*failed), inbound.binding.protocol, tag);
-                co_await RemoveInbound(tag);
-                co_return false;
-            }
-        } catch (...) {
-            publish_failure = std::current_exception();
-        }
-
-        if (publish_failure) {
-            if (IsStopping()) std::rethrow_exception(publish_failure);
-            try {
-                co_await RemoveInbound(tag);
-            } catch (const std::exception& cleanup_error) {
-                LOG_PANEL_ERROR(log_context, "Inbound cleanup after publish failure failed: {}", cleanup_error.what());
-            } catch (...) {
-                LOG_PANEL_ERROR(log_context, "Inbound cleanup after publish failure failed: unknown exception");
-            }
-            std::rethrow_exception(publish_failure);
         }
         app::ThrowIfStopping(stopping_);
-
-        LOG_PANEL_INFO(log_context, "inbound ready: tag={} port={} protocol={} network={} workers={} accept=SO_REUSEPORT",
-                       tag, inbound.binding.port, inbound.binding.protocol,
-                       inbound.receiver.stream_settings.NetworkName(), workers_.size());
-        co_return true;
+        if (plan.inbound) probes_.ReserveRequired(plan.inbound->binding);
+        const std::shared_ptr<const app::Publication> gate = pending.gate;
+        const auto prepared = co_await app::PreparePublicationOnWorkers(
+            workers_, gate, plan, users, stopping_);
+        if (prepared.failure != app::InboundInstallFailure::None) {
+            LOG_PANEL_WARN(panel_.log_context, "Inbound install failed: stage={} protocol={} tag={}",
+                app::InboundInstallFailureName(prepared.failure), next.inbound->binding.protocol, next.tag);
+            throw std::runtime_error("candidate inbound preparation failed");
+        }
+        pending.quic_families = prepared.quic_families;
+        co_return users;
     }
 
-    net::awaitable<void> UpdateRules(
-        const std::string& tag,
-        std::shared_ptr<const std::vector<common::DetectRule>> new_rule_list) {
-        co_await app::PostToEachWorker(io_context_.get_executor(), workers_, stopping_,
-            [&tag, &new_rule_list, last = workers_.size() - 1](app::Worker& worker, size_t index) {
-                auto rules = index == last ? std::move(new_rule_list) : new_rule_list;
-                return worker.PostCall([&worker, tag = tag, rules = std::move(rules)]() mutable {
-                    worker.UpdateRule(tag, std::move(rules));
-                });
-            });
-    }
-
-    net::awaitable<void> RecoverUsers() {
-        return ::app::RollbackUsers(
-            io_context_.get_executor(), workers_, panel_.node.user_recovery, stopping_);
-    }
-
-    net::awaitable<void> ClearUsers(const std::string& tag, const std::string& protocol) {
-        co_await RecoverUsers();
-        const auto user_protocol = app::RegisteredUserProtocol(protocol);
-        if (!user_protocol) throw std::logic_error("node has no registered user protocol");
-        co_await ::app::PublishUsers(io_context_.get_executor(), workers_,
-            app::UserStore::PrepareClearUsers(*user_protocol, tag),
-            panel_.node.user_recovery, stopping_);
-    }
-
-    net::awaitable<void> ApplyUsers(
-        const std::string& tag, const app::UserSet& users) {
-        co_await RecoverUsers();
-        // The mutation lease serializes this preparation with every commit.
-        auto candidate = co_await RunPreparation(preparation_executor_, [&tag, &users] {
-            return app::UserStore::PrepareUsers(tag, users);
-        });
-        co_await ::app::PublishUsers(io_context_.get_executor(), workers_,
-            std::move(candidate), panel_.node.user_recovery, stopping_);
+    net::awaitable<void> Finish(const controller::PendingNodePublication& pending) {
+        const bool committed = pending.gate->Committed();
+        co_await app::FinishPublicationOnWorkers(
+            io_context_.get_executor(), workers_, committed, stopping_);
+        if (pending.inbound_changed) {
+            probes_.Finish(pending.previous ? std::string_view(pending.previous->tag) : std::string_view{},
+                pending.candidate->inbound->binding, pending.quic_families, committed);
+        }
     }
 
     [[nodiscard]] bool IsStopping() const noexcept { return stopping_; }
@@ -470,6 +415,7 @@ public:
 private:
     net::io_context& io_context_;
     const std::vector<std::unique_ptr<app::Worker>>& workers_;
+    app::TcpProbeListeners& probes_;
     PanelRuntime& panel_;
     const bool& stopping_;
     net::any_io_executor preparation_executor_;
@@ -477,8 +423,9 @@ private:
 namespace controller {
 
 Controller::Controller(net::io_context& io_context,
-                       const std::vector<std::unique_ptr<app::Worker>>& workers)
-    : impl_(std::make_shared<Impl>(io_context, workers)) {}
+                       const std::vector<std::unique_ptr<app::Worker>>& workers,
+                       app::TcpProbeListeners& probes)
+    : impl_(std::make_shared<Impl>(io_context, workers, probes)) {}
 
 Controller::~Controller() = default;
 
@@ -508,9 +455,11 @@ std::vector<Controller::NodeStatsInfo> Controller::GetNodeStats() const {
 }
 
 Controller::Impl::Impl(net::io_context& io_context,
-                       const std::vector<std::unique_ptr<app::Worker>>& workers)
+                       const std::vector<std::unique_ptr<app::Worker>>& workers,
+                       app::TcpProbeListeners& probes)
     : io_context_(io_context)
-    , workers_(workers) {}
+    , workers_(workers)
+    , probes_(probes) {}
 
 Controller::Impl::PanelRuntime::PanelRuntime(
     std::unique_ptr<api::API> api, const infra::PanelConfig& source,
@@ -601,10 +550,7 @@ std::vector<Controller::NodeStatsInfo> Controller::Impl::GetNodeStats() const {
     std::vector<NodeStatsInfo> result;
     result.reserve(panels_.size());
     for (const auto& panel : panels_) {
-        if (!panel->node.committed ||
-            panel->node.phase != controller::NodeRuntimePhase::Ready) {
-            continue;
-        }
+        if (!panel->node.committed) continue;
         const auto& state = *panel->node.committed;
 
         NodeStatsInfo info;
@@ -674,7 +620,7 @@ net::awaitable<void> Controller::Impl::PanelSyncLoop(
                 ? std::min(interval(true), std::chrono::seconds(1))
                 : interval(true);
             next_pull = now + pull_delay;
-            if (panel.node.committed && panel.node.phase == controller::NodeRuntimePhase::Ready) {
+            if (panel.node.committed) {
                 const auto scheduled_push = now + interval(false);
                 if (next_push == Clock::time_point::max()) {
                     next_push = scheduled_push;
@@ -689,7 +635,7 @@ net::awaitable<void> Controller::Impl::PanelSyncLoop(
         if (stopping_) co_return;
         now = Clock::now();
         if (now >= next_push) {
-            if (panel.node.committed && panel.node.phase == controller::NodeRuntimePhase::Ready) {
+            if (panel.node.committed) {
                 try {
                     co_await UserInfoMonitor(panel, panel.node.committed->tag);
                 } catch (const std::exception& e) {
@@ -734,26 +680,12 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
     const auto& panel_name = panel.config.Name;
     const auto& log_context = panel.log_context;
 
-    NodeRuntime runtime(io_context_, workers_, panel, stopping_, PreparationExecutor());
+    NodeRuntime runtime(io_context_, workers_, probes_, panel, stopping_, PreparationExecutor());
 
-    // One pull attempt is made for each scheduler invocation.
-    // Recovery depends only on retained local snapshots, so a failing or
-    // unavailable panel can neither retain orphan resources nor keep the last
-    // committed node down.
     if (panel.node.HasPendingCleanup()) {
         auto lease = co_await node_mutations_.Acquire(panel.mutation);
         app::ThrowIfStopping(stopping_);
-        try {
-            co_await controller::RecoverNodeRuntime(runtime, panel.node);
-            if (panel.node.phase == controller::NodeRuntimePhase::Ready) {
-                LOG_PANEL_INFO(log_context, "Committed runtime restored: tag={}",
-                               panel.node.committed->tag);
-            }
-        } catch (const std::exception& error) {
-            // 补偿完整的重建失败只让节点保持停止；面板仍可能下发修正后的配置。
-            if (stopping_ || panel.node.HasPendingCleanup()) throw;
-            LOG_PANEL_WARN(log_context, "Committed runtime restore failed: {}", error.what());
-        }
+        co_await controller::CleanPendingNodeRuntime(runtime, panel.node);
     }
     app::ThrowIfStopping(stopping_);
     const auto old_state = panel.node.committed;
@@ -773,18 +705,9 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
     const std::string tag = common::BuildPanelNodeTag(
         panel_name, node_id, protocol, fetched_config.Port);
 
-    const api::NodeInfo* old_config =
-        old_state ? &old_state->config : nullptr;
-    const bool old_started = panel.node.phase == controller::NodeRuntimePhase::Ready;
-    const auto transition = controller::PlanNodeTransition(
-        old_config,
-        old_started,
-        fetched_config);
-    const bool transitioning = transition.Transitioning();
-
-    if (transition.mode == controller::NodeTransitionMode::StageNewEndpoint
-        || transition.mode == controller::NodeTransitionMode::ReplaceInPlace
-        || transition.mode == controller::NodeTransitionMode::SwapSameEndpoint) {
+    const bool transitioning = !old_state ||
+        controller::NodeConfigChanged(old_state->config, fetched_config);
+    if (old_state && transitioning) {
         LOG_PANEL_INFO(log_context, "Panel configuration changed; recreating inbound");
     }
 
@@ -792,7 +715,7 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
         old_state ? old_state->users_etag : std::string{}, PreparationExecutor());
     app::ThrowIfStopping(stopping_);
     if (!users_result.Ok()) {
-        if (transitioning) {
+        if (!config_result.not_modified) {
             throw std::runtime_error(common::ErrorMessage(
                 users_result.error, users_result.error_msg));
         }
@@ -858,15 +781,7 @@ void Controller::Impl::LogPanelStatus(const PanelRuntime& panel) const {
         }
         return "unavailable";
     }();
-    const std::string_view runtime_text = [&]() -> std::string_view {
-        switch (panel.node.phase) {
-            case controller::NodeRuntimePhase::Stopped: return "stopped";
-            case controller::NodeRuntimePhase::Ready: return "ready";
-            case controller::NodeRuntimePhase::Updating: return "updating";
-            case controller::NodeRuntimePhase::RecoveryRequired: return "recovery required";
-        }
-        return "recovery required";
-    }();
+    const std::string_view runtime_text = panel.node.committed ? "ready" : "stopped";
 
     if (!panel.node.committed) {
         LOG_PANEL_INFO(log_context, "Panel status: state={} inbound={} protocol={}",

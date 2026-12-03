@@ -26,7 +26,6 @@ struct TimeoutsConfig;
 
 namespace routing {
 class Dispatcher;
-struct DispatchPolicy;
 }  // namespace routing
 
 namespace common {
@@ -34,6 +33,8 @@ struct Context;
 }  // namespace common
 
 namespace proxy {
+
+struct InboundSettings;
 
 // ============================================================================
 // ServeMuxInbound - Mux.Cool 多路复用入站服务端（VMess/VLESS Command=Mux）
@@ -54,7 +55,7 @@ net::awaitable<app::RelayResult> ServeMuxInbound(
     transport::Link client_link,
     transport::AsyncStream& client_control,
     routing::Dispatcher& dispatcher,
-    const routing::DispatchPolicy& policy,
+    const InboundSettings& settings,
     const app::AdmissionEnvironment& environment,
     common::Context& parent_ctx,
     app::StatsShard& stats,

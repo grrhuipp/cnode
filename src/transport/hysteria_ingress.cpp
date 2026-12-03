@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include "common/scoped_cleanse.hpp"
 
+#include "app/prepared_inbound.hpp"
 #include "app/user_store.hpp"
 #include "app/rate_limiter.hpp"
 #include "app/group_coordinator.hpp"
@@ -19,6 +20,7 @@
 #include "common/byte_reader.hpp"
 #include "common/ip_address.hpp"
 #include "common/allocator.hpp"
+#include "common/defaults.hpp"
 #include "common/session.hpp"
 #include "app/user_online_tracker.hpp"
 #include "common/hash.hpp"
@@ -63,35 +65,49 @@ namespace transport {
 ConnectionId::ConnectionId(const ngtcp2_cid& cid) noexcept
     : ConnectionId(cid.data, cid.datalen) {}
 
+namespace {
+constexpr uint32_t kCidWorkerMask = 0x3ff;
+constexpr uint32_t kServerCidMarker = 0xa55aac00;
+static_assert(common::kMaxWorkers <= kCidWorkerMask + 1);
+static_assert((kServerCidMarker & kCidWorkerMask) == 0);
+} // namespace
+
 void EncodeWorkerServerCid(ngtcp2_cid& cid, size_t length, uint32_t worker_id) noexcept {
     cid.datalen = length;
-    if (length >= 3) {
-        cid.data[0] = kServerCidMagic0;
-        cid.data[1] = kServerCidMagic1;
-        cid.data[2] = static_cast<uint8_t>(worker_id);
+    if (length >= sizeof(uint32_t)) {
+        const uint32_t prefix = kServerCidMarker | worker_id;
+        cid.data[0] = static_cast<uint8_t>(prefix >> 24);
+        cid.data[1] = static_cast<uint8_t>(prefix >> 16);
+        cid.data[2] = static_cast<uint8_t>(prefix >> 8);
+        cid.data[3] = static_cast<uint8_t>(prefix);
     }
 }
 
 bool AttachQuicReuseportBpf(int fd, uint32_t worker_count) noexcept {
-    if (worker_count == 0) return false;
-    const uint32_t count = worker_count;
-    // 长短头均识别签发的 DCID；其他 Initial 按随机 DCID 前缀散列。
-    std::array<sock_filter, 15> instructions{{
+    if (worker_count == 0 || worker_count > common::kMaxWorkers) return false;
+    // Linux numbers UDP reuseport sockets in bind order. A return outside the
+    // group delegates selection to the kernel's flow hash (reuseport(7)).
+    // Bounds-check before loading: a failed classic BPF load returns index 0.
+    std::array<sock_filter, 19> instructions{{
+        {BPF_LD | BPF_W | BPF_LEN, 0, 0, 0},
+        {BPF_JMP | BPF_JGE | BPF_K, 0, 16, 1 + kServerConnectionIdLength},
         {BPF_LD | BPF_B | BPF_ABS, 0, 0, 0},
-        {BPF_JMP | BPF_JSET | BPF_K, 4, 0, 0x80},
-        {BPF_LD | BPF_H | BPF_ABS, 0, 0, 1},
-        {BPF_JMP | BPF_JEQ | BPF_K, 0, 8, kServerCidMagicWord},
-        {BPF_LD | BPF_B | BPF_ABS, 0, 0, 3},
-        {BPF_JMP | BPF_JA, 0, 0, 5},
+        {BPF_JMP | BPF_JSET | BPF_K, 2, 0, 0x80}, // long header
+        {BPF_LD | BPF_W | BPF_ABS, 0, 0, 1},
+        {BPF_JMP | BPF_JA, 0, 0, 5}, // common prefix check
+        {BPF_LD | BPF_W | BPF_LEN, 0, 0, 0},
+        {BPF_JMP | BPF_JGE | BPF_K, 0, 10, 7 + kServerConnectionIdLength},
         {BPF_LD | BPF_B | BPF_ABS, 0, 0, 5},
-        {BPF_JMP | BPF_JEQ | BPF_K, 0, 4, static_cast<uint32_t>(kServerConnectionIdLength)},
-        {BPF_LD | BPF_H | BPF_ABS, 0, 0, 6},
-        {BPF_JMP | BPF_JEQ | BPF_K, 0, 2, kServerCidMagicWord},
-        {BPF_LD | BPF_B | BPF_ABS, 0, 0, 8},
-        {BPF_JMP | BPF_JGE | BPF_K, 0, 2, count},
+        {BPF_JMP | BPF_JEQ | BPF_K, 0, 8, kServerConnectionIdLength},
         {BPF_LD | BPF_W | BPF_ABS, 0, 0, 6},
-        {BPF_ALU | BPF_MOD | BPF_K, 0, 0, count},
+        {BPF_ST, 0, 0, 0},
+        {BPF_ALU | BPF_AND | BPF_K, 0, 0, ~kCidWorkerMask},
+        {BPF_JMP | BPF_JEQ | BPF_K, 0, 4, kServerCidMarker},
+        {BPF_LD | BPF_W | BPF_MEM, 0, 0, 0},
+        {BPF_ALU | BPF_AND | BPF_K, 0, 0, kCidWorkerMask},
+        {BPF_JMP | BPF_JGE | BPF_K, 1, 0, worker_count},
         {BPF_RET | BPF_A, 0, 0, 0},
+        {BPF_RET | BPF_K, 0, 0, UINT32_MAX},
     }};
     sock_fprog program{
         .len = static_cast<unsigned short>(instructions.size()),
@@ -215,14 +231,13 @@ struct HysteriaSocketState final {
     bool gso_supported = true;
 };
 
-const app::ReceiverSettings& HysteriaIngress::Receiver() const noexcept {
-    return environment.handler->ReceiverSettings();
-}
 
 HysteriaConnection::HysteriaConnection(
-    HysteriaIngress& listener, HysteriaSocketState& socket, const udp::endpoint& remote)
+    HysteriaIngress& listener, HysteriaSocketState& socket, const udp::endpoint& remote,
+    const std::shared_ptr<const HysteriaAdmission>& admission)
     : TimeoutEvent(listener.io)
     , listener_(&listener)
+    , admission_(admission)
     , closed_signal_(listener.io.get_executor(), 1)
     , core_(std::in_place) {
     core_->default_socket = &socket;
@@ -237,16 +252,17 @@ net::io_context& HysteriaConnection::Reactor() const noexcept {
 
 std::shared_ptr<HysteriaConnection> HysteriaConnection::Create(
     HysteriaIngress& listener, HysteriaSocketState& socket,
-    const udp::endpoint& remote, const ngtcp2_pkt_hd& header) {
+    const udp::endpoint& remote, const ngtcp2_pkt_hd& header,
+    const std::shared_ptr<const HysteriaAdmission>& admission) {
     auto connection = std::shared_ptr<HysteriaConnection>(
-        new HysteriaConnection(listener, socket, remote));
+        new HysteriaConnection(listener, socket, remote, admission));
     if (!connection->Initialize(header)) return nullptr;
     bool tracked = false;
     try {
         listener.Associate(header.dcid, connection);
         listener.Associate(connection->core_->server_cid, connection);
         listener.sessions.emplace(connection.get(), connection);
-        listener.environment.admission->stats.OnConnectionAccepted();
+        admission->environment.admission->stats.OnConnectionAccepted();
         connection->stats_open_ = true;
         ++listener.tasks;
         tracked = true;
@@ -336,7 +352,7 @@ int HysteriaConnection::ReceiveTxKey(ngtcp2_conn*, ngtcp2_encryption_level level
     void* user_data) {
     auto& self = *static_cast<HysteriaConnection*>(user_data);
     return level == NGTCP2_ENCRYPTION_LEVEL_1RTT &&
-           self.listener_->settings.version == HysteriaVersion::V2 && !self.SetupHttp3()
+           self.admission_->settings->version == HysteriaVersion::V2 && !self.SetupHttp3()
         ? NGTCP2_ERR_CALLBACK_FAILURE : 0;
 }
 
@@ -345,14 +361,14 @@ int HysteriaConnection::ReceiveDatagram(ngtcp2_conn*, uint32_t flags,
     auto& self = *static_cast<HysteriaConnection*>(user_data);
     if ((flags & NGTCP2_DATAGRAM_FLAG_0RTT) || !self.authenticated_)
         return 0;
-    auto message = ParseUdpMessage(self.listener_->settings.version, {data, length});
+    auto message = ParseUdpMessage(self.admission_->settings->version, {data, length});
     if (message) self.ProcessUdpMessage(*message);
     return 0;
 }
 
 void HysteriaConnection::InitializeBaseContext(const udp::endpoint& remote) {
     base_context_ = std::make_shared<common::Context>();
-    const auto& receiver = listener_->Receiver();
+    const auto& receiver = admission_->environment.handler->ReceiverSettings();
     base_context_->conn_id = common::NewID(listener_->worker_id);
     base_context_->worker_id = listener_->worker_id;
     base_context_->inbound.tag = receiver.inbound_tag;
@@ -404,7 +420,7 @@ bool HysteriaConnection::Initialize(const ngtcp2_pkt_hd& header) {
     callbacks.recv_datagram = &ReceiveDatagram;
     callbacks.path_validation = &PathValidated;
 
-    const auto& timeouts = listener_->environment.timeouts;
+    const auto& timeouts = admission_->environment.timeouts;
     ngtcp2_settings quic_settings;
     ngtcp2_settings_default(&quic_settings);
     core_->last_ts = Timestamp();
@@ -441,7 +457,7 @@ bool HysteriaConnection::Initialize(const ngtcp2_pkt_hd& header) {
         return false;
 
     core_->conn_ref = {&GetConn, this};
-    auto* tls = listener_->ssl_context->AcquireNative();
+    auto* tls = admission_->ssl_context->AcquireNative();
     if (!tls) return false;
     core_->ssl = SSL_new(tls);
     if (!core_->ssl) return false;
@@ -468,7 +484,7 @@ void HysteriaConnection::SpawnOwned(net::awaitable<void> task) {
 
 net::awaitable<void> HysteriaConnection::Run() {
     std::exception_ptr failure;
-    app::RequestLoadState::PhysicalConnectionScope physical(*listener_->environment.request_load);
+    app::RequestLoadState::PhysicalConnectionScope physical(*admission_->environment.request_load);
     try {
         co_await common::RunAwaitableTaskGroup(Reactor().get_executor(), [&](common::AwaitableTaskGroup& tasks) {
             tasks_ = &tasks;
@@ -536,7 +552,7 @@ void HysteriaConnection::OnTimeout() {
         const auto reason = transport::ClassifyFailure(
             std::current_exception(), common::ErrorCode::INTERNAL);
         Close();
-        listener_->environment.admission->stats.OnError();
+        admission_->environment.admission->stats.OnError();
         try {
             LOG_ERROR("Hysteria expiry failed worker={} > {}",
                       listener_->worker_id, common::ErrorCodeToString(reason));
@@ -588,7 +604,7 @@ void HysteriaConnection::Feed(HysteriaSocketState& socket, const udp::endpoint& 
     in_ngtcp2_callback_ = false;
     if (result != 0) {
         if (result != NGTCP2_ERR_DRAINING && result != NGTCP2_ERR_IDLE_CLOSE)
-            listener_->environment.admission->stats.OnError();
+            admission_->environment.admission->stats.OnError();
         Close();
         return;
     }
@@ -838,7 +854,7 @@ int HysteriaConnection::OpenStream(ngtcp2_conn*, int64_t stream_id, void* user_d
     auto [it, inserted] = self.core_->streams.try_emplace(
         stream_id, stream_id, std::move(state));
     if (!inserted) return NGTCP2_ERR_CALLBACK_FAILURE;
-    const auto version = self.listener_->settings.version;
+    const auto version = self.admission_->settings->version;
     if (version == HysteriaVersion::V1 && stream_id == 0) {
         self.SpawnOwned(self.RunV1Control(stream_id));
     } else if (version == HysteriaVersion::V2 && !self.authenticated_) {
@@ -936,7 +952,7 @@ void HysteriaConnection::FlushOrClose(ngtcp2_tstamp now) noexcept {
         Flush(now);
     } catch (...) {
         Close();
-        listener_->environment.admission->stats.OnError();
+        admission_->environment.admission->stats.OnError();
     }
 }
 
@@ -1364,7 +1380,7 @@ void HysteriaConnection::Close() noexcept {
     }
     if (physical_ready_) common::TrySendNoexcept(*physical_ready_);
     if (stats_open_) {
-        listener_->environment.admission->stats.OnConnectionClosed();
+        admission_->environment.admission->stats.OnConnectionClosed();
         stats_open_ = false;
     }
     stream_sink_.reset();
@@ -1376,13 +1392,13 @@ void HysteriaConnection::Close() noexcept {
 net::awaitable<void> HysteriaConnection::ReservePhysicalAdmission() {
     app::ConnectionLimiter::Admission admission;
     if (auto pending = proxy::ReserveInboundConnection(
-            *listener_->environment.admission, app::ConnectionLimiter::ReservationScope::Physical, *base_context_)) {
+            *admission_->environment.admission, app::ConnectionLimiter::ReservationScope::Physical, *base_context_)) {
         admission = co_await std::move(*pending);
     }
     const auto reject = admission.reason;
     if (closed_) co_return;
     if (reject != app::ConnectionLimiter::RejectReason::NONE) {
-        proxy::RejectInboundAdmission(*base_context_, listener_->environment.admission->stats, reject);
+        proxy::RejectInboundAdmission(*base_context_, admission_->environment.admission->stats, reject);
         physical_ = PhysicalAdmission::Rejected;
         if (physical_ready_) common::TrySendNoexcept(*physical_ready_);
         Refuse();
@@ -1446,20 +1462,20 @@ net::awaitable<HysteriaConnection::AdmitResult> HysteriaConnection::AdmitConnect
     physical_ready_.reset();
     if (closed_ || physical_ != PhysicalAdmission::Admitted)
         co_return AdmitResult::Limited;
-    auto authentication = co_await proxy::BeginInboundAuthentication(*listener_->environment.admission, *base_context_);
+    auto authentication = co_await proxy::BeginInboundAuthentication(*admission_->environment.admission, *base_context_);
     if (!authentication) {
         if (authentication.error() != common::ErrorCode::CANCELLED && authentication.error() != common::ErrorCode::SOCKET_EOF)
-            listener_->environment.admission->stats.OnError();
+            admission_->environment.admission->stats.OnError();
         co_return AdmitResult::Limited;
     }
     const auto credential_check = co_await authentication->VerifyCredential({proxy::KeyedInboundProtocol::Hysteria, auth_hash});
     if (credential_check != common::ErrorCode::OK) {
         if (credential_check != common::ErrorCode::CANCELLED && credential_check != common::ErrorCode::SOCKET_EOF)
-            listener_->environment.admission->stats.OnError();
+            admission_->environment.admission->stats.OnError();
         co_return AdmitResult::Limited;
     }
     if (closed_) co_return AdmitResult::Limited;
-    const auto& receiver = listener_->Receiver();
+    const auto& receiver = admission_->environment.handler->ReceiverSettings();
     auto user = app::UserStore::FindHysteriaUser(
         receiver.inbound_tag, auth_hash);
     const auto profile = user ? std::optional<common::UserProfile>(user->profile) : std::nullopt;
@@ -1467,14 +1483,14 @@ net::awaitable<HysteriaConnection::AdmitResult> HysteriaConnection::AdmitConnect
     if (!profile) {
         const auto error = co_await authentication->RejectCredential("no matching credential");
         if (error != common::ErrorCode::CANCELLED && error != common::ErrorCode::SOCKET_EOF)
-            listener_->environment.admission->stats.OnError();
+            admission_->environment.admission->stats.OnError();
         co_return error == common::ErrorCode::PROTOCOL_AUTH_FAILED
             ? AdmitResult::AuthFailed : AdmitResult::Limited;
     }
     auto session = co_await std::move(*authentication).Bind(*profile, std::nullopt).Admit();
     if (!session) {
         if (session.error() != common::ErrorCode::CANCELLED && session.error() != common::ErrorCode::SOCKET_EOF)
-            listener_->environment.admission->stats.OnError();
+            admission_->environment.admission->stats.OnError();
         if (session.error() == common::ErrorCode::PROTOCOL_AUTH_FAILED) co_return AdmitResult::AuthFailed;
         co_return session.error() == common::ErrorCode::PERMISSION_DENIED
             ? AdmitResult::DeviceLimited : AdmitResult::Limited;
@@ -1482,9 +1498,9 @@ net::awaitable<HysteriaConnection::AdmitResult> HysteriaConnection::AdmitConnect
     if (closed_) co_return AdmitResult::Limited;
     online_session_.emplace(std::move(*session));
     base_context_->inbound.connection_family = physical_reservation_.FamilyLease();
-    stream_sink_ = listener_->environment.handler->NewAuthenticatedStreamSink(
-        Reactor(), *listener_->environment.dispatcher, listener_->environment.admission->stats,
-        *listener_->environment.request_load, listener_->environment.timeouts,
+    const auto& env = admission_->environment;
+    stream_sink_ = env.handler->NewAuthenticatedStreamSink(
+        Reactor(), *env.dispatcher, env.admission->stats, *env.request_load, env.timeouts,
         base_context_);
     authenticated_ = true;
     co_return AdmitResult::Admitted;
@@ -1494,7 +1510,7 @@ void HysteriaConnection::OnStreamData(
     uint32_t flags, int64_t stream_id, std::span<const uint8_t> data) {
     const bool fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
     auto it = core_->streams.find(stream_id);
-    if (listener_->settings.version == HysteriaVersion::V2 &&
+    if (admission_->settings->version == HysteriaVersion::V2 &&
         (it == core_->streams.end() || !it->second.raw)) {
         http_write_pending_ = true;
         const auto consumed = nghttp3_conn_read_stream2(
@@ -1528,7 +1544,7 @@ void HysteriaConnection::OnStreamData(
 // inbound handler; otherwise it opens a UDP session, a transport concern.
 void HysteriaConnection::StartRawStream(int64_t stream_id, StreamRecord& stream) {
     if (stream.delivered) return;
-    if (listener_->settings.version == HysteriaVersion::V1) {
+    if (admission_->settings->version == HysteriaVersion::V1) {
         const auto& input = stream.state->PendingInput();
         const auto front = input.FrontSpan();
         if (front.empty()) return;
@@ -1605,8 +1621,8 @@ net::awaitable<void> HysteriaConnection::RunV1Control(int64_t stream_id) {
     {
         std::array<uint8_t, 32> response;
         const size_t size = EncodeV1ServerHelloTo(
-            response, true, listener_->settings.download_bytes_per_second,
-            listener_->settings.upload_bytes_per_second, "");
+            response, true, admission_->settings->download_bytes_per_second,
+            admission_->settings->upload_bytes_per_second, "");
         co_await state->WriteMultiBuffer(CopyPacket({response.data(), size}));
     }
     if (closed_) co_return;
@@ -1992,7 +2008,7 @@ bool HysteriaConnection::TrySendImmediateDatagram(
                 *output_remote, *this);
         } catch (...) {
             Close();
-            listener_->environment.admission->stats.OnError();
+            admission_->environment.admission->stats.OnError();
             return true;
         }
         if (queued == HysteriaIngress::SocketOutput::Closed) {
@@ -2018,7 +2034,7 @@ HysteriaUdpSend HysteriaConnection::SendUdpMessage(
     // 消息至多 1100B；LEN 在 63B 边界由一字节增为两字节。
     const auto message_budget = static_cast<size_t>(
         frame_budget <= 65 ? frame_budget - 2 : frame_budget - kUdpDatagramFrameOverhead);
-    const auto version = listener_->settings.version;
+    const auto version = admission_->settings->version;
     std::optional<common::AddressText> address_storage;
     const auto text = PrepareUdpTargetText(version, target, address_storage);
     if (!text) return kDropped;
@@ -2126,23 +2142,47 @@ void PrepareHysteriaServerSecurity(HysteriaVersion version, StreamSettings& stre
     }
 }
 
+HysteriaAdmission::HysteriaAdmission(app::DatagramSessionEnvironment value)
+    : environment(std::move(value)), settings(nullptr), ssl_context(nullptr) {
+    if (!environment.admission || !environment.prepared || !environment.handler ||
+        !environment.dispatcher || !environment.request_load)
+        throw std::invalid_argument("incomplete Hysteria listener environment");
+    settings = GetSettings(*environment.prepared);
+    if (!settings) throw std::invalid_argument("missing Hysteria settings");
+    const auto& security = environment.handler->ReceiverSettings().stream_settings.prepared_security;
+    ssl_context = security ? security->Context() : nullptr;
+    if (!ssl_context) throw std::invalid_argument("missing prepared Hysteria TLS context");
+}
+
 HysteriaIngress::HysteriaIngress(
     uint32_t worker_id_value, uint32_t worker_count_value, net::io_context& io_value,
     app::DatagramSessionEnvironment environment_value)
-    : environment(std::move(environment_value)),
+    : admission(std::make_shared<const HysteriaAdmission>(std::move(environment_value))),
       worker_id(worker_id_value), worker_count(worker_count_value), io(io_value),
       flush_signal(io_value.get_executor(), 1),
       changed(io, std::chrono::steady_clock::time_point::max()) {
-    if (!environment.admission || !environment.prepared || !environment.handler ||
-        !environment.dispatcher || !environment.request_load ||
-        worker_count == 0 || worker_id >= worker_count)
-        throw std::invalid_argument("incomplete Hysteria listener environment");
-    const auto* configured = GetSettings(*environment.prepared);
-    if (!configured) throw std::invalid_argument("missing Hysteria settings");
-    settings = *configured;
-    const auto& security = Receiver().stream_settings.prepared_security;
-    ssl_context = security ? security->Context() : nullptr;
-    if (!ssl_context) throw std::invalid_argument("missing prepared Hysteria TLS context");
+    if (worker_count == 0 || worker_count > common::kMaxWorkers || worker_id >= worker_count)
+        throw std::invalid_argument("invalid Hysteria listener worker");
+}
+
+void HysteriaIngress::StageAdmission(const app::Publication& candidate, bool before_commit,
+                                    bool after_commit,
+                                    const app::DatagramSessionEnvironment* replacement) {
+    if (replacement) staged_admission = std::make_shared<const HysteriaAdmission>(*replacement);
+    accepting = before_commit;
+    staged_accepting = after_commit;
+    publication = &candidate;
+}
+
+void HysteriaIngress::FinishAdmission(bool commit) noexcept {
+    const auto* gate = std::exchange(publication, nullptr);
+    if (!gate) return;
+    if (commit) {
+        accepting = staged_accepting;
+        if (!accepting) retirement_deadline = gate->RetirementDeadline();
+        if (staged_admission) admission = std::move(staged_admission);
+    }
+    staged_admission.reset();
 }
 
 HysteriaIngress::~HysteriaIngress() noexcept { RequestStop(); }
@@ -2269,7 +2309,7 @@ void HysteriaIngress::ResumeBlockedConnections(HysteriaSocketState& socket) noex
             connection->ResumeOutput();
         } catch (...) {
             connection->Close();
-            environment.admission->stats.OnError();
+            connection->admission_->environment.admission->stats.OnError();
         }
     }
 }
@@ -2389,7 +2429,7 @@ net::awaitable<void> HysteriaIngress::ReceiveLoop(std::shared_ptr<HysteriaSocket
             }
             ProcessPacket(*socket, remote, packet, socket->receive_batch_now_ns, true);
         },
-        [this]() noexcept { environment.admission->stats.OnError(); },
+        [this]() noexcept { admission->environment.admission->stats.OnError(); },
         kMaxQuicRxPacketBytes,
         [this, socket]() noexcept {
             socket->receive_batch_now_ns = 0;
@@ -2401,6 +2441,12 @@ void HysteriaIngress::ProcessPacket(
     HysteriaSocketState& socket, const udp::endpoint& remote, std::span<const uint8_t> packet,
     uint64_t now_ns, bool defer_flush) {
     if (packet.empty()) return;
+    const bool committed = publication && publication->Committed();
+    const auto deadline = committed && !staged_accepting
+        ? std::optional{publication->RetirementDeadline()} : retirement_deadline;
+    // Closing any member swaps in the group's last socket. No member may
+    // process old packets once another Worker is allowed to close its socket.
+    if (deadline && std::chrono::steady_clock::now() >= *deadline) return;
     ngtcp2_version_cid version_cid{};
     if (ngtcp2_pkt_decode_version_cid(&version_cid, packet.data(), packet.size(),
                                      kServerConnectionIdLength) != 0 ||
@@ -2410,13 +2456,15 @@ void HysteriaIngress::ProcessPacket(
     auto connection = found == connections.end() ? nullptr : found->second;
     if (!connection) {
         if ((packet[0] & 0x80) == 0) return;
+        if (!(committed ? staged_accepting : accepting)) return;
         if (connections.size() >= kMaxConnections) {
             LOG_DEBUG("Hysteria listener connection capacity reached worker={}", worker_id);
             return;
         }
         ngtcp2_pkt_hd header{};
         if (ngtcp2_accept(&header, packet.data(), packet.size()) != 0) return;
-        connection = HysteriaConnection::Create(*this, socket, remote, header);
+        connection = HysteriaConnection::Create(*this, socket, remote, header,
+            committed && staged_admission ? staged_admission : admission);
         if (!connection) return;
     }
     if (connection->core_ && connection->core_->quic && !connection->Closed())
@@ -2472,7 +2520,12 @@ HysteriaIngress::SocketPtr HysteriaIngress::AttachSocket(
     std::string_view socket_key, SocketPtr socket) {
     if (!socket || !socket->is_open() || started || stopping)
         return {};
-    (void)AttachQuicReuseportBpf(socket->native_handle(), worker_count);
+    if (!AttachQuicReuseportBpf(socket->native_handle(), worker_count)) {
+        const IoErrorCode error(errno, std::system_category());
+        LOG_ERROR("QUIC reuseport filter attachment failed worker={} key={} > {}",
+                  worker_id, socket_key, error.message());
+        return {};
+    }
     auto state = std::make_shared<HysteriaSocketState>(io);
     state->socket = std::move(socket);
     IoErrorCode error;

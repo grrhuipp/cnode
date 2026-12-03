@@ -48,8 +48,7 @@ OutboundHandlerRegistry::OutboundHandlerRegistry(
     handlers_.reserve(configurations.size());
     for (const auto& configuration : configurations) {
         auto handler = Instantiate(configuration);
-        if (!handlers_.try_emplace(configuration.tag,
-                                   std::move(handler)).second) {
+        if (!handlers_.try_emplace(configuration.tag, Entry{std::move(handler)}).second) {
             throw std::logic_error(
                 "duplicate prepared outbound tag '" + configuration.tag + "'");
         }
@@ -58,22 +57,56 @@ OutboundHandlerRegistry::OutboundHandlerRegistry(
 
 OutboundHandlerRegistry::~OutboundHandlerRegistry() = default;
 
-std::shared_ptr<OutboundHandler> OutboundHandlerRegistry::GetHandler(std::string_view tag) const noexcept {
+std::shared_ptr<OutboundHandler> OutboundHandlerRegistry::GetHandler(
+    std::string_view tag, bool use_candidate, std::string_view inbound_tag) const noexcept {
     const auto it = handlers_.find(tag);
-    return it == handlers_.end() ? nullptr : it->second;
+    if (it == handlers_.end()) return {};
+    if (use_candidate && &*it == replacement_) return candidate_;
+    const auto& entry = it->second;
+    if ((entry.retired || (use_candidate && &entry == retiring_)) && inbound_tag != tag) {
+        return {};
+    }
+    return entry.handler;
 }
 
-void OutboundHandlerRegistry::Replace(const PreparedOutboundConfig& configuration) {
-    auto handler = Instantiate(configuration);
-    // In-flight requests keep any retired handler through their own handles.
-    handlers_.insert_or_assign(configuration.tag, std::move(handler));
+void OutboundHandlerRegistry::Prepare(
+    const PreparedOutboundConfig* configuration, std::string_view previous_tag) {
+    if (configuration) {
+        if (const auto it = handlers_.find(configuration->tag);
+            it != handlers_.end() && it->second.retired) {
+            throw std::runtime_error("outbound tag still draining: " + configuration->tag);
+        }
+        auto handler = Instantiate(*configuration);
+        const auto it = handlers_.try_emplace(configuration->tag).first;
+        replacement_ = &*it;
+        candidate_ = std::move(handler);
+    }
+    if (!previous_tag.empty()) {
+        if (const auto it = handlers_.find(previous_tag); it != handlers_.end()) {
+            retiring_ = &it->second;
+        }
+    }
 }
 
-void OutboundHandlerRegistry::Remove(std::string_view tag) {
+void OutboundHandlerRegistry::Finish(bool commit) noexcept {
+    if (replacement_) {
+        if (commit) {
+            replacement_->second.handler = std::move(candidate_);
+        } else if (!replacement_->second.handler) {
+            handlers_.erase(replacement_->first);
+        }
+        replacement_ = nullptr;
+        candidate_.reset();
+    }
+    if (retiring_) {
+        if (commit) retiring_->retired = true;
+        retiring_ = nullptr;
+    }
+}
+
+void OutboundHandlerRegistry::ReleaseRetired(std::string_view tag) noexcept {
     const auto it = handlers_.find(tag);
-    if (it == handlers_.end()) return;
-    handlers_.erase(it);
-    common::MaybeShrinkHashContainer(handlers_, 8);
+    if (it != handlers_.end() && it->second.retired) handlers_.erase(it);
 }
 
 std::shared_ptr<OutboundHandler> OutboundHandlerRegistry::Instantiate(

@@ -797,7 +797,7 @@ private:
 net::awaitable<void> RunSubDispatch(
     net::io_context& io_context,
     routing::Dispatcher& dispatcher,
-    const routing::DispatchPolicy& policy,
+    const InboundSettings& settings,
     const app::AdmissionEnvironment& environment,
     MuxSubSession* sub,
     app::StatsShard& stats,
@@ -815,7 +815,8 @@ net::awaitable<void> RunSubDispatch(
         // A flow that outlives this sub-session dispatches by itself; the
         // sub-session only carries its datagrams.
         if (global_id && co_await RunXudpSubSession(
-                XudpDispatchEnvironment{io_context, dispatcher, policy, environment, stats, timeouts},
+                XudpDispatchEnvironment{io_context, dispatcher, settings.dispatch_policy,
+                    environment, stats, timeouts, settings.inbound_owner},
                 sub->ctx, *global_id, static_cast<UdpSubState&>(*sub), *sub)) {
             sub->MarkDispatchDone();
             co_return;
@@ -831,7 +832,7 @@ net::awaitable<void> RunSubDispatch(
             request.udp_addressing = routing::UdpAddressing::SingleLink;
             (void)co_await DispatchAuthenticatedInbound(dispatcher,
                 io_context,
-                policy,
+                settings.dispatch_policy,
                 std::move(request),
                 sub->ctx,
                 stats,
@@ -875,11 +876,11 @@ class MuxServerSession final {
 public:
     MuxServerSession(net::io_context& io_context, transport::Link client_link,
         transport::AsyncStream& client_control, routing::Dispatcher& dispatcher,
-        const routing::DispatchPolicy& policy, const app::AdmissionEnvironment& environment,
+        const InboundSettings& settings, const app::AdmissionEnvironment& environment,
         common::Context& parent_ctx, app::StatsShard& stats, const infra::TimeoutsConfig& timeouts,
         uint32_t pressure_idle_timeout, MuxAllowedNetwork allowed_network)
         : io_context(io_context), client_link(client_link), client_control(client_control),
-          dispatcher(dispatcher), policy(policy), environment(environment), parent_ctx(parent_ctx),
+          dispatcher(dispatcher), settings(settings), environment(environment), parent_ctx(parent_ctx),
           stats(stats), timeouts(timeouts), pressure_idle_timeout(pressure_idle_timeout),
           allowed_network(allowed_network),
           main_signal(net::any_io_executor(io_context.get_executor()), 1),
@@ -1087,7 +1088,7 @@ private:
             tasks.Spawn(RunSubDispatch(
                     io_context,
                     dispatcher,
-                    policy,
+                    settings,
                     environment,
                     sub_ptr,
                     stats,
@@ -1420,7 +1421,7 @@ private:
     transport::Link client_link;
     transport::AsyncStream& client_control;
     routing::Dispatcher& dispatcher;
-    const routing::DispatchPolicy& policy;
+    const InboundSettings& settings;
     const app::AdmissionEnvironment& environment;
     common::Context& parent_ctx;
     app::StatsShard& stats;
@@ -1445,7 +1446,7 @@ net::awaitable<app::RelayResult> ServeMuxInbound(
     transport::Link client_link,
     transport::AsyncStream& client_control,
     routing::Dispatcher& dispatcher,
-    const routing::DispatchPolicy& policy,
+    const InboundSettings& settings,
     const app::AdmissionEnvironment& environment,
     common::Context& parent_ctx,
     app::StatsShard& stats,
@@ -1454,7 +1455,7 @@ net::awaitable<app::RelayResult> ServeMuxInbound(
     MuxAllowedNetwork allowed_network)
 {
     try {
-        MuxServerSession session(io_context, client_link, client_control, dispatcher, policy,
+        MuxServerSession session(io_context, client_link, client_control, dispatcher, settings,
             environment, parent_ctx, stats, timeouts, pressure_idle_timeout, allowed_network);
         co_return co_await session.Run();
     } catch (...) {

@@ -35,11 +35,15 @@ public:
     DetectRulePolicy(DetectRulePolicy&&) = delete;
     DetectRulePolicy& operator=(DetectRulePolicy&&) = delete;
 
-    void UpdateRule(std::string_view tag, RuleListPtr new_rule_list);
+    void Prepare(std::string_view tag, RuleListPtr rules);
+    void Finish(bool commit) noexcept;
+    void Remove(std::string_view tag) noexcept;
     [[nodiscard]] bool Blocked(
-        const Context& ctx);
+        const Context& ctx, bool use_candidate = false);
 private:
     InboundRule rules_;
+    InboundRule::value_type* replacement_ = nullptr;
+    RuleListPtr candidate_;
 };
 
 }  // namespace common
