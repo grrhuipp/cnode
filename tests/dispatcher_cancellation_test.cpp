@@ -261,7 +261,7 @@ void ExerciseDispatch(Case which, bool controlled, common::ErrorCode reason = co
             ctx.inbound.tag,
             std::make_shared<const common::DetectRulePolicy::RuleList>(
                 common::DetectRulePolicy::RuleList{{
-                    .Pattern = std::regex(which == Case::PolicyAllowed
+                    .Pattern = common::LinearRegex::CompileOrThrow(which == Case::PolicyAllowed
                         ? "198\\.51\\.100\\.1" : "192\\.0\\.2\\.1"),
                 }}));
         request_policy.Finish(true);

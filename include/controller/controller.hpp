@@ -20,6 +20,7 @@
 
 namespace app {
 
+struct PortBinding;
 class TcpProbeListeners;
 class Worker;
 
@@ -49,6 +50,9 @@ public:
     Controller& operator=(Controller&&) = delete;
 
     void AddPanel(std::unique_ptr<api::API> panel, const infra::PanelConfig& panel_config);
+    // Register a static inbound's listener binding so control-plane endpoint
+    // conflict checks cover both static inbounds and panel nodes uniformly.
+    void AddStaticEndpoint(const app::PortBinding& binding);
     void Start();
     // Main-executor only. Stop is terminal; join waits every started loop.
     void RequestStop() noexcept;

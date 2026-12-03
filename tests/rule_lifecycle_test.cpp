@@ -24,7 +24,7 @@ protected:
         context.inbound.user_email = "alice@example.com";
         context.outbound.target = ::common::TargetAddress("blocked.example", 443);
         policy.Prepare(tag, MakeRules({::common::DetectRule{
-            .Pattern = std::regex("blocked\\.example"),
+            .Pattern = ::common::LinearRegex::CompileOrThrow("blocked\\.example"),
         }}));
         policy.Finish(true);
     }
@@ -48,7 +48,7 @@ TEST_F(RuleLifecycle, MatchesTargetOnlyForAuthenticatedInboundIdentity) {
 TEST_F(RuleLifecycle, ReplacementAndRemovalStayPrivateUntilCommit) {
     EXPECT_TRUE(policy.Blocked(context));
     policy.Prepare(tag, MakeRules({::common::DetectRule{
-        .Pattern = std::regex("replacement\\.example"),
+        .Pattern = ::common::LinearRegex::CompileOrThrow("replacement\\.example"),
     }}));
     EXPECT_TRUE(policy.Blocked(context));
     EXPECT_FALSE(policy.Blocked(context, true));
@@ -78,7 +78,7 @@ TEST_F(RuleLifecycle, RouteOnlyAndOriginalTargetsCannotBypassBlocking) {
 
 TEST_F(RuleLifecycle, ResolvedAddressCannotBypassIpBlocking) {
     policy.Prepare(tag, MakeRules({::common::DetectRule{
-        .Pattern = std::regex("192\\.0\\.2\\.99"),
+        .Pattern = ::common::LinearRegex::CompileOrThrow("192\\.0\\.2\\.99"),
     }}));
     policy.Finish(true);
     context.outbound.target = ::common::TargetAddress("allowed.example", 443);

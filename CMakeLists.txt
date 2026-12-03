@@ -96,6 +96,7 @@ set(CNODE_CORE_SOURCES
     src/transport/proxy_protocol.cpp
 
     # Common
+    src/common/linear_regex.cpp
     src/common/rule.cpp
     src/common/session.cpp
     src/common/mux_codec.cpp
@@ -119,6 +120,7 @@ set(CNODE_CORE_SOURCES
     src/app/outbound_handler.cpp
     src/app/worker.cpp
     src/app/worker_extension.cpp
+    src/app/version.cpp
     src/app/group_coordinator.cpp
     src/app/session_owner_directory.cpp
     src/app/prepared_inbound.cpp
@@ -168,7 +170,7 @@ target_precompile_headers(cnode_core PRIVATE src/pch.hpp)
 if(NOT DEFINED BUILD_ID OR BUILD_ID STREQUAL "")
     string(TIMESTAMP BUILD_ID "%Y%m%dT%H%M%SZ" UTC)
 endif()
-set_property(SOURCE src/app/bootstrap.cpp
+set_property(SOURCE src/app/version.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS
     BUILD_ID="${BUILD_ID}"
     BUILD_CHANNEL="$<IF:$<CONFIG:Debug>,debug,release>")

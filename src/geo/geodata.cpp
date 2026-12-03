@@ -140,7 +140,7 @@ void DomainRuleSet::AddKeyword(std::string_view keyword) {
 }
 
 void DomainRuleSet::AddRegex(const std::string& pattern) {
-    regexes_.emplace_back(pattern, std::regex::ECMAScript | std::regex::icase);
+    regexes_.push_back(common::LinearRegex::CompileOrThrow(pattern, {.ignore_case = true}));
 }
 
 bool DomainRuleSet::Match(std::string_view domain) const {
@@ -159,7 +159,7 @@ bool DomainRuleSet::Match(std::string_view domain) const {
             }
         }
         for (const auto& regex : regexes_) {
-            if (std::regex_search(lower_domain.begin(), lower_domain.end(), regex)) {
+            if (regex.Search(lower_domain)) {
                 return true;
             }
         }

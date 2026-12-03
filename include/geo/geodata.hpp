@@ -2,11 +2,11 @@
 
 #include "common/asio_types.hpp"
 #include "common/hash.hpp"
+#include "common/linear_regex.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <regex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,7 +56,7 @@ public:
     void AddFull(std::string_view domain);
     void AddSuffix(std::string_view suffix);
     void AddKeyword(std::string_view keyword);
-    // 无效 pattern 抛出 std::regex_error。
+    // 无效或非正则（含回溯引用/环视）pattern 抛出 std::invalid_argument。
     void AddRegex(const std::string& pattern);
 
     [[nodiscard]] bool Match(std::string_view domain) const;
@@ -73,7 +73,7 @@ private:
     std::unordered_map<std::string, uint8_t, common::TransparentStringHash, common::TransparentStringEq>
         domains_;
     std::vector<std::string> keywords_;
-    std::vector<std::regex> regexes_;
+    std::vector<common::LinearRegex> regexes_;
     bool has_suffix_ = false;
 };
 

@@ -5,7 +5,6 @@
 
 #include <charconv>
 #include <cstring>
-#include <regex>
 #include <string>
 
 namespace common {
@@ -74,8 +73,9 @@ bool DetectRulePolicy::Blocked(const Context& ctx, bool use_candidate) {
         auto [end, ec] = std::to_chars(out, buf + sizeof(buf), port);
         (void)ec;
 
+        const std::string_view candidate(buf, static_cast<size_t>(end - buf));
         for (const auto& rule : rule_list) {
-            if (std::regex_search(buf, end, rule.Pattern)) {
+            if (rule.Pattern.Search(candidate)) {
                 return true;
             }
         }

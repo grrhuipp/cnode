@@ -1,4 +1,5 @@
 #include "app/bootstrap.hpp"
+#include "app/version.hpp"
 #include "app/worker_batch.hpp"
 #include "common/monitor_loop.hpp"
 #include "app/process_descriptors.hpp"
@@ -61,14 +62,6 @@
 
 #include <dirent.h>
 #include <sys/resource.h>
-
-#ifndef BUILD_CHANNEL
-#define BUILD_CHANNEL "release"
-#endif
-
-#ifndef BUILD_ID
-#define BUILD_ID "dev"
-#endif
 
 namespace app {
 
@@ -221,7 +214,7 @@ void PrintUsage(std::ostream& out, std::string_view prog) {
 }
 
 void PrintVersion(std::ostream& out) {
-    out << BUILD_CHANNEL << ":" << BUILD_ID << "\n";
+    out << BuildChannel() << ":" << BuildId() << "\n";
 }
 
 std::optional<infra::Config> LoadConfigFromCli(
@@ -469,6 +462,9 @@ void SetupPanels(net::io_context& main_ctx,
     env.tcp_probes = std::make_unique<TcpProbeListeners>(*env.main_ctx);
     env.controller = std::make_unique<controller::Controller>(
         *env.main_ctx, env.worker_pool.workers, *env.tcp_probes);
+    for (const auto& inbound : inbounds) {
+        env.controller->AddStaticEndpoint(inbound.binding);
+    }
 
     SetupPanels(*env.main_ctx, *env.controller, config, *env.dns_worker);
     if (enable_test_mode) {
@@ -1060,7 +1056,7 @@ int RunFromCommandLine(int argc, char* argv[]) {
                 config.outbounds.size(),
                 config.routing.rules.size(),
                 config.panels.size());
-    LOG_CONSOLE("Starting cnode v1.0.0: channel={} build={}", BUILD_CHANNEL, BUILD_ID);
+    LOG_CONSOLE("Starting cnode v1.0.0: channel={} build={}", BuildChannel(), BuildId());
     LOG_CONSOLE("Runtime configured: workers={} io=epoll accept=SO_REUSEPORT allocator=mimalloc-thread-heap",
                 config.workers);
     if (const auto raised = RaiseDescriptorSoftLimit(); raised.error != 0) {

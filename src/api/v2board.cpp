@@ -24,7 +24,7 @@
 #include <stdexcept>
 #include <limits>
 #include <optional>
-#include <regex>
+#include "common/linear_regex.hpp"
 #include <span>
 #include <string>
 #include <string_view>
@@ -1446,15 +1446,15 @@ tl::expected<std::vector<common::DetectRule>, std::string> ExtractBlockDetectRul
                 return tl::unexpected(
                     "block route match entries must not contain control characters");
             }
-            try {
-                rules.push_back(common::DetectRule{
-                    .Pattern = std::regex(std::string(entry)),
-                });
-            } catch (const std::regex_error& entry_error) {
+            auto compiled = common::LinearRegex::Compile(entry);
+            if (!compiled) {
                 return tl::unexpected(std::format(
                     "Invalid block route detect rule {} (match {}): {}",
-                    i, j, entry_error.what()));
+                    i, j, compiled.error()));
             }
+            rules.push_back(common::DetectRule{
+                .Pattern = std::move(*compiled),
+            });
         }
     }
     return rules;

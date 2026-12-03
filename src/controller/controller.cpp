@@ -162,6 +162,7 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
          app::TcpProbeListeners& probes);
 
     void AddPanel(std::unique_ptr<api::API> panel, const infra::PanelConfig& panel_config);
+    void AddStaticEndpoint(const app::PortBinding& binding);
     void Start();
     void RequestStop() noexcept;
     net::awaitable<void> AsyncJoin();
@@ -216,6 +217,14 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
         std::weak_ptr<common::MonitorLoop> sync_loop;
         std::weak_ptr<common::MonitorLoop> status_loop;
     };
+    struct StaticEndpoint {
+        std::string tag;
+        uint16_t port = 0;
+        transport::InboundListen listen;
+        bool uses_tcp = false;
+        bool uses_udp = false;
+    };
+    std::vector<StaticEndpoint> static_endpoints_;
     std::vector<std::unique_ptr<PanelRuntime>> panels_;
     // CPU-bound sync preparation (user list decoding, credential derivation,
     // inbound/TLS preparation, user snapshot construction) runs on this
@@ -434,6 +443,10 @@ void Controller::AddPanel(std::unique_ptr<api::API> panel,
     impl_->AddPanel(std::move(panel), panel_config);
 }
 
+void Controller::AddStaticEndpoint(const app::PortBinding& binding) {
+    impl_->AddStaticEndpoint(binding);
+}
+
 void Controller::Start() {
     impl_->Start();
 }
@@ -478,6 +491,17 @@ void Controller::Impl::AddPanel(std::unique_ptr<api::API> panel,
     auto runtime = std::make_unique<PanelRuntime>(
         std::move(panel), panel_config, node_mutations_, io_context_.get_executor());
     panels_.push_back(std::move(runtime));
+}
+
+void Controller::Impl::AddStaticEndpoint(const app::PortBinding& binding) {
+    app::ThrowIfStopping(stopping_);
+    static_endpoints_.push_back(StaticEndpoint{
+        .tag = binding.tag,
+        .port = binding.port,
+        .listen = binding.listen,
+        .uses_tcp = binding.tcp_listener == app::TcpListenerMode::Required,
+        .uses_udp = app::RegisteredDatagramTransport(binding.protocol) != app::DatagramTransport::None,
+    });
 }
 
 net::any_io_executor Controller::Impl::PreparationExecutor() {
@@ -753,6 +777,20 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
     if (panel.node.HasPendingCleanup()) {
         throw std::logic_error("node admission requires completed local cleanup");
     }
+    const bool candidate_uses_tcp =
+        next->inbound->binding.tcp_listener == app::TcpListenerMode::Required;
+    const bool candidate_uses_udp =
+        app::RegisteredDatagramTransport(next->inbound->binding.protocol) != app::DatagramTransport::None;
+    for (const auto& existing : static_endpoints_) {
+        if (existing.port == next->inbound->binding.port &&
+            existing.listen.Overlaps(next->inbound->binding.listen) &&
+            ((existing.uses_tcp && candidate_uses_tcp) ||
+             (existing.uses_udp && candidate_uses_udp))) {
+            throw std::runtime_error(std::format(
+                "panel listener endpoint conflict tag={} owner={} port={}",
+                next->tag, existing.tag, existing.port));
+        }
+    }
     for (const auto& other : panels_) {
         if (other.get() != &panel && other->node.ReservesPort(next->config.Port) &&
             other->config.ListenIP.Overlaps(panel.config.ListenIP)) {
@@ -818,12 +856,18 @@ Controller::Impl::CollectTraffic(PanelRuntime& panel) {
         const auto current = static_cast<uint64_t>(total);
         total = static_cast<int64_t>(delta > kMax - current ? kMax : current + delta);
     };
-    std::unordered_map<int64_t, api::UserTraffic> combined;
-    for (const auto& worker : workers_) {
-        auto* w = worker.get();
-        const auto taken = co_await w->PostCall([w, &panel] {
-            return w->TakeTraffic(panel.accounting_key);
+    // Fan out traffic takes across all Workers in parallel without letting
+    // stopping_ short-circuit final shutdown flushes (FlushTraffic / UserInfoMonitor).
+    const bool never_stop = false;
+    auto per_worker = co_await app::PostToEachWorker(
+        io_context_.get_executor(), workers_, never_stop,
+        [key = std::string_view(panel.accounting_key)](app::Worker& worker, size_t) {
+            return worker.PostCall([&worker, key] {
+                return worker.TakeTraffic(key);
+            });
         });
+    std::unordered_map<int64_t, api::UserTraffic> combined;
+    for (const auto& taken : per_worker) {
         for (const auto& [uid, delta] : taken) {
             auto& total = combined[uid];
             total.UID = uid;

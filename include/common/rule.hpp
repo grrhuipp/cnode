@@ -1,9 +1,9 @@
 #pragma once
 
 #include "common/hash.hpp"
+#include "common/linear_regex.hpp"
 
 #include <memory>
-#include <regex>
 #include <string_view>
 #include <vector>
 #include <string>
@@ -14,7 +14,7 @@ namespace common {
 struct Context;
 
 struct DetectRule {
-    std::regex Pattern;
+    LinearRegex Pattern;
 };
 
 class DetectRulePolicy final {

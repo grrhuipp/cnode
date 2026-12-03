@@ -133,7 +133,7 @@ TEST_P(InvalidRoutingRule, RejectsInvalidConfiguration) {
     }
     config.rules.push_back(invalid);
     if (GetParam() == 0) {
-        EXPECT_THROW((Router(config, nullptr)), std::regex_error);
+        EXPECT_THROW((Router(config, nullptr)), std::invalid_argument);
     } else {
         EXPECT_THROW((Router(config, nullptr)), std::logic_error);
     }

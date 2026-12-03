@@ -19,13 +19,16 @@
 #include <charconv>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -760,7 +763,7 @@ private:
         }
     }
 
-    static bool Send(Output& output, std::string_view line) {
+    static bool Send(Output& output, std::string_view line, bool sigpipe_blocked = false) {
         if (output.fd < 0 || output.failed || line.size() > output.atomic_limit) return false;
         if (output.socket) {
             const auto count = ::send(output.fd, line.data(), line.size(),
@@ -774,17 +777,28 @@ private:
             return false;
         }
         sigset_t signals, previous, pending;
-        sigemptyset(&signals);
-        sigaddset(&signals, SIGPIPE);
-        if (pthread_sigmask(SIG_BLOCK, &signals, &previous) != 0) return false;
-        sigpending(&pending);
+        if (!sigpipe_blocked) {
+            sigemptyset(&signals);
+            sigaddset(&signals, SIGPIPE);
+            if (pthread_sigmask(SIG_BLOCK, &signals, &previous) != 0) return false;
+            sigpending(&pending);
+        }
         const auto count = ::write(output.fd, line.data(), line.size());
         const auto error = errno;
-        if (count < 0 && error == EPIPE && !sigismember(&pending, SIGPIPE)) {
-            timespec timeout{};
-            sigtimedwait(&signals, nullptr, &timeout);
+        if (count < 0 && error == EPIPE) {
+            if (sigpipe_blocked) {
+                sigemptyset(&signals);
+                sigaddset(&signals, SIGPIPE);
+                timespec timeout{};
+                sigtimedwait(&signals, nullptr, &timeout);
+            } else if (!sigismember(&pending, SIGPIPE)) {
+                timespec timeout{};
+                sigtimedwait(&signals, nullptr, &timeout);
+            }
         }
-        pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+        if (!sigpipe_blocked) {
+            pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+        }
         if (count == static_cast<ssize_t>(line.size())) return true;
         if (count > 0) {
             // Non-pipe targets may accept a prefix. Retire the sink rather than
@@ -811,18 +825,18 @@ private:
         }
     }
 
-    void DrainAvailable() {
+    void DrainAvailable(bool sigpipe_blocked = false) {
         Record record;
         while (queue_.try_dequeue(record)) {
             pending_.fetch_sub(1, std::memory_order_release);
             auto& output = record.error ? *error_output_ : stdout_;
-            if (!Send(output, record.line)) {
+            if (!Send(output, record.line, sigpipe_blocked)) {
                 dropped_.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
 
-    void ReportDrops(std::chrono::steady_clock::time_point& next_report, bool force) {
+    void ReportDrops(std::chrono::steady_clock::time_point& next_report, bool force, bool sigpipe_blocked = false) {
         const auto dropped = dropped_.exchange(0, std::memory_order_acq_rel);
         unreported_drops_ += dropped;
         const auto now = std::chrono::steady_clock::now();
@@ -833,11 +847,15 @@ private:
                 unreported_drops_, stdout_.failed, error_output_->failed,
                 stdout_.partial_write, error_output_->partial_write);
             auto line = FormatConsoleRecord(NowMicros(), LogLevel::WARN, message) + '\n';
-            if (Send(*error_output_, line)) unreported_drops_ = 0;
+            if (Send(*error_output_, line, sigpipe_blocked)) unreported_drops_ = 0;
         }
     }
 
     void Run() {
+        sigset_t sigpipe_mask;
+        sigemptyset(&sigpipe_mask);
+        sigaddset(&sigpipe_mask, SIGPIPE);
+        const bool sigpipe_blocked = (pthread_sigmask(SIG_BLOCK, &sigpipe_mask, nullptr) == 0);
         auto next_report = std::chrono::steady_clock::time_point{};
         while (running_.load(std::memory_order_acquire)) {
             std::int64_t wait_us = -1;
@@ -850,11 +868,11 @@ private:
             wakeup_.waitMany(
                 std::numeric_limits<moodycamel::LightweightSemaphore::ssize_t>::max(),
                 wait_us);
-            DrainAvailable();
-            ReportDrops(next_report, !running_.load(std::memory_order_acquire));
+            DrainAvailable(sigpipe_blocked);
+            ReportDrops(next_report, !running_.load(std::memory_order_acquire), sigpipe_blocked);
         }
-        DrainAvailable();
-        ReportDrops(next_report, true);
+        DrainAvailable(sigpipe_blocked);
+        ReportDrops(next_report, true, sigpipe_blocked);
     }
 
     void Close() {
@@ -1027,20 +1045,23 @@ public:
             return false;
         }
 
-        if (rotate_daily_) {
-            CleanupManagedFiles();
-        }
-
         worker_access_logs_ = std::vector<WorkerAccessLog>(worker_count);
         running_.store(true, std::memory_order_release);
         try {
+            if (rotate_daily_) {
+                StartMaintenance();
+            }
             writer_ = std::thread([this] { Run(); });
         } catch (...) {
             running_.store(false, std::memory_order_release);
+            StopMaintenance();
             CloseFiles();
             throw;
         }
         accepting_.store(true, std::memory_order_release);
+        if (rotate_daily_) {
+            EnqueueMaintenance(MakeMaintenanceTask({}, {}));
+        }
         return true;
     }
 
@@ -1057,6 +1078,7 @@ public:
         if (writer_.joinable()) {
             writer_.join();
         }
+        StopMaintenance();
         // The owner has joined all Workers; the file writer drained both
         // backends before it exited, and no shard remains bound to a thread.
         worker_access_logs_ = std::vector<WorkerAccessLog>{};
@@ -1231,19 +1253,123 @@ private:
             std::format("logging rotated date={} access={} error={}",
                         date, new_access_path.string(), new_error_path.string()));
 
-        CompressClosedFile(old_error_path);
-        if (old_access_path != old_error_path) {
-            CompressClosedFile(old_access_path);
-        }
-        CleanupManagedFiles();
+        // Offload historical gzip compression and retention sweep off the sole
+        // active writer thread so active access-log rings never stall at midnight.
+        EnqueueMaintenance(MakeMaintenanceTask(old_error_path, old_access_path));
         return true;
     }
 
-    // Retention and compression sweep over the date-suffixed files of both
-    // targets; failures are reported, never silently dropped.
-    void CleanupManagedFiles() {
+    struct MaintenanceTask {
+        std::array<DailyLogSpec, 2> specs;
+        std::string current_date;
+        std::filesystem::path closed_error_path;
+        std::filesystem::path closed_access_path;
+        std::filesystem::path active_error_path;
+        std::filesystem::path active_access_path;
+        uint16_t max_days = 0;
+        bool gzip_enabled = false;
+    };
+
+    static constexpr size_t kMaxMaintenanceTasks = 8;
+
+    [[nodiscard]] MaintenanceTask MakeMaintenanceTask(
+        std::filesystem::path closed_error_path,
+        std::filesystem::path closed_access_path) const {
+        return MaintenanceTask{
+            .specs = DailySpecs(),
+            .current_date = current_date_,
+            .closed_error_path = std::move(closed_error_path),
+            .closed_access_path = std::move(closed_access_path),
+            .active_error_path = error_target_.active_path,
+            .active_access_path = access_target_.active_path,
+            .max_days = max_days_,
+            .gzip_enabled = gzip_enabled_,
+        };
+    }
+
+    void StartMaintenance() {
+        {
+            std::lock_guard lock(maintenance_mutex_);
+            maintenance_stopping_ = false;
+            maintenance_tasks_.clear();
+        }
+        maintenance_thread_ = std::thread([this] { RunMaintenance(); });
+    }
+
+    void StopMaintenance() {
+        {
+            std::lock_guard lock(maintenance_mutex_);
+            maintenance_stopping_ = true;
+        }
+        maintenance_cv_.notify_one();
+        if (maintenance_thread_.joinable()) {
+            maintenance_thread_.join();
+        }
+        std::lock_guard lock(maintenance_mutex_);
+        maintenance_tasks_.clear();
+    }
+
+    void EnqueueMaintenance(MaintenanceTask task) noexcept {
         try {
-            for (const auto& spec : DailySpecs()) {
+            {
+                std::lock_guard lock(maintenance_mutex_);
+                if (maintenance_stopping_) return;
+                if (maintenance_tasks_.size() >= kMaxMaintenanceTasks) {
+                    // Coalesce onto the newest snapshot under repeated rotations.
+                    maintenance_tasks_.back() = std::move(task);
+                } else {
+                    maintenance_tasks_.push_back(std::move(task));
+                }
+            }
+            maintenance_cv_.notify_one();
+        } catch (...) {
+            WriteStderrFallback(LogLevel::WARN, "log maintenance enqueue failed");
+        }
+    }
+
+    void ReportMaintenanceWarning(std::string msg) noexcept {
+        if (accepting_.load(std::memory_order_acquire)) {
+            Enqueue(LogRecord{
+                .channel = LogChannel::Error,
+                .level = LogLevel::WARN,
+                .timestamp_us = NowMicros(),
+                .message = std::move(msg),
+                .source_file = "src/infra/log.cpp",
+                .connection = std::nullopt,
+            });
+            return;
+        }
+        WriteStderrFallback(LogLevel::WARN, msg);
+    }
+
+    void RunMaintenance() {
+        for (;;) {
+            MaintenanceTask task;
+            {
+                std::unique_lock lock(maintenance_mutex_);
+                maintenance_cv_.wait(lock, [this] {
+                    return maintenance_stopping_ || !maintenance_tasks_.empty();
+                });
+                if (maintenance_tasks_.empty()) {
+                    if (maintenance_stopping_) return;
+                    continue;
+                }
+                task = std::move(maintenance_tasks_.front());
+                maintenance_tasks_.pop_front();
+            }
+            CompressClosedFile(task, task.closed_error_path);
+            if (task.closed_access_path != task.closed_error_path) {
+                CompressClosedFile(task, task.closed_access_path);
+            }
+            CleanupManagedFiles(task);
+        }
+    }
+
+    // Retention and compression sweep over the date-suffixed files of both
+    // targets; runs on the dedicated maintenance thread.
+    void CleanupManagedFiles(const MaintenanceTask& task) {
+        try {
+            for (const auto& spec : task.specs) {
                 const auto dir = spec.directory.empty()
                     ? std::filesystem::path(".")
                     : spec.directory;
@@ -1259,12 +1385,11 @@ private:
                     const auto file_date = ExtractDailyDate(name, spec);
                     if (!file_date) continue;
 
-                    if (max_days_ > 0) {
-                        const auto age_days = DateAgeDays(*file_date, current_date_);
-                        if (age_days && *age_days > max_days_) {
+                    if (task.max_days > 0) {
+                        const auto age_days = DateAgeDays(*file_date, task.current_date);
+                        if (age_days && *age_days > task.max_days) {
                             if (!RemovePath(entry.path())) {
-                                WriteBackendLine(
-                                    LogLevel::WARN,
+                                ReportMaintenanceWarning(
                                     std::format("log retention remove failed file={}",
                                                 entry.path().string()));
                             }
@@ -1272,33 +1397,30 @@ private:
                         }
                     }
 
-                    if (gzip_enabled_ &&
-                        *file_date != current_date_ &&
+                    if (task.gzip_enabled &&
+                        *file_date != task.current_date &&
                         name.ends_with(spec.extension) &&
                         !GzipFile(entry.path())) {
-                        WriteBackendLine(
-                            LogLevel::WARN,
+                        ReportMaintenanceWarning(
                             std::format("log gzip failed file={}", entry.path().string()));
                     }
                 }
             }
         } catch (const std::exception& e) {
-            WriteBackendLine(
-                LogLevel::WARN,
+            ReportMaintenanceWarning(
                 std::format("log cleanup failed error={}", e.what()));
         }
     }
 
-    void CompressClosedFile(const std::filesystem::path& path) {
-        if (!gzip_enabled_ || path.empty()) return;
-        if (path == error_target_.active_path || path == access_target_.active_path) return;
+    void CompressClosedFile(const MaintenanceTask& task, const std::filesystem::path& path) {
+        if (!task.gzip_enabled || path.empty()) return;
+        if (path == task.active_error_path || path == task.active_access_path) return;
 
         std::error_code ec;
         if (!std::filesystem::is_regular_file(path, ec) || ec) return;
 
         if (!GzipFile(path)) {
-            WriteBackendLine(
-                LogLevel::WARN,
+            ReportMaintenanceWarning(
                 std::format("log gzip failed file={}", path.string()));
         }
     }
@@ -1485,6 +1607,11 @@ private:
     uint64_t pending_drops_{0};
     std::chrono::steady_clock::time_point next_drop_report_{};
     std::thread writer_;
+    std::mutex maintenance_mutex_;
+    std::condition_variable maintenance_cv_;
+    std::deque<MaintenanceTask> maintenance_tasks_;
+    bool maintenance_stopping_{false};
+    std::thread maintenance_thread_;
     std::filesystem::path log_dir_;
     uint16_t max_days_{15};
     bool rotate_daily_{true};

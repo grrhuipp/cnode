@@ -128,7 +128,7 @@ AssociationOutcome RunAssociation(const AssociationScenario& scenario) {
     common::DetectRulePolicy request_policy;
     request_policy.Prepare("udp-flow-test",
         std::make_shared<const common::DetectRulePolicy::RuleList>(
-            common::DetectRulePolicy::RuleList{{.Pattern = std::regex("192\\.0\\.2\\.")}}));
+            common::DetectRulePolicy::RuleList{{.Pattern = common::LinearRegex::CompileOrThrow("192\\.0\\.2\\.")}}));
     request_policy.Finish(true);
     app::SessionTrackingState session_tracking;
     udp::socket dns_peer(io, udp::endpoint(net::ip::address_v4::loopback(), 0));

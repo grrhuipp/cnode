@@ -20,7 +20,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <regex>
+#include "common/linear_regex.hpp"
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -267,12 +267,9 @@ namespace {
         throw std::invalid_argument(
             "routing domain regexp contains control characters");
     }
-    try {
-        (void)std::regex(
-            value, std::regex::ECMAScript | std::regex::icase);
-    } catch (const std::regex_error& error) {
+    if (auto compiled = common::LinearRegex::Compile(value, {.ignore_case = true}); !compiled) {
         throw std::invalid_argument(std::format(
-            "routing domain regexp '{}' is invalid: {}", value, error.what()));
+            "routing domain regexp '{}' is invalid: {}", value, compiled.error()));
     }
     return value;
 }
