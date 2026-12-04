@@ -434,6 +434,9 @@ struct StreamSettings {
 
     NetworkMode  network_mode  = NetworkMode::Tcp;
     SecurityMode security_mode = SecurityMode::None;
+    // True when the protocol above raw TCP+TLS/REALITY may invoke EnableRawRead()
+    // (VLESS Vision cmd2). Defers kernel TLS offload until DisableRawRead().
+    bool allow_raw_read = false;
     // Explicit outbound Host/:authority of the ws/httpupgrade/grpc/xhttp
     // layer; empty means derive it from the dial address.
     std::string configured_http_host;

@@ -1,5 +1,6 @@
 #include "transport/tls_stream.hpp"
 #include "transport/tcp_stream.hpp"
+#include "ktls.hpp"
 #include "reality_tls.hpp"
 #include "tls_context.hpp"
 #include "transport/async_write_gate.hpp"
@@ -574,20 +575,478 @@ net::awaitable<void> TlsStream::Impl::Write(
 }
 
 void TlsStream::InitializeIo() {
-    if (tls_bio_method) return;
-    std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> method(
-        BIO_meth_new(BIO_TYPE_SOURCE_SINK, "cnode nonblocking TLS"), BIO_meth_free);
-    if (!method ||
-        BIO_meth_set_read(method.get(), Impl::BioRead) != 1 ||
-        BIO_meth_set_write(method.get(), Impl::BioWrite) != 1 ||
-        BIO_meth_set_ctrl(method.get(), Impl::BioControl) != 1)
-        throw std::bad_alloc();
-    tls_bio_method = std::move(method);
+    if (!tls_bio_method) {
+        std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> method(
+            BIO_meth_new(BIO_TYPE_SOURCE_SINK, "cnode nonblocking TLS"), BIO_meth_free);
+        if (!method ||
+            BIO_meth_set_read(method.get(), Impl::BioRead) != 1 ||
+            BIO_meth_set_write(method.get(), Impl::BioWrite) != 1 ||
+            BIO_meth_set_ctrl(method.get(), Impl::BioControl) != 1)
+            throw std::bad_alloc();
+        tls_bio_method = std::move(method);
+    }
+    static bool ktls_initialized = false;
+    if (!ktls_initialized) {
+        ktls_initialized = true;
+        InitializeKtls();
+    }
 }
 
-TlsStream::TlsStream(std::unique_ptr<TcpStream> inner, const SslContext& ctx, bool is_server)
+bool TlsStream::IsKtlsAvailable() noexcept {
+    return transport::IsKtlsAvailable();
+}
+
+bool TlsStream::IsKtlsEnabled() const noexcept {
+    return impl_.ktls != nullptr;
+}
+
+bool TlsStream::Impl::TryEnableKtls(bool is_server) noexcept {
+    if (ktls) return true;
+    if (!transport::IsKtlsAvailable() || !ssl || !tcp || !tcp->IsOpen() || raw_read) {
+        return false;
+    }
+    if (SSL_has_pending(ssl.get()) != 0) {
+        const int pending = SSL_pending(ssl.get());
+        if (pending <= 0) {
+            return false;
+        }
+        common::MultiBuffer drained;
+        int remaining = pending;
+        while (remaining > 0) {
+            common::BufferGuard buf{common::Buffer::New()};
+            if (!buf) {
+                if (!drained.empty()) {
+                    if (!prepended_plaintext.empty()) {
+                        prepended_plaintext.MoveTo(drained);
+                    }
+                    prepended_plaintext = std::move(drained);
+                }
+                return false;
+            }
+            const int want = static_cast<int>(
+                std::min<std::size_t>(buf->Available(), static_cast<std::size_t>(remaining)));
+            if (ERR_peek_error() != 0) ERR_clear_error();
+            const int n = SSL_read(ssl.get(), buf->Tail().data(), want);
+            if (ERR_peek_error() != 0) ERR_clear_error();
+            if (n <= 0) {
+                break;
+            }
+            buf->Produce(static_cast<uint32_t>(n));
+            try {
+                drained.push_back(std::move(buf));
+            } catch (...) {
+                break;
+            }
+            remaining -= n;
+        }
+        if (!drained.empty()) {
+            if (!prepended_plaintext.empty()) {
+                prepended_plaintext.MoveTo(drained);
+            }
+            prepended_plaintext = std::move(drained);
+        }
+        if (SSL_has_pending(ssl.get()) != 0) {
+            return false;
+        }
+    }
+
+    auto outcome = transport::TryEnableKtls(tcp->NativeHandle(), ssl.get(), is_server);
+    if (outcome.status == KtlsEnableStatus::Enabled) {
+        ktls = std::move(outcome.state);
+        ssl.reset();
+        return true;
+    }
+    if (outcome.status == KtlsEnableStatus::Fatal) {
+        Abort();
+    }
+    return false;
+}
+
+net::awaitable<void> TlsStream::Impl::KtlsSendControl(
+    uint8_t record_type, std::span<const uint8_t> payload,
+    std::uint64_t epoch, bool deferred) {
+    while (!payload.empty()) {
+        CheckCancellation(epoch);
+        IoErrorCode ec;
+        const auto sent = KtlsSendControlRecord(
+            tcp->NativeHandle(), record_type, payload, ec);
+        if (sent > 0) {
+            tcp->TouchActivity();
+            payload = payload.subspan(static_cast<std::size_t>(sent));
+            continue;
+        }
+        if (ec == io_error::would_block || ec == io_error::try_again) {
+            const auto cancellation = co_await net::this_coro::cancellation_state;
+            if (!deferred && cancellation.cancelled() != net::cancellation_type::none) {
+                throw IoSystemError(io_error::operation_aborted);
+            }
+            WriteCompletion completion(tcp->Cancellation());
+            OperationTimeoutScope<TcpStream, false> timeout_scope{*tcp};
+            IoErrorCode wait_ec = io_error::operation_aborted;
+            if (!completion.Cancelled() &&
+                (deferred || cancellation.cancelled() == net::cancellation_type::none)) {
+                wait_ec = co_await tcp->WaitSocketWritable(
+                    deferred ? net::cancellation_slot{} : cancellation.slot());
+            }
+            CheckCancellation(epoch);
+            if (!deferred && cancellation.cancelled() != net::cancellation_type::none) {
+                throw IoSystemError(io_error::operation_aborted);
+            }
+            if (wait_ec) {
+                Abort();
+                throw IoSystemError(wait_ec);
+            }
+            continue;
+        }
+        Abort();
+        throw IoSystemError(ec ? ec : io_error::broken_pipe);
+    }
+}
+
+net::awaitable<bool> TlsStream::Impl::KtlsProcessHandshakeBuffer(std::uint64_t epoch) {
+    static constexpr std::size_t kMaxHandshakeBuffer = 64 * 1024;
+    static constexpr uint8_t kHandshakeNewSessionTicket = 4;
+    static constexpr uint8_t kHandshakeKeyUpdate = 24;
+    auto& buf = ktls->handshake_buf;
+    std::size_t offset = 0;
+    while (buf.size() - offset >= 4) {
+        const uint8_t msg_type = buf[offset];
+        const std::size_t msg_len =
+            (static_cast<std::size_t>(buf[offset + 1]) << 16) |
+            (static_cast<std::size_t>(buf[offset + 2]) << 8) |
+            static_cast<std::size_t>(buf[offset + 3]);
+        if (msg_len > kMaxHandshakeBuffer) {
+            Abort();
+            throw IoSystemError(net::ssl::error::unexpected_result);
+        }
+        if (buf.size() - offset < 4 + msg_len) {
+            break;
+        }
+        const std::size_t body_offset = offset + 4;
+        offset += 4 + msg_len;
+        if (msg_type == kHandshakeNewSessionTicket) {
+            continue;
+        }
+        if (msg_type == kHandshakeKeyUpdate) {
+            if (msg_len != 1 || buf[body_offset] > 1) {
+                Abort();
+                throw IoSystemError(net::ssl::error::unexpected_result);
+            }
+            const bool update_requested = (buf[body_offset] == 1);
+            if (!KtlsRekeyRx(tcp->NativeHandle(), *ktls)) {
+                Abort();
+                throw IoSystemError(net::ssl::error::unexpected_result);
+            }
+            if (update_requested) {
+                auto lease = engine_gate.TryAcquire();
+                if (!lease) lease = co_await engine_gate.Acquire(true);
+                CheckCancellation(epoch);
+                if (!lease) throw IoSystemError(io_error::operation_aborted);
+                if (!ktls->sent_shutdown && tcp->CanWrite()) {
+                    static constexpr std::array<uint8_t, 5> kKeyUpdateResponse = {
+                        kHandshakeKeyUpdate, 0, 0, 1, 0,
+                    };
+                    co_await KtlsSendControl(
+                        SSL3_RT_HANDSHAKE, kKeyUpdateResponse, epoch, true);
+                    if (!KtlsRekeyTx(tcp->NativeHandle(), *ktls)) {
+                        Abort();
+                        throw IoSystemError(net::ssl::error::unexpected_result);
+                    }
+                }
+            }
+            continue;
+        }
+        Abort();
+        throw IoSystemError(net::ssl::error::unexpected_result);
+    }
+    if (offset > 0) {
+        if (offset == buf.size()) {
+            std::vector<uint8_t>{}.swap(buf);
+        } else {
+            buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(offset));
+        }
+    }
+    co_return true;
+}
+
+net::awaitable<bool> TlsStream::Impl::KtlsProcessControlRecord(
+    uint8_t record_type, std::span<const uint8_t> data, std::uint64_t epoch) {
+    if (record_type == SSL3_RT_CHANGE_CIPHER_SPEC) {
+        if (ktls->version == TLS1_3_VERSION) {
+            co_return true;
+        }
+        Abort();
+        throw IoSystemError(net::ssl::error::unexpected_result);
+    }
+    if (record_type == SSL3_RT_ALERT) {
+        uint8_t desc = 0xff;
+        if (data.size() >= 2) {
+            desc = data[1];
+        } else if (data.size() == 1) {
+            // A 1-byte AsyncRead split the 2-byte alert; read the second byte.
+            for (;;) {
+                CheckCancellation(epoch);
+                uint8_t next_type = SSL3_RT_ALERT;
+                IoErrorCode ec;
+                const auto n = KtlsRecvRecord(
+                    tcp->NativeHandle(), &desc, 1, next_type, ec);
+                if (n == 1) break;
+                if (n == 0) {
+                    Abort();
+                    throw IoSystemError(net::ssl::error::stream_truncated);
+                }
+                if (ec == io_error::would_block || ec == io_error::try_again) {
+                    co_await WaitForInput(epoch, input_generation);
+                    continue;
+                }
+                Abort();
+                throw IoSystemError(ec);
+            }
+        }
+        if (desc == SSL_AD_CLOSE_NOTIFY) {
+            ktls->received_shutdown = true;
+            co_return false;
+        }
+        Abort();
+        throw IoSystemError(net::ssl::error::unexpected_result);
+    }
+    if (record_type == SSL3_RT_HANDSHAKE) {
+        static constexpr std::size_t kMaxHandshakeBuffer = 64 * 1024;
+        if (ktls->version != TLS1_3_VERSION ||
+            ktls->handshake_buf.size() + data.size() > kMaxHandshakeBuffer) {
+            Abort();
+            throw IoSystemError(net::ssl::error::unexpected_result);
+        }
+        ktls->handshake_buf.insert(ktls->handshake_buf.end(), data.begin(), data.end());
+        co_return co_await KtlsProcessHandshakeBuffer(epoch);
+    }
+    Abort();
+    throw IoSystemError(net::ssl::error::unexpected_result);
+}
+
+net::awaitable<std::size_t> TlsStream::Impl::KtlsAsyncRead(net::mutable_buffer target) {
+    if (!tcp->CanRead() || target.size() == 0) co_return 0;
+    ActiveDirection active(read_active);
+    const auto epoch = cancel_epoch;
+    for (;;) {
+        if (ktls_pending_alert_error) {
+            Abort();
+            throw IoSystemError(net::ssl::error::unexpected_result);
+        }
+        if (ktls->received_shutdown || !tcp->CanRead()) co_return 0;
+        if (!ktls->handshake_buf.empty()) {
+            (void)co_await KtlsProcessHandshakeBuffer(epoch);
+        }
+        if (!tcp->TryConsumeReadableBudget()) {
+            co_await WaitForInput(epoch, input_generation);
+            if (!tcp->CanRead()) co_return 0;
+        }
+        uint8_t record_type = SSL3_RT_APPLICATION_DATA;
+        IoErrorCode ec;
+        const auto n = KtlsRecvRecord(
+            tcp->NativeHandle(), target.data(), target.size(), record_type, ec);
+        if (n > 0) {
+            tcp->TouchActivity();
+            const auto count = static_cast<std::size_t>(n);
+            if (record_type == SSL3_RT_APPLICATION_DATA) {
+                if (count == target.size()) {
+                    tcp->GrantReadableBudget();
+                } else {
+                    tcp->ResetReadableBudget();
+                }
+                co_return count;
+            }
+            std::vector<uint8_t> ctrl(
+                static_cast<const uint8_t*>(target.data()),
+                static_cast<const uint8_t*>(target.data()) + count);
+            if (!co_await KtlsProcessControlRecord(record_type, ctrl, epoch)) {
+                co_return 0;
+            }
+            continue;
+        }
+        if (n == 0) {
+            tcp->ResetReadableBudget();
+            if (!tcp->CanRead()) co_return 0;
+            Abort();
+            throw IoSystemError(net::ssl::error::stream_truncated);
+        }
+        if (ec == io_error::would_block || ec == io_error::try_again) {
+            tcp->ResetReadableBudget();
+            continue;
+        }
+        Abort();
+        throw IoSystemError(ec);
+    }
+}
+
+net::awaitable<common::MultiBuffer> TlsStream::Impl::KtlsReadMultiBuffer() {
+    if (!tcp->CanRead()) co_return common::MultiBuffer{};
+    ActiveDirection active(read_active);
+    const auto epoch = cancel_epoch;
+    for (;;) {
+        if (ktls_pending_alert_error) {
+            Abort();
+            throw IoSystemError(net::ssl::error::unexpected_result);
+        }
+        if (ktls->received_shutdown || !tcp->CanRead()) {
+            co_return common::MultiBuffer{};
+        }
+        if (!ktls->handshake_buf.empty()) {
+            (void)co_await KtlsProcessHandshakeBuffer(epoch);
+        }
+        if (!tcp->TryConsumeReadableBudget()) {
+            co_await WaitForInput(epoch, input_generation);
+            if (!tcp->CanRead()) co_return common::MultiBuffer{};
+        }
+        common::BufferGuard out{common::Buffer::New()};
+        if (!out) throw std::bad_alloc();
+        const auto avail = out->Available();
+        uint8_t record_type = SSL3_RT_APPLICATION_DATA;
+        IoErrorCode ec;
+        const auto n = KtlsRecvRecord(
+            tcp->NativeHandle(), out->Tail().data(), avail, record_type, ec);
+        if (n > 0) {
+            tcp->TouchActivity();
+            const auto count = static_cast<std::size_t>(n);
+            if (record_type == SSL3_RT_APPLICATION_DATA) {
+                if (count == avail) {
+                    tcp->GrantReadableBudget();
+                } else {
+                    tcp->ResetReadableBudget();
+                }
+                out->Produce(static_cast<uint32_t>(count));
+                co_return common::MultiBuffer{std::move(out)};
+            }
+            std::vector<uint8_t> ctrl(
+                out->Tail().data(), out->Tail().data() + count);
+            out = {};  // Release relay Buffer before awaiting control processing.
+            if (!co_await KtlsProcessControlRecord(record_type, ctrl, epoch)) {
+                co_return common::MultiBuffer{};
+            }
+            continue;
+        }
+        out = {};
+        if (n == 0) {
+            tcp->ResetReadableBudget();
+            if (!tcp->CanRead()) co_return common::MultiBuffer{};
+            Abort();
+            throw IoSystemError(net::ssl::error::stream_truncated);
+        }
+        if (ec == io_error::would_block || ec == io_error::try_again) {
+            tcp->ResetReadableBudget();
+            continue;
+        }
+        Abort();
+        throw IoSystemError(ec);
+    }
+}
+
+bool TlsStream::Impl::KtlsTryReadMultiBuffer(common::MultiBuffer& out) noexcept {
+    if (!ktls || ktls->received_shutdown || ktls_pending_alert_error ||
+        !ktls->handshake_buf.empty() || !tcp->TryConsumeReadableBudget()) {
+        return false;
+    }
+    common::BufferGuard buf{common::Buffer::New()};
+    if (!buf) {
+        return false;
+    }
+    const auto avail = buf->Available();
+    uint8_t record_type = SSL3_RT_APPLICATION_DATA;
+    IoErrorCode ec;
+    const auto n = KtlsRecvRecord(
+        tcp->NativeHandle(), buf->Tail().data(), avail, record_type, ec);
+    if (n > 0) {
+        tcp->TouchActivity();
+        const auto count = static_cast<std::size_t>(n);
+        if (record_type == SSL3_RT_APPLICATION_DATA) {
+            if (count == avail) {
+                tcp->GrantReadableBudget();
+            } else {
+                tcp->ResetReadableBudget();
+            }
+            buf->Produce(static_cast<uint32_t>(count));
+            out = common::MultiBuffer{std::move(buf)};
+            return true;
+        }
+        tcp->ResetReadableBudget();
+        if (record_type == SSL3_RT_ALERT && count >= 2 &&
+            buf->Tail()[1] == SSL_AD_CLOSE_NOTIFY) {
+            ktls->received_shutdown = true;
+            return false;
+        }
+        if (record_type == SSL3_RT_HANDSHAKE && ktls->version == TLS1_3_VERSION) {
+            try {
+                ktls->handshake_buf.insert(
+                    ktls->handshake_buf.end(),
+                    buf->Tail().data(), buf->Tail().data() + count);
+            } catch (...) {
+                ktls_pending_alert_error = true;
+            }
+            return false;
+        }
+        if (record_type == SSL3_RT_CHANGE_CIPHER_SPEC &&
+            ktls->version == TLS1_3_VERSION) {
+            return false;
+        }
+        ktls_pending_alert_error = true;
+        return false;
+    }
+    tcp->ResetReadableBudget();
+    return false;
+}
+
+net::awaitable<void> TlsStream::Impl::KtlsWrite(
+    std::span<const net::const_buffer> buffers,
+    common::MultiBuffer owned) {
+    ActiveDirection active(write_active);
+    const bool deferred = tcp->IsWriteCancellationDeferred();
+    const auto epoch = cancel_epoch;
+    auto lease = engine_gate.TryAcquire();
+    if (!lease) lease = co_await engine_gate.Acquire(deferred);
+    CheckCancellation(epoch);
+    if (!lease) throw IoSystemError(io_error::operation_aborted);
+    try {
+        if (!owned.empty()) {
+            co_await tcp->WriteMultiBuffer(std::move(owned));
+        } else {
+            co_await tcp->WriteBuffers(buffers);
+        }
+    } catch (...) {
+        Abort();
+        throw;
+    }
+}
+
+bool TlsStream::Impl::KtlsTryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
+    if (!ktls || ktls->sent_shutdown || write_active || !tcp->CanWrite()) {
+        return false;
+    }
+    auto lease = engine_gate.TryAcquire();
+    if (!lease) {
+        return false;
+    }
+    return tcp->TryWriteMultiBuffer(mb);
+}
+
+net::awaitable<void> TlsStream::Impl::KtlsShutdownWrite() {
+    ActiveDirection active(write_active);
+    const auto epoch = cancel_epoch;
+    auto lease = engine_gate.TryAcquire();
+    if (!lease) lease = co_await engine_gate.Acquire(false);
+    CheckCancellation(epoch);
+    if (!lease) throw IoSystemError(io_error::operation_aborted);
+    static constexpr std::array<uint8_t, 2> kCloseNotify = {
+        SSL3_AL_WARNING, SSL_AD_CLOSE_NOTIFY,
+    };
+    co_await KtlsSendControl(SSL3_RT_ALERT, kCloseNotify, epoch, false);
+    ktls->sent_shutdown = true;
+}
+
+TlsStream::TlsStream(std::unique_ptr<TcpStream> inner, const SslContext& ctx, bool is_server,
+                     bool allow_raw_read)
     : impl_(std::move(inner), ctx, is_server)
-    , is_server_(is_server) {}
+    , is_server_(is_server)
+    , allow_raw_read_(allow_raw_read) {}
 
 TlsStream::~TlsStream() = default;
 
@@ -693,13 +1152,31 @@ net::awaitable<bool> TlsStream::Handshake() {
         co_return false;
     }
 
+    const unsigned char* alpn_data = nullptr;
+    unsigned int alpn_len = 0;
+    SSL_get0_alpn_selected(NativeSsl(), &alpn_data, &alpn_len);
+    if (alpn_data && alpn_len > 0) {
+        impl_.negotiated_alpn.assign(
+            reinterpret_cast<const char*>(alpn_data), alpn_len);
+    }
+
     impl_.tcp->ResetReadableBudget();
     handshake_done_ = true;
+    if (!allow_raw_read_) {
+        (void)impl_.TryEnableKtls(is_server_);
+        if (!impl_.tcp->IsOpen()) {
+            co_return false;
+        }
+    }
     co_return true;
 }
 
 std::string_view TlsStream::NegotiatedAlpn() const {
+    if (!impl_.negotiated_alpn.empty()) {
+        return impl_.negotiated_alpn;
+    }
     const SSL* ssl = NativeSsl();
+    if (!ssl) return {};
 
     const unsigned char* data = nullptr;
     unsigned int len = 0;
@@ -712,7 +1189,7 @@ std::string_view TlsStream::NegotiatedAlpn() const {
 }
 
 bool TlsStream::EnableRawRead() noexcept {
-    if (!handshake_done_ || impl_.handshaking || impl_.read_active ||
+    if (impl_.ktls || !handshake_done_ || impl_.handshaking || impl_.read_active ||
         impl_.invocation || !impl_.tcp->CanRead()) return false;
     // BoringSSL reads only the bytes the current TLS record still needs, so a
     // completed SSL_read never fetches the next record. Refuse an outstanding
@@ -721,6 +1198,15 @@ bool TlsStream::EnableRawRead() noexcept {
     if (SSL_has_pending(NativeSsl()) && SSL_pending(NativeSsl()) == 0) return false;
     impl_.raw_read = true;
     return true;
+}
+
+void TlsStream::DisableRawRead() noexcept {
+    allow_raw_read_ = false;
+    if (handshake_done_ && !shutdown_initiated_ && !impl_.raw_read &&
+        !impl_.ktls && !impl_.read_active && !impl_.write_active &&
+        !impl_.handshaking && !impl_.invocation) {
+        (void)impl_.TryEnableKtls(is_server_);
+    }
 }
 
 void TlsStream::PrependReadBytes(std::span<const uint8_t> data) {
@@ -751,9 +1237,13 @@ void TlsStream::PrependReadMultiBuffer(common::MultiBuffer&& mb) {
 }
 
 net::awaitable<std::size_t> TlsStream::AsyncRead(net::mutable_buffer buffer) {
-    if (handshake_done_ && impl_.prepended_plaintext.empty() &&
-        (!impl_.raw_read || SSL_pending(NativeSsl()) != 0)) {
-        return impl_.AsyncRead(buffer);
+    if (handshake_done_ && impl_.prepended_plaintext.empty()) {
+        if (impl_.ktls) {
+            return impl_.KtlsAsyncRead(buffer);
+        }
+        if (!impl_.raw_read || SSL_pending(NativeSsl()) != 0) {
+            return impl_.AsyncRead(buffer);
+        }
     }
     return AsyncReadSlow(buffer);
 }
@@ -766,6 +1256,9 @@ net::awaitable<std::size_t> TlsStream::AsyncReadSlow(net::mutable_buffer buffer)
     }
     if (!handshake_done_ && !co_await Handshake())
         throw IoSystemError(io_error::connection_reset, "TLS handshake failed during read");
+    if (impl_.ktls) {
+        co_return co_await impl_.KtlsAsyncRead(buffer);
+    }
     if (impl_.raw_read && SSL_pending(NativeSsl()) == 0) {
         Impl::ActiveDirection active(impl_.read_active);
         co_return co_await impl_.tcp->AsyncRead(buffer);
@@ -774,9 +1267,13 @@ net::awaitable<std::size_t> TlsStream::AsyncReadSlow(net::mutable_buffer buffer)
 }
 
 net::awaitable<common::MultiBuffer> TlsStream::ReadMultiBuffer() {
-    if (handshake_done_ && impl_.prepended_plaintext.empty() &&
-        (!impl_.raw_read || SSL_pending(NativeSsl()) != 0)) {
-        return impl_.ReadMultiBuffer();
+    if (handshake_done_ && impl_.prepended_plaintext.empty()) {
+        if (impl_.ktls) {
+            return impl_.KtlsReadMultiBuffer();
+        }
+        if (!impl_.raw_read || SSL_pending(NativeSsl()) != 0) {
+            return impl_.ReadMultiBuffer();
+        }
     }
     return ReadMultiBufferSlow();
 }
@@ -791,6 +1288,9 @@ bool TlsStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
     }
     if (!handshake_done_) {
         return false;
+    }
+    if (impl_.ktls) {
+        return impl_.KtlsTryReadMultiBuffer(out);
     }
     if (impl_.raw_read && SSL_pending(NativeSsl()) == 0) {
         return impl_.tcp->TryReadMultiBuffer(out);
@@ -830,6 +1330,9 @@ net::awaitable<common::MultiBuffer> TlsStream::ReadMultiBufferSlow() {
     }
     if (!handshake_done_ && !co_await Handshake())
         throw IoSystemError(io_error::connection_reset, "TLS handshake failed during read");
+    if (impl_.ktls) {
+        co_return co_await impl_.KtlsReadMultiBuffer();
+    }
     if (impl_.raw_read && SSL_pending(NativeSsl()) == 0) {
         Impl::ActiveDirection active(impl_.read_active);
         co_return co_await impl_.tcp->ReadMultiBuffer();
@@ -839,14 +1342,27 @@ net::awaitable<common::MultiBuffer> TlsStream::ReadMultiBufferSlow() {
 
 net::awaitable<void> TlsStream::WriteMultiBuffer(common::MultiBuffer mb) {
     if (handshake_done_ && !shutdown_initiated_ && impl_.tcp->CanWrite()) {
+        if (impl_.ktls) {
+            return impl_.KtlsWrite({}, std::move(mb));
+        }
         return impl_.Write({}, std::move(mb));
     }
     return AsyncStream::WriteMultiBuffer(std::move(mb));
 }
 
+bool TlsStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
+    if (!handshake_done_ || shutdown_initiated_ || !impl_.ktls) {
+        return false;
+    }
+    return impl_.KtlsTryWriteMultiBuffer(mb);
+}
+
 net::awaitable<void> TlsStream::WriteBuffers(
     std::span<const net::const_buffer> buffers) {
     if (handshake_done_ && !shutdown_initiated_ && impl_.tcp->CanWrite()) {
+        if (impl_.ktls) {
+            return impl_.KtlsWrite(buffers);
+        }
         return impl_.Write(buffers);
     }
     return WriteBuffersSlow(buffers);
@@ -858,6 +1374,10 @@ net::awaitable<void> TlsStream::WriteBuffersSlow(
         throw IoSystemError(io_error::broken_pipe);
     if (!handshake_done_ && !co_await Handshake())
         throw IoSystemError(io_error::connection_reset, "TLS handshake failed during write");
+    if (impl_.ktls) {
+        co_await impl_.KtlsWrite(buffers);
+        co_return;
+    }
     co_await impl_.Write(buffers);
 }
 
@@ -881,12 +1401,21 @@ net::awaitable<void> TlsStream::AsyncShutdownWrite() {
     // An outer close_notify would then corrupt its inner TLS stream. Ordinary
     // opposite-direction SSL_write remains enabled until this half-close.
     if (handshake_done_ && impl_.tcp->CanWrite() && !impl_.raw_read) {
-        Impl::ActiveDirection active(impl_.write_active);
-        try {
-            (void)co_await impl_.Perform(Impl::Kind::Shutdown);
-        } catch (...) {
-            impl_.Abort();
-            throw;
+        if (impl_.ktls) {
+            try {
+                co_await impl_.KtlsShutdownWrite();
+            } catch (...) {
+                impl_.Abort();
+                throw;
+            }
+        } else {
+            Impl::ActiveDirection active(impl_.write_active);
+            try {
+                (void)co_await impl_.Perform(Impl::Kind::Shutdown);
+            } catch (...) {
+                impl_.Abort();
+                throw;
+            }
         }
     }
     impl_.tcp->ShutdownWrite();
@@ -920,6 +1449,13 @@ bool TlsStream::IsCleanForIdlePool() const noexcept {
         !impl_.prepended_plaintext.empty()) {
         return false;
     }
+    if (impl_.ktls) {
+        if (impl_.ktls->received_shutdown || impl_.ktls->sent_shutdown ||
+            impl_.ktls_pending_alert_error || !impl_.ktls->handshake_buf.empty()) {
+            return false;
+        }
+        return impl_.tcp && impl_.tcp->IsCleanForIdlePool();
+    }
     const SSL* ssl = NativeSsl();
     if (!ssl ||
         (SSL_get_shutdown(ssl) & (SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN)) != 0 ||
@@ -937,9 +1473,10 @@ bool TlsStream::IsCleanForIdlePool() const noexcept {
 
 net::awaitable<std::unique_ptr<TlsStream>> WrapTlsServer(
     std::unique_ptr<TcpStream> inner,
-    SslContext& ctx) {
+    SslContext& ctx,
+    bool allow_raw_read) {
 
-    auto stream = std::make_unique<TlsStream>(std::move(inner), ctx, true);
+    auto stream = std::make_unique<TlsStream>(std::move(inner), ctx, true, allow_raw_read);
 
     if (!co_await stream->Handshake()) {
         co_return nullptr;
@@ -951,9 +1488,10 @@ net::awaitable<std::unique_ptr<TlsStream>> WrapTlsServer(
 net::awaitable<std::unique_ptr<TlsStream>> WrapTlsClient(
     std::unique_ptr<TcpStream> inner,
     SslContext& ctx,
-    std::string_view server_name) {
+    std::string_view server_name,
+    bool allow_raw_read) {
 
-    auto stream = std::make_unique<TlsStream>(std::move(inner), ctx, false);
+    auto stream = std::make_unique<TlsStream>(std::move(inner), ctx, false, allow_raw_read);
 
     if (!server_name.empty() && !stream->SetServerIdentity(server_name)) {
         co_return nullptr;
@@ -970,9 +1508,10 @@ net::awaitable<std::unique_ptr<TlsStream>> WrapRealityClient(
     std::unique_ptr<TcpStream> inner,
     SslContext& ctx,
     const RealityConfig& reality,
-    std::string_view server_name) {
+    std::string_view server_name,
+    bool allow_raw_read) {
 
-    auto stream = std::make_unique<TlsStream>(std::move(inner), ctx, false);
+    auto stream = std::make_unique<TlsStream>(std::move(inner), ctx, false, allow_raw_read);
 
     const std::string_view effective_sni =
         server_name.empty() ? std::string_view(reality.server_name) : server_name;

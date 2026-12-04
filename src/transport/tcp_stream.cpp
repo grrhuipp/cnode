@@ -751,8 +751,20 @@ void TcpStream::EndRead() noexcept {
     impl_.timeouts.EndRead();
 }
 
+void TcpStream::BeginWrite() {
+    impl_.timeouts.BeginWrite();
+}
+
+void TcpStream::EndWrite() noexcept {
+    impl_.timeouts.EndWrite();
+}
+
 net::awaitable<IoErrorCode> TcpStream::WaitSocketReadable(net::cancellation_slot cancellation) {
     return impl_.Wait(tcp::socket::wait_read, cancellation);
+}
+
+net::awaitable<IoErrorCode> TcpStream::WaitSocketWritable(net::cancellation_slot cancellation) {
+    return impl_.Wait(tcp::socket::wait_write, cancellation);
 }
 
 IoErrorCode TcpStream::FinishReadableWait(IoErrorCode ec, bool cancelled) noexcept {
@@ -782,6 +794,12 @@ bool TcpStream::TryConsumeReadableBudget() noexcept {
         return true;
     }
     return false;
+}
+
+void TcpStream::GrantReadableBudget() noexcept {
+    if (impl_.read_drain_budget == 0) {
+        impl_.read_drain_budget = 1;
+    }
 }
 
 void TcpStream::ResetReadableBudget() noexcept {

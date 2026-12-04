@@ -536,4 +536,94 @@ TEST(TlsRecordBuffer, TryReadMultiBufferDrainsSslPendingPlaintextSynchronously) 
     EXPECT_EQ(plain, expected);
     EXPECT_EQ(::common::test_buffers_live, idle_buffers);
 }
+
+TEST(TlsRecordBuffer, KtlsOffloadHandlesTls13AndTls12AndFallbackCleanly) {
+    Fixture fixture;
+    EXPECT_EQ(fixture.stream->IsKtlsEnabled(), transport::TlsStream::IsKtlsAvailable());
+
+    // Bidirectional transfer + TryWriteMultiBuffer fast path + close_notify.
+    const std::string tx_payload = "ktls-tx-payload-check";
+    common::MultiBuffer tx_mb;
+    ASSERT_TRUE(tx_mb.AppendSpan(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(tx_payload.data()), tx_payload.size())));
+    auto peer_read = net::co_spawn(fixture.io, fixture.peer->Read(tx_payload.size()), net::use_future);
+    if (!fixture.stream->TryWriteMultiBuffer(tx_mb)) {
+        auto write = net::co_spawn(
+            fixture.io, fixture.stream->WriteMultiBuffer(std::move(tx_mb)), net::use_future);
+        fixture.Wait(write);
+    }
+    EXPECT_EQ(fixture.Wait(peer_read), tx_payload);
+
+    // Peer sends TLS 1.3 NewSessionTicket + application data; kTLS must skip the ticket.
+    const auto rx_record = fixture.peer->Encrypt("ktls-rx-after-tx");
+    net::write(fixture.peer->socket, net::buffer(rx_record));
+    auto read = net::co_spawn(fixture.io, fixture.stream->ReadMultiBuffer(), net::use_future);
+    EXPECT_EQ(Flatten(fixture.Wait(read)), "ktls-rx-after-tx");
+}
+
+TEST(TlsRecordBuffer, AllowRawReadDefersKtlsUntilDisableRawRead) {
+    transport::TlsStream::InitializeIo();
+    const auto dir = std::filesystem::path(CNODE_TEST_SOURCE_DIR) / "tests/fixtures/anytls-pool";
+    transport::TlsConfig server_config;
+    server_config.cert_file = (dir / "cert.pem").string();
+    server_config.key_file = (dir / "key.pem").string();
+    transport::LoadTlsPemMaterial(server_config);
+    server_config.min_version = transport::TlsVersion::V1_2;
+    server_config.max_version = transport::TlsVersion::V1_2;
+    auto server = transport::SslContext::CreateServer(server_config);
+    transport::TlsConfig client_config;
+    client_config.allow_insecure = true;
+    client_config.min_version = transport::TlsVersion::V1_2;
+    client_config.max_version = transport::TlsVersion::V1_2;
+    auto client = transport::SslContext::CreateClient(client_config);
+    ASSERT_TRUE(server && client);
+
+    net::io_context io;
+    ::tcp::acceptor acceptor(io, {net::ip::address_v4::loopback(), 0});
+    ::tcp::socket client_sock(io), server_sock(io);
+    client_sock.connect(acceptor.local_endpoint());
+    acceptor.accept(server_sock);
+
+    auto product = std::make_unique<transport::TlsStream>(
+        std::make_unique<transport::TcpStream>(std::move(server_sock)),
+        *server, true, /*allow_raw_read=*/true);
+    auto peer = std::make_unique<transport::TlsStream>(
+        std::make_unique<transport::TcpStream>(std::move(client_sock)),
+        *client, false, /*allow_raw_read=*/false);
+
+    auto h1 = net::co_spawn(io, product->Handshake(), net::use_future);
+    auto h2 = net::co_spawn(io, peer->Handshake(), net::use_future);
+    io.run_for(3s);
+    ASSERT_TRUE(h1.get());
+    ASSERT_TRUE(h2.get());
+
+    // Deferred on allow_raw_read=true; active immediately on allow_raw_read=false (TLS 1.2).
+    EXPECT_FALSE(product->IsKtlsEnabled());
+    EXPECT_EQ(peer->IsKtlsEnabled(), transport::TlsStream::IsKtlsAvailable());
+
+    // Exchange one record before DisableRawRead(), then commit no-raw-read and verify kTLS activates.
+    const std::string first = "before-disable-raw-read";
+    const net::const_buffer first_buf = net::buffer(first);
+    auto w1 = net::co_spawn(io, peer->WriteBuffers({&first_buf, 1}), net::use_future);
+    auto r1 = net::co_spawn(io, product->ReadMultiBuffer(), net::use_future);
+    io.restart();
+    io.run_for(3s);
+    w1.get();
+    EXPECT_EQ(Flatten(r1.get()), first);
+
+    product->DisableRawRead();
+    EXPECT_EQ(product->IsKtlsEnabled(), transport::TlsStream::IsKtlsAvailable());
+
+    const std::string second = "after-disable-raw-read-tls12-ktls";
+    const net::const_buffer second_buf = net::buffer(second);
+    auto w2 = net::co_spawn(io, peer->WriteBuffers({&second_buf, 1}), net::use_future);
+    auto r2 = net::co_spawn(io, product->ReadMultiBuffer(), net::use_future);
+    io.restart();
+    io.run_for(3s);
+    w2.get();
+    EXPECT_EQ(Flatten(r2.get()), second);
+
+    product->CloseAbortive();
+    peer->CloseAbortive();
+}
 } // namespace

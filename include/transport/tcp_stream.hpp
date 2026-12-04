@@ -101,6 +101,7 @@ private:
     [[nodiscard]] bool CanRead() const noexcept;
     [[nodiscard]] bool CanWrite() const noexcept;
     [[nodiscard]] bool TryConsumeReadableBudget() noexcept;
+    void GrantReadableBudget() noexcept;
     void ResetReadableBudget() noexcept;
     // Steps of the TLS layer's payload-free readable wait, which suspends in
     // TlsStream's own coroutine frame: early result, the read slot contract
@@ -109,7 +110,11 @@ private:
     [[nodiscard]] bool IsPending(bool is_read) const noexcept;
     void BeginRead();
     void EndRead() noexcept;
+    void BeginWrite();
+    void EndWrite() noexcept;
     [[nodiscard]] net::awaitable<IoErrorCode> WaitSocketReadable(
+        net::cancellation_slot cancellation);
+    [[nodiscard]] net::awaitable<IoErrorCode> WaitSocketWritable(
         net::cancellation_slot cancellation);
     [[nodiscard]] IoErrorCode FinishReadableWait(IoErrorCode ec, bool cancelled) noexcept;
     [[nodiscard]] std::size_t ReadAvailable(

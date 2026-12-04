@@ -239,7 +239,7 @@ net::awaitable<InboundTransportBuildResult> AcceptInboundSecurity(
     }
     std::unique_ptr<TlsStream> tls;
     if (reality_conn_state) {
-        tls = std::make_unique<TlsStream>(std::move(tcp), *ctx, true);
+        tls = std::make_unique<TlsStream>(std::move(tcp), *ctx, true, s.allow_raw_read);
         if (!tls->SetRealityServerPreverified(std::move(reality_conn_state))) {
             co_return tl::unexpected(common::ErrorCode::TLS_HANDSHAKE_FAILED);
         }
@@ -247,7 +247,7 @@ net::awaitable<InboundTransportBuildResult> AcceptInboundSecurity(
             tls.reset();
         }
     } else {
-        tls = co_await WrapTlsServer(std::move(tcp), *ctx);
+        tls = co_await WrapTlsServer(std::move(tcp), *ctx, s.allow_raw_read);
     }
     if (!tls) {
         LOG_CONN_DEBUG(conn_id, "{} server handshake failed",
@@ -278,8 +278,8 @@ net::awaitable<TransportBuildResult> ConnectOutboundSecurity(
         co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
     }
     auto tls = s.IsReality()
-        ? co_await WrapRealityClient(std::move(tcp), *ctx, s.reality, sni)
-        : co_await WrapTlsClient(std::move(tcp), *ctx, sni);
+        ? co_await WrapRealityClient(std::move(tcp), *ctx, s.reality, sni, s.allow_raw_read)
+        : co_await WrapTlsClient(std::move(tcp), *ctx, sni, s.allow_raw_read);
     if (!tls) {
         LOG_CONN_DEBUG(conn_id, "{} client handshake failed (sni={})",
                       s.IsReality() ? "REALITY" : "TLS",

@@ -357,6 +357,9 @@ struct VlessInboundSession {
                               ctx.inbound.tag, ctx.worker_id, stored);
             }
         } else {
+            if (!meta.use_vision) {
+                stream->DisableRawRead();
+            }
             response_writer.emplace(*stream);
         }
         transport::Link link{active_reader, &*response_writer};
@@ -490,7 +493,7 @@ void RegisterVlessInbound() {
 
     reg.prepare_settings =
         [](std::string_view tag, const ::infra::InboundProtocolSettings& config,
-           transport::StreamSettings&)
+           transport::StreamSettings& stream_settings)
             -> std::optional<std::shared_ptr<
                 const ::app::PreparedInboundSettings>> {
             ::app::VlessInboundSettings settings;
@@ -507,6 +510,9 @@ void RegisterVlessInbound() {
                 settings.decryption =
                     std::make_shared<const ::proxy::VlessEncryptionConfig>(
                         std::move(**parsed));
+            } else if (stream_settings.network_mode == ::transport::NetworkMode::Tcp &&
+                       stream_settings.IsTlsLike()) {
+                stream_settings.allow_raw_read = true;
             }
             return std::make_shared<const ::app::PreparedInboundSettings>(std::move(settings));
         };

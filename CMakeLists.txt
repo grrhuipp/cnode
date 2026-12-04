@@ -92,6 +92,7 @@ set(CNODE_TRANSPORT_SOURCES
     src/transport/tcp_stream.cpp
     src/transport/timeout_scheduler.cpp
     src/transport/tls_context.cpp
+    src/transport/ktls.cpp
     src/transport/tls_stream.cpp
     src/transport/reality_tls.cpp
     src/transport/ws_stream.cpp

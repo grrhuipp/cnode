@@ -579,12 +579,16 @@ void RegisterVlessOutbound() {
         vless_config.packet_xudp = settings->packet_encoding == ::infra::PacketEncoding::Xudp;
         vless_config.packet_addr = settings->packet_encoding == ::infra::PacketEncoding::PacketAddr;
         auto next_hop = ::proxy::PrepareNextHop(cfg, settings->server, ::transport::OutboundStreamDefaults{});
-        const auto& stream_settings = next_hop.sender.stream_settings;
-        if (!vless_config.flow.empty() &&
-            (!(stream_settings.IsTlsLike() || vless_config.encryption != nullptr) ||
-             stream_settings.network_mode != ::transport::NetworkMode::Tcp)) {
-            LOG_ERROR("VLESS outbound '{}': Vision requires TCP with TLS, Reality, or VLESS Encryption", cfg.tag);
-            return std::nullopt;
+        auto& stream_settings = next_hop.sender.stream_settings;
+        if (!vless_config.flow.empty()) {
+            if (!(stream_settings.IsTlsLike() || vless_config.encryption != nullptr) ||
+                stream_settings.network_mode != ::transport::NetworkMode::Tcp) {
+                LOG_ERROR("VLESS outbound '{}': Vision requires TCP with TLS, Reality, or VLESS Encryption", cfg.tag);
+                return std::nullopt;
+            }
+            if (!vless_config.encryption) {
+                stream_settings.allow_raw_read = true;
+            }
         }
         vless_config.server = std::move(next_hop.server);
         return ::app::PreparedOutboundProxy{

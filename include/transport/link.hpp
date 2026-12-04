@@ -135,6 +135,9 @@ public:
     // Vision command 2 is a read-direction transition at an idle read boundary.
     // Wrappers retain already-read bytes; unsupported transports fail closed.
     [[nodiscard]] virtual bool EnableRawRead() noexcept { return false; }
+    // Commit that EnableRawRead() will never be called on this stream, allowing
+    // transports (e.g., kTLS) that deferred kernel offload to activate it.
+    virtual void DisableRawRead() noexcept {}
 };
 
 class MultiBufferWriter {

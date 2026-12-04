@@ -23,6 +23,7 @@ struct RealityClientState;
 struct RealityServerConnState;
 struct RealityConfig;
 struct TlsConfig;
+struct KtlsState;
 class AutoSignContextRenewal;
 enum class TlsServerTransport;
 
@@ -99,12 +100,15 @@ private:
 class TlsStream final : public AsyncStream {
 public:
     // 从底层 TCP 流和 SSL 上下文构造（TcpStream 是 final，编译器可去虚化）
-    TlsStream(std::unique_ptr<TcpStream> inner, const SslContext& ctx, bool is_server);
+    TlsStream(std::unique_ptr<TcpStream> inner, const SslContext& ctx, bool is_server,
+              bool allow_raw_read = false);
 
     ~TlsStream() override;
 
     // Process startup only, before creating Workers. No lazy shared initialization.
     static void InitializeIo();
+    [[nodiscard]] static bool IsKtlsAvailable() noexcept;
+    [[nodiscard]] bool IsKtlsEnabled() const noexcept;
 
     // Pinned: handshake coroutines and OpenSSL callbacks borrow this stream.
     TlsStream(const TlsStream&) = delete;
@@ -129,6 +133,7 @@ public:
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override;
     [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override;
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override;
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept override;
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override;
     void ShutdownRead() override;
     void ShutdownWrite() override;
@@ -146,6 +151,7 @@ public:
     // Vision cmd2 read-direction cutover; retain already-decrypted bytes,
     // then read the raw TCP stream without touching the independent writer.
     [[nodiscard]] bool EnableRawRead() noexcept override;
+    void DisableRawRead() noexcept override;
 
 protected:
     TcpStream* BaseTcpStream() override;
@@ -226,9 +232,26 @@ private:
         net::awaitable<void> Write(
             std::span<const net::const_buffer> buffers,
             common::MultiBuffer owned = {});
+        [[nodiscard]] bool TryEnableKtls(bool is_server) noexcept;
+        net::awaitable<void> KtlsSendControl(
+            uint8_t record_type, std::span<const uint8_t> payload,
+            std::uint64_t epoch, bool deferred);
+        net::awaitable<bool> KtlsProcessControlRecord(
+            uint8_t record_type, std::span<const uint8_t> data, std::uint64_t epoch);
+        net::awaitable<bool> KtlsProcessHandshakeBuffer(std::uint64_t epoch);
+        net::awaitable<std::size_t> KtlsAsyncRead(net::mutable_buffer target);
+        net::awaitable<common::MultiBuffer> KtlsReadMultiBuffer();
+        [[nodiscard]] bool KtlsTryReadMultiBuffer(common::MultiBuffer& out) noexcept;
+        net::awaitable<void> KtlsWrite(
+            std::span<const net::const_buffer> buffers,
+            common::MultiBuffer owned = {});
+        [[nodiscard]] bool KtlsTryWriteMultiBuffer(common::MultiBuffer& mb) noexcept;
+        net::awaitable<void> KtlsShutdownWrite();
 
         std::unique_ptr<TcpStream> tcp;
         std::unique_ptr<SSL, decltype(&SSL_free)> ssl;
+        std::unique_ptr<KtlsState> ktls;
+        std::string negotiated_alpn;
         Gate engine_gate;
         Gate input_gate;
         common::MultiBuffer prepended_plaintext;
@@ -241,6 +264,7 @@ private:
         bool write_active = false;
         bool handshaking = false;
         bool raw_read = false;
+        bool ktls_pending_alert_error = false;
     };
 
     net::awaitable<std::size_t> AsyncReadSlow(net::mutable_buffer buf);
@@ -251,6 +275,7 @@ private:
 
     Impl impl_;
     bool is_server_ = false;
+    bool allow_raw_read_ = false;
     bool handshake_done_ = false;
     bool shutdown_initiated_ = false;  // 防止多次 SSL_shutdown
     std::unique_ptr<RealityClientState> reality_client_state_;
@@ -264,14 +289,16 @@ private:
 [[nodiscard]]
 net::awaitable<std::unique_ptr<TlsStream>> WrapTlsServer(
     std::unique_ptr<TcpStream> inner,
-    SslContext& ctx);
+    SslContext& ctx,
+    bool allow_raw_read = false);
 
 // 包装现有 TCP 流为 TLS 客户端；ALPN 已在 SslContext 加载期配置
 [[nodiscard]]
 net::awaitable<std::unique_ptr<TlsStream>> WrapTlsClient(
     std::unique_ptr<TcpStream> inner,
     SslContext& ctx,
-    std::string_view server_name = {});
+    std::string_view server_name = {},
+    bool allow_raw_read = false);
 
 // 包装现有 TCP 流为 REALITY 客户端
 [[nodiscard]]
@@ -279,7 +306,8 @@ net::awaitable<std::unique_ptr<TlsStream>> WrapRealityClient(
     std::unique_ptr<TcpStream> inner,
     SslContext& ctx,
     const RealityConfig& reality,
-    std::string_view server_name = {});
+    std::string_view server_name = {},
+    bool allow_raw_read = false);
 
 }  // namespace transport
 
