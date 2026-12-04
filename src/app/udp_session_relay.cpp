@@ -81,7 +81,7 @@ void UdpSessionRelay::AddRoute(
     }
     if (routes_.size() >= kMaxCachedRoutes || routes_.contains(key)) return;
 
-    auto& reclaimer = socket.owner->reclaimer_;
+    auto& reclaimer = socket.owner->Reclaimer();
     try {
         reclaimer.ReserveRow();
         auto node = socket.remote_routes.try_emplace(client_key).first;
@@ -110,7 +110,7 @@ void UdpSessionRelay::AddRoute(
 void UdpSessionRelay::RemoveRoute(UdpRemoteRoute& route) noexcept {
     auto& socket = *route.socket;
     routes_.erase({route.owner.worker, route.owner.token});
-    socket.owner->reclaimer_.Unregister(route);
+    socket.owner->Reclaimer().Unregister(route);
     socket.remote_routes.erase(*route.client_key);
     if (socket.remote_routes.empty()) decltype(socket.remote_routes){}.swap(socket.remote_routes);
     if (routes_.empty()) decltype(routes_){}.swap(routes_);

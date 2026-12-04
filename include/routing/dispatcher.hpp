@@ -91,12 +91,6 @@ class Dispatcher;
 struct DispatchPolicy;
 class DispatchRequest;
 }
-namespace app {
-net::awaitable<common::RelayResult> DispatchAuthenticatedInbound(
-    routing::Dispatcher&, net::io_context&, const routing::DispatchPolicy&,
-    routing::DispatchRequest, common::Context&, app::StatsShard&,
-    const infra::TimeoutsConfig&);
-}
 
 namespace routing {
 
@@ -196,11 +190,6 @@ class Dispatcher {
 public:
     virtual ~Dispatcher() noexcept = default;
 
-private:
-    friend net::awaitable<common::RelayResult> app::DispatchAuthenticatedInbound(
-        Dispatcher&, net::io_context&, const DispatchPolicy&, DispatchRequest,
-        common::Context&, app::StatsShard&, const infra::TimeoutsConfig&);
-
     virtual net::awaitable<common::RelayResult> Dispatch(
         net::io_context& io_context,
         const DispatchPolicy& policy,
@@ -211,15 +200,3 @@ private:
 };
 
 }  // namespace routing
-
-namespace app {
-// All authenticated stream, child-stream and native datagram requests cross
-// this boundary. It returns the actual dispatcher coroutine, without a frame.
-inline net::awaitable<common::RelayResult> DispatchAuthenticatedInbound(
-    routing::Dispatcher& dispatcher, net::io_context& io,
-    const routing::DispatchPolicy& policy, routing::DispatchRequest request,
-    common::Context& ctx, app::StatsShard& stats,
-    const infra::TimeoutsConfig& timeouts) {
-    return dispatcher.Dispatch(io, policy, std::move(request), ctx, stats, timeouts);
-}
-}  // namespace app

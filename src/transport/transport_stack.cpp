@@ -7,7 +7,7 @@
 #include "common/session.hpp"
 #include "infra/log.hpp"
 #include "infra/runtime_config_types.hpp"
-#include "transport/http_headers.hpp"
+#include "common/http_headers.hpp"
 #include "transport/outbound_target_builder.hpp"
 #include "transport/tcp_stream.hpp"
 #include "transport/tls_stream.hpp"
@@ -214,11 +214,11 @@ net::awaitable<InboundTransportBuildResult> AcceptInboundSecurity(
                     reality_conn_state = VerifyRealityClientHello(
                         reader.TakeHello(), *ctx);
                 }
-                if (!reality_conn_state &&
-                    !pending.MovePrefixTo(fallback_wire, consumed)) {
-                    co_return tl::unexpected(common::ErrorCode::TLS_HANDSHAKE_FAILED);
+                if (reality_conn_state) {
+                    tcp->PrependReadMultiBuffer(std::move(pending));
+                } else {
+                    fallback_wire = std::move(pending);
                 }
-                tcp->PrependReadMultiBuffer(std::move(pending));
             } catch (...) {
                 co_return tl::unexpected(common::ErrorCode::TLS_HANDSHAKE_FAILED);
             }
@@ -298,7 +298,7 @@ net::awaitable<TransportBuildResult> ConnectOutboundSecurity(
 // else is served as HTTP/1 with the sniffed bytes as the start of the request.
 // `request_handshake_timeout` bounds each HTTP/2 XHTTP upload (zero: unbounded);
 // HTTP/1 requests use the connection's own handshake deadline.
-net::awaitable<TransportBuildResult> DoHttpServerHandshake(
+net::awaitable<InboundTransportBuildResult> DoHttpServerHandshake(
     XHttpSessionCoordinator& coordinator,
     std::unique_ptr<AsyncStream> stream,
     const HttpConfig* cfg,
@@ -348,35 +348,12 @@ net::awaitable<TransportBuildResult> DoHttpServerHandshake(
             initial,
             stream_handler);
     }
-    co_return co_await DoHttp1ServerHandshake(
+    auto http1 = co_await DoHttp1ServerHandshake(
         std::move(stream), *cfg, conn_id, transport_metadata, initial);
-}
-
-net::awaitable<TransportBuildResult> DoXHttp2PacketUpClientRequest(
-    std::unique_ptr<AsyncStream> stream,
-    HttpClientRequestView req,
-    std::string_view host,
-    bool tls,
-    std::span<const net::const_buffer> packet_payload,
-    uint64_t conn_id) {
-    auto upload = co_await DoHttp2ClientHandshake(
-        std::move(stream), req, host, tls, conn_id);
-    if (!upload) {
-        co_return tl::unexpected(upload.error());
+    if (!http1) {
+        co_return tl::unexpected(http1.error());
     }
-    auto body = std::move(*upload);
-    try {
-        co_await body->WriteBuffers(packet_payload);
-        co_await body->AsyncShutdownWrite();
-        // Wait for the response so the packet is acknowledged before reuse.
-        std::array<uint8_t, 1> scratch{};
-        (void)co_await body->AsyncRead(net::buffer(scratch));
-    } catch (...) {
-        body->CloseAbortive();
-        co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
-    }
-    body->Close();
-    co_return std::unique_ptr<AsyncStream>{};
+    co_return InboundTransportOutcome{std::move(*http1)};
 }
 
 void LogLayerFailure(uint64_t conn_id, std::string_view layer, common::ErrorCode error) {
@@ -405,7 +382,7 @@ net::awaitable<TransportBuildResult> BuildOutboundXHttpStreamOne(
     co_return co_await DoHttp2ClientHandshake(
         std::move(stream),
         req,
-        ResolveConfiguredHttpHost(req.host, req.headers, authority_fallback),
+        common::ResolveConfiguredHttpHost(req.host, req.headers, authority_fallback),
         s.IsTlsLike(),
         conn_id);
 }
@@ -458,8 +435,11 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
             LogLayerFailure(conn_id, "gRPC server handshake", grpc_result.error());
             co_return tl::unexpected(grpc_result.error());
         }
-        stream = std::move(*grpc_result);
-        if (!stream) co_return InboundTransportMultiplexed{};
+        auto* ready_stream = std::get_if<std::unique_ptr<AsyncStream>>(&*grpc_result);
+        if (!ready_stream) {
+            co_return std::move(*grpc_result);
+        }
+        stream = std::move(*ready_stream);
     }
 
     // 3. HTTP / h2 层（服务端）
@@ -477,8 +457,11 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
             LogLayerFailure(conn_id, "HTTP server handshake", http_result.error());
             co_return tl::unexpected(http_result.error());
         }
-        stream = std::move(*http_result);
-        if (!stream) co_return InboundTransportMultiplexed{};
+        auto* ready_stream = std::get_if<std::unique_ptr<AsyncStream>>(&*http_result);
+        if (!ready_stream) {
+            co_return std::move(*http_result);
+        }
+        stream = std::move(*ready_stream);
     }
 
     // 4. XHTTP 层（服务端：H2 stream-one 或 H1 packet-up）
@@ -494,8 +477,11 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
             LogLayerFailure(conn_id, "XHTTP server handshake", xhttp_result.error());
             co_return tl::unexpected(xhttp_result.error());
         }
-        stream = std::move(*xhttp_result);
-        if (!stream) co_return InboundTransportMultiplexed{};
+        auto* ready_stream = std::get_if<std::unique_ptr<AsyncStream>>(&*xhttp_result);
+        if (!ready_stream) {
+            co_return std::move(*xhttp_result);
+        }
+        stream = std::move(*ready_stream);
     }
 
     // 5. WebSocket 层（服务端）
@@ -521,7 +507,6 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
         stream = std::move(*http_upgrade_result);
     }
 
-    if (!stream) co_return InboundTransportMultiplexed{};
     co_return std::move(stream);
 }
 
@@ -581,7 +566,7 @@ net::awaitable<TransportBuildResult> BuildOutboundTransport(
 
     // 3. HTTP / h2 层（客户端）
     if (s.IsHttp()) {
-        const std::string_view host = ResolveConfiguredHttpHost(
+        const std::string_view host = common::ResolveConfiguredHttpHost(
             s.http.host, &s.http.headers, authority_fallback);
         auto http_result = ShouldUseHttp2ForHttp(s)
             ? co_await DoHttp2ClientHandshake(
@@ -636,64 +621,128 @@ net::awaitable<TransportBuildResult> BuildOutboundTransport(
     co_return stream;
 }
 
+XHttpOutboundRequestSpec XHttpOutboundRequestSpec::FromStreamSettings(const StreamSettings& s) {
+    XHttpOutboundRequestSpec spec;
+    spec.security_mode = s.security_mode;
+    spec.use_http2 = ShouldUseHttp2ForXHttp(s);
+    spec.valid = s.IsXHttp() && !s.IsUnsupported();
+    spec.xhttp = s.xhttp;
+    if (s.IsReality()) {
+        spec.reality = s.reality;
+    }
+    return spec;
+}
+
+std::string_view XHttpOutboundRequestSpec::EffectiveSni(
+    std::string_view tls_server_name) const noexcept {
+    if (!tls_server_name.empty()) {
+        return tls_server_name;
+    }
+    if (IsReality() && !reality->server_name.empty()) {
+        return reality->server_name;
+    }
+    return {};
+}
+
+std::string_view XHttpOutboundRequestSpec::EffectiveAuthority(
+    std::string_view tls_server_name,
+    std::string_view host,
+    std::string_view configured_request_host,
+    const common::HttpHeaders* request_headers) const noexcept {
+    const std::string_view sni = EffectiveSni(tls_server_name);
+    std::string_view dial_host = host;
+    if (dial_host.empty()) {
+        dial_host = IsReality() && !reality->server_name.empty()
+            ? std::string_view(reality->server_name)
+            : sni;
+    }
+    return common::ResolveConfiguredHttpHost(
+        configured_request_host,
+        request_headers,
+        dial_host.empty() ? kDefaultHttpAuthority : dial_host);
+}
+
+net::awaitable<TransportBuildResult> ConnectOutboundXHttpSecurity(
+    std::unique_ptr<AsyncStream> raw,
+    const XHttpOutboundRequestSpec& spec,
+    SslContext* security_context,
+    std::string_view tls_server_name,
+    uint64_t trace_conn_id) {
+    if (!raw || !spec.valid) {
+        co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
+    }
+    if (!spec.IsTlsLike()) {
+        co_return std::move(raw);
+    }
+    if (!security_context) {
+        LOG_CONN_ERROR(trace_conn_id, "{} outbound security requires a Worker-owned client context",
+                  spec.IsReality() ? "REALITY" : "TLS");
+        co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
+    }
+    auto tcp = TakeOwnedTcpStream(raw);
+    if (!tcp) {
+        LOG_CONN_ERROR(trace_conn_id, "outbound TLS security requires a TCP base stream");
+        co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
+    }
+    const std::string_view sni = spec.EffectiveSni(tls_server_name);
+    auto tls = spec.IsReality()
+        ? co_await WrapRealityClient(std::move(tcp), *security_context, *spec.reality, sni)
+        : co_await WrapTlsClient(std::move(tcp), *security_context, sni);
+    if (!tls) {
+        LOG_CONN_DEBUG(trace_conn_id, "{} client handshake failed (sni={})",
+                      spec.IsReality() ? "REALITY" : "TLS",
+                      sni);
+        co_return tl::unexpected(common::ErrorCode::TLS_HANDSHAKE_FAILED);
+    }
+    const std::string_view alpn = tls->NegotiatedAlpn();
+    LOG_CONN_DEBUG(trace_conn_id, "{} client handshake completed (sni={} alpn={})",
+                  spec.IsReality() ? "REALITY" : "TLS",
+                  sni,
+                  alpn.empty() ? std::string_view("-") : alpn);
+    co_return std::unique_ptr<AsyncStream>(std::move(tls));
+}
+
 net::awaitable<TransportBuildResult> BuildOutboundXHttpClientRequest(
     std::unique_ptr<AsyncStream> raw,
-    const StreamSettings& s,
+    const XHttpOutboundRequestSpec& spec,
     SslContext* security_context,
     std::string_view tls_server_name,
     std::string_view host,
     std::string_view path,
     XHttpClientRequestKind kind,
-    std::span<const net::const_buffer> packet_payload,
+    std::span<const net::const_buffer> initial_payload,
     uint64_t trace_conn_id) {
-    if (!raw || !s.IsXHttp() || s.IsUnsupported()) {
+    if (!raw || !spec.valid || kind == XHttpClientRequestKind::PacketUp) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
 
-    const std::string_view sni = tls_server_name.empty()
-        ? ResolveOutboundTlsServerName(s, {})
-        : tls_server_name;
-    std::unique_ptr<AsyncStream> stream = std::move(raw);
-    if (s.IsTlsLike()) {
-        auto secured = co_await ConnectOutboundSecurity(
-            std::move(stream), s, security_context, sni, trace_conn_id);
-        if (!secured) {
-            co_return secured;
-        }
-        stream = std::move(*secured);
+    auto secured = co_await ConnectOutboundXHttpSecurity(
+        std::move(raw), spec, security_context, tls_server_name, trace_conn_id);
+    if (!secured) {
+        co_return secured;
     }
+    std::unique_ptr<AsyncStream> stream = std::move(*secured);
 
     XHttpRefererScratch referer_scratch;
     const HttpClientRequestView http = MakeXHttpClientRequestView(
-        s.xhttp,
+        spec.xhttp,
         path,
         kind == XHttpClientRequestKind::Downlink ? "GET" : "POST",
-        s.IsTlsLike(),
+        spec.IsTlsLike(),
         kind,
         referer_scratch);
+    const std::string_view authority = spec.EffectiveAuthority(
+        tls_server_name, host, http.host, http.headers);
 
-    std::string_view dial_host = host;
-    if (dial_host.empty()) {
-        dial_host = s.IsReality() && !s.reality.server_name.empty()
-            ? std::string_view(s.reality.server_name)
-            : sni;
-    }
-    const std::string_view authority = ResolveConfiguredHttpHost(
-        http.host, http.headers, dial_host.empty() ? kDefaultHttpAuthority : dial_host);
-
-    if (!ShouldUseHttp2ForXHttp(s)) {
+    if (!spec.use_http2) {
         co_return co_await DoXHttp1ClientRequest(
-            std::move(stream), http, authority, kind, packet_payload, trace_conn_id);
-    }
-    if (kind == XHttpClientRequestKind::PacketUp) {
-        co_return co_await DoXHttp2PacketUpClientRequest(
-            std::move(stream), http, authority, s.IsTlsLike(), packet_payload, trace_conn_id);
+            std::move(stream), http, authority, kind, initial_payload, trace_conn_id);
     }
     auto http2_result = co_await DoHttp2ClientHandshake(
-        std::move(stream), http, authority, s.IsTlsLike(), trace_conn_id);
-    if (http2_result && kind == XHttpClientRequestKind::StreamUp && !packet_payload.empty()) {
+        std::move(stream), http, authority, spec.IsTlsLike(), trace_conn_id);
+    if (http2_result && kind == XHttpClientRequestKind::StreamUp && !initial_payload.empty()) {
         try {
-            co_await (*http2_result)->WriteBuffers(packet_payload);
+            co_await (*http2_result)->WriteBuffers(initial_payload);
         } catch (...) {
             (*http2_result)->CloseAbortive();
             co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);

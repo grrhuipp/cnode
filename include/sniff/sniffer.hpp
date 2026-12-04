@@ -1,6 +1,8 @@
 #pragma once
 
+#include "common/aead.hpp"
 #include "common/target_address.hpp"
+#include <openssl/aes.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -69,14 +71,18 @@ struct QuicLongHeader {
 
 class QuicSniffer {
 public:
+    ~QuicSniffer() noexcept;
     SniffResult Sniff(std::span<const uint8_t> data);
 
 private:
+    void ClearState() noexcept;
+
     // Stage-local, demand-grown storage; holes are tracked independently of bytes.
     std::vector<uint8_t> crypto_;
     std::vector<uint8_t> coverage_;
     std::array<uint8_t, 20> dcid_{};
-    std::array<uint8_t, 16> hp_key_{};
+    AES_KEY hp_aes_key_{};
+    common::ScopedAeadCtx aead_ctx_{};
     std::array<uint8_t, 16> key_{};
     std::array<uint8_t, 12> iv_{};
     size_t contiguous_ = 0;
@@ -85,6 +91,7 @@ private:
     uint64_t largest_pn_ = 0;
     uint32_t version_ = 0;
     uint8_t dcid_size_ = 0;
+    bool aead_ready_ = false;
     bool stopped_ = false;
 };
 

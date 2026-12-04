@@ -309,8 +309,31 @@ public:
         std::string_view tag;
     };
 
+    struct PreparedTagUsers {
+        using Payload = std::variant<
+            std::monostate,
+            std::shared_ptr<const VmessUserMap>,
+            std::shared_ptr<const VlessUserMap>,
+            std::shared_ptr<const TrojanUserMap>,
+            std::shared_ptr<const ShadowsocksUserList>,
+            std::shared_ptr<const AnyTlsUserMap>>;
+
+        UserProtocol protocol = UserProtocol::Vmess;
+        bool initialized = false;
+        Payload payload{};
+
+        [[nodiscard]] explicit operator bool() const noexcept { return initialized; }
+    };
+
     // Control-plane preparation is serialized and never changes a visible view.
     [[nodiscard]] static PublishedSnapshot CaptureSnapshot();
+    // CPU-bound per-tag credential index construction; independent of GlobalSnapshot().
+    [[nodiscard]] static PreparedTagUsers BuildTagUsers(const UserSet& users);
+    // O(1) directory splice onto GlobalSnapshot() while holding the mutation gate.
+    [[nodiscard]] static PublishedSnapshot StageTagUsers(
+        std::string_view tag,
+        const PreparedTagUsers& prepared,
+        std::optional<UserRemoval> removal = {});
     [[nodiscard]] static PublishedSnapshot PrepareUsers(
         std::span<const UserUpdate> updates, std::optional<UserRemoval> removal = {});
     [[nodiscard]] static PublishedSnapshot PrepareUsers(
@@ -341,16 +364,27 @@ public:
     [[nodiscard]] static std::shared_ptr<const VlessCredential>
     FindVlessUser(std::string_view tag,
                   const std::array<uint8_t, 16>& uuid_bytes);
+    [[nodiscard]] static const VlessCredential*
+    FindVlessUserBorrowed(std::string_view tag,
+                          const std::array<uint8_t, 16>& uuid_bytes) noexcept;
     [[nodiscard]] static std::shared_ptr<const TrojanCredential>
     FindTrojanUser(std::string_view tag, std::string_view password_hash);
+    [[nodiscard]] static const TrojanCredential*
+    FindTrojanUserBorrowed(std::string_view tag, std::string_view password_hash) noexcept;
     [[nodiscard]] static ShadowsocksUsersView ShadowsocksUsers(
         std::string_view tag, const WorkerView* pinned = nullptr);
     [[nodiscard]] static std::shared_ptr<const AnyTlsCredential>
     FindAnyTlsUser(std::string_view tag,
                    const std::array<uint8_t, 32>& password_hash);
+    [[nodiscard]] static const AnyTlsCredential*
+    FindAnyTlsUserBorrowed(std::string_view tag,
+                           const std::array<uint8_t, 32>& password_hash) noexcept;
     [[nodiscard]] static std::shared_ptr<const HysteriaCredential>
     FindHysteriaUser(std::string_view tag,
                      const std::array<uint8_t, 32>& credential_hash);
+    [[nodiscard]] static const HysteriaCredential*
+    FindHysteriaUserBorrowed(std::string_view tag,
+                             const std::array<uint8_t, 32>& credential_hash) noexcept;
 
     [[nodiscard]] static size_t TotalUsers();
 };

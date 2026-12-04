@@ -127,24 +127,21 @@ private:
     static constexpr uint8_t kIdleMask = 1u << 0;
     static constexpr uint8_t kWriteMask = 1u << 2;
     static constexpr uint8_t kPhaseMask = 1u << 3;
-    // 无截止期哨兵：Deadline() 饱和到 max 与"未设置"在 Earliest/OnTimeout 中本就等价，
-    // armed_deadline_ 只记录 < max 的已调度时刻。
+    // 无截止期哨兵：Deadline() 饱和到 max 与"未设置"在 Earliest/OnTimeout 中等价，
+    // 避免无限长截止期占用 timerfd 阻塞裸 io_context::run()。
     static constexpr TimePoint kNone = TimePoint::max();
 
     static TimePoint Deadline(std::chrono::seconds timeout) noexcept {
         const auto now = Clock::now();
         const auto remaining = TimePoint::max() - now;
-        if (timeout >= std::chrono::duration_cast<std::chrono::seconds>(remaining)) return TimePoint::max();
+        if (timeout >= std::chrono::duration_cast<std::chrono::seconds>(remaining)) {
+            return TimePoint::max();
+        }
         return now + std::chrono::duration_cast<Clock::duration>(timeout);
     }
     static TimePoint MakeDeadline(std::chrono::seconds timeout) noexcept {
         if (timeout <= std::chrono::seconds::zero()) return kNone;
         return Deadline(timeout);
-    }
-    static std::chrono::milliseconds DelayUntil(TimePoint deadline) noexcept {
-        const auto now = Clock::now();
-        if (deadline <= now) return std::chrono::milliseconds::zero();
-        return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
     }
     void CheckCanBegin(bool pending) const {
         if (stopped_) throw std::logic_error("connection timeouts stopped");
@@ -175,7 +172,7 @@ private:
         // activity moves its deadline forward.
         if (Valid() && armed_deadline_ <= first) return;
         armed_deadline_ = kNone;
-        if (!ScheduleAfter(DelayUntil(first))) {
+        if (!ScheduleAt(first)) {
             Cancel();
             return;
         }

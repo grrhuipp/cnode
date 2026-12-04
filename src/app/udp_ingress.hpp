@@ -2,6 +2,7 @@
 
 #include "app/inbound_handler.hpp"
 #include "app/session_owner_directory.hpp"
+#include "udp_reclaimer.hpp"
 #include "udp_session_relay.hpp"
 #include "common/allocator.hpp"
 #include "common/multi_buffer.hpp"
@@ -214,15 +215,6 @@ private:
     size_t payload_capacity_ = 0;
 };
 
-// Embedded in a stable association or remote-route row.
-struct UdpReclaimHook {
-    using TimePoint = std::chrono::steady_clock::time_point;
-    using Reclaim = void (*)(UdpReclaimHook&, TimePoint) noexcept;
-    TimePoint deadline{};
-    std::size_t heap_index = 0;
-    Reclaim reclaim = nullptr;
-};
-
 struct UdpAssociationHook final : UdpReclaimHook {
     UdpIngress* owner = nullptr;
     UdpSocketState* socket = nullptr;
@@ -241,51 +233,6 @@ struct UdpRemoteRoute final : UdpReclaimHook {
     const ClientSessionKey* client_key = nullptr;
     // Keep the identity in the map key alive until the cache entry retires.
     std::shared_ptr<const PreparedInboundSettings> configuration;
-};
-
-// Idle expiry of a row last active at `last_active`; max() when disabled.
-[[nodiscard]] UdpAssociationHook::TimePoint UdpAssociationExpiry(
-    UdpAssociationHook::TimePoint last_active, std::chrono::seconds idle_timeout) noexcept;
-
-// Worker-local min-heap over association and remote-route rows. One event
-// sleeps until the nearest deadline and reclaims a bounded batch per wake.
-class UdpAssociationReclaimer final : private transport::TimeoutEvent {
-public:
-    using FailureCallback = void (*)(void*, std::exception_ptr);
-    using TimePoint = UdpReclaimHook::TimePoint;
-
-    UdpAssociationReclaimer(transport::TimeoutScheduler& scheduler,
-                            void* failure_context,
-                            FailureCallback on_failure) noexcept;
-    ~UdpAssociationReclaimer() noexcept;
-    UdpAssociationReclaimer(const UdpAssociationReclaimer&) = delete;
-    UdpAssociationReclaimer& operator=(const UdpAssociationReclaimer&) = delete;
-
-    // The only allocating step: call before inserting a row so Register
-    // cannot fail once the row exists.
-    void ReserveRow();
-    void Register(UdpReclaimHook& hook, TimePoint deadline, UdpReclaimHook::Reclaim reclaim) noexcept;
-    // Moves a registered row to a new deadline; unregistered hooks are ignored.
-    void Rearm(UdpReclaimHook& hook, TimePoint deadline) noexcept;
-    void Unregister(UdpReclaimHook& hook) noexcept;
-    void Stop() noexcept;
-
-private:
-    void OnTimeout() noexcept override;
-    void Schedule() noexcept;
-    void Place(std::size_t index, UdpReclaimHook* hook) noexcept;
-    void SiftUp(std::size_t index) noexcept;
-    void SiftDown(std::size_t index) noexcept;
-    void Repair(std::size_t index) noexcept;
-
-    transport::TimeoutScheduler& scheduler_;
-    void* failure_context_ = nullptr;
-    FailureCallback on_failure_ = nullptr;
-    std::vector<UdpReclaimHook*> heap_;
-    TimePoint armed_deadline_{};
-    bool stopped_ = false;
-    bool failed_ = false;
-    bool running_batch_ = false;
 };
 
 struct UdpHandoffRecord;
@@ -397,6 +344,7 @@ public:
     UdpIngress& operator=(const UdpIngress&) = delete;
 
     [[nodiscard]] ResourceStats GetResourceStats() const noexcept;
+    [[nodiscard]] UdpAssociationReclaimer& Reclaimer() noexcept { return reclaimer_; }
 
     // Keep Worker-local sockets stable while replacing cold-path protocol state.
     [[nodiscard]] bool ReplaceHandler(
@@ -433,7 +381,8 @@ public:
     // A session's reply waits here for the socket's queue instead of being
     // lost: the wait holds back its outbound, whose kernel buffer absorbs
     // the burst. False once the session is cancelled or closed.
-    [[nodiscard]] net::awaitable<bool> AwaitReplyRoom(SocketState& socket, ClientSession& session);
+    [[nodiscard]] net::awaitable<bool> AwaitReplyRoom(
+        SocketState& socket, ClientSession& session, size_t needed_bytes);
     [[nodiscard]] bool SendReply(const SocketStatePtr& socket, udp::endpoint endpoint,
                                  common::MultiBuffer payload, uint32_t worker_id);
 
@@ -462,7 +411,7 @@ public:
     void CloseSocket(SocketState& socket) noexcept;
 
 private:
-    friend class UdpSessionRelay;
+    static void WakeEligibleReplyWaiters(SocketState& queue) noexcept;
     void ReclaimAssociation(UdpAssociationHook& hook,
                             std::chrono::steady_clock::time_point now) noexcept;
     void RetireNativeJob(ClientSession& session) noexcept;
@@ -547,6 +496,14 @@ struct UdpIngress::UdpClientSession {
     UdpAssociationHook reclaim_hook;
 };
 
+struct UdpReplyWaiterNode {
+    UdpIngress::ClientSession* session = nullptr;
+    size_t needed_bytes = 0;
+    UdpReplyWaiterNode* prev = nullptr;
+    UdpReplyWaiterNode* next = nullptr;
+    bool woken = false;
+};
+
 struct UdpSocketState final : std::enable_shared_from_this<UdpSocketState> {
     struct QueuedReply {
         udp::endpoint endpoint;
@@ -569,15 +526,24 @@ struct UdpSocketState final : std::enable_shared_from_this<UdpSocketState> {
     uint64_t active_id = 0;
     size_t active_payload_size = 0;
     bool sender_running = false;
-    // Sessions waiting for room in `pending`; woken whenever it shrinks.
-    std::vector<UdpIngress::ClientSession*> reply_waiters;
+    size_t session_count = 0;
+    size_t closed_session_count = 0;
+    uint64_t input_datagrams = 0;
+    uint64_t input_bytes = 0;
+    // Intrusive FIFO of coroutine frames waiting for room in `pending`.
+    UdpReplyWaiterNode* reply_waiters_head = nullptr;
+    UdpReplyWaiterNode* reply_waiters_tail = nullptr;
 };
 
 class UdpIngress::ClientSession final
     : public transport::MultiBufferReader,
-      public transport::MultiBufferWriter {
+      public transport::MultiBufferWriter,
+      public transport::LinkControl {
 public:
     common::CancellationSource& Cancellation() noexcept override;
+    void SetIdleTimeout(std::chrono::seconds timeout) override;
+    void Cancel() noexcept override { Close(); }
+    [[nodiscard]] std::optional<tcp::endpoint> LocalEndpoint() const override;
 
     ClientSession(net::io_context& io_context,
                   ReplyRoute reply,
@@ -599,7 +565,7 @@ public:
     [[nodiscard]] bool Push(
         const common::TargetAddress& target,
         common::MultiBuffer payload);
-    void Close() noexcept;
+    void Close() noexcept override;
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override;
     [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override;
@@ -636,12 +602,21 @@ private:
     void WakeReader() noexcept {
         common::TrySendNoexcept(reader_signal_);
     }
+    common::SignalChannel& EnsureReplyRoomSignal() {
+        if (!reply_room_signal_) {
+            reply_room_signal_.emplace(reader_signal_.get_executor(), 1);
+        }
+        return *reply_room_signal_;
+    }
+    void WakeReplyRoom() noexcept {
+        if (reply_room_signal_) common::TrySendNoexcept(*reply_room_signal_);
+    }
     void CloseWithError(common::ErrorCode error) noexcept;
 
     UdpResourceBudget::AssociationLease association_;
     UdpResourceBudget* budget_;
     common::SignalChannel reader_signal_;
-    common::SignalChannel reply_room_signal_;
+    std::optional<common::SignalChannel> reply_room_signal_;
     ReplyRoute reply_;
     udp::endpoint reply_endpoint_;
     common::RingDeque<QueuedInput> input_queue_;

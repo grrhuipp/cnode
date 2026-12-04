@@ -482,6 +482,7 @@ public:
                               header_xor) noexcept;
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override;
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override;
     [[nodiscard]] bool EnableRawRead() noexcept override;
     void RejectDeferredTicket() noexcept;
 
@@ -511,6 +512,7 @@ private:
     size_t encrypted_size_ = 0;
     bool raw_read_ = false;
     VlessEncryptionTicketRejection* unverified_ticket_ = nullptr;
+    std::exception_ptr failure_;
 };
 
 class VlessEncryptionWriter final : public transport::MultiBufferWriter {
@@ -601,9 +603,12 @@ struct VlessEncryptedIo {
 };
 
 struct VlessEncryptionClientTicketCache {
+    static constexpr uint16_t kMaxTicketUses = 255;
+
     VlessEncryptionPfsKey pfs_key;
     std::array<uint8_t, kVlessEncryptionTicketSize> ticket{};
     std::chrono::steady_clock::time_point expires_at{};
+    uint16_t remaining_uses = 0;
 
     [[nodiscard]] bool Valid(std::chrono::steady_clock::time_point now) const noexcept;
     void Store(const VlessEncryptionClientPfsOpenResult& open,
@@ -612,6 +617,7 @@ struct VlessEncryptionClientTicketCache {
         pfs_key = {};
         ticket = {};
         expires_at = {};
+        remaining_uses = 0;
     }
 };
 
@@ -656,7 +662,7 @@ private:
     struct Session {
         VlessEncryptionPfsKey pfs_key;
         std::optional<std::array<uint8_t, 16>> identity;
-        std::unordered_set<NfsKeyDigest, common::SecretKeyedHash, common::TimingSafeEqual>
+        std::unordered_set<NfsKeyDigest, common::ProcessSipHash, common::TimingSafeEqual>
             seen_nfs_keys;
     };
 

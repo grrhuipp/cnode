@@ -10,26 +10,6 @@ namespace app { struct AdmissionEnvironment; }
 namespace proxy {
 struct SsTcpSession;
 
-// Snapshot-bound user index hint: invalidated automatically whenever a hot
-// reload publishes a new ShadowsocksUserList snapshot pointer.
-struct SsMatchedUserHint {
-    const app::UserStore::ShadowsocksUserList* snapshot = nullptr;
-    size_t index = 0;
-
-    [[nodiscard]] size_t IndexFor(
-        const app::UserStore::ShadowsocksUsersView& users) const noexcept {
-        return users.users.get() == snapshot && index < users.size()
-            ? index
-            : users.size();
-    }
-
-    void Record(const app::UserStore::ShadowsocksUsersView& users,
-                size_t matched_index) noexcept {
-        snapshot = users.users.get();
-        index = matched_index;
-    }
-};
-
 class SsInboundHandler final : public ::proxy::Inbound {
 public:
     SsInboundHandler(const ::app::AdmissionEnvironment& environment,
@@ -65,6 +45,7 @@ public:
 
 private:
     ::proxy::SsCipherInfo cipher_info_;
+    SsMatchedUserHint matched_user_;
 };
 
 

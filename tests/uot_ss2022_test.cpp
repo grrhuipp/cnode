@@ -733,9 +733,7 @@ TEST(UotSs2022, NonConnectIpPacketDecodesFromPendingWithUnusedDomainRequestAndRe
     const std::array<uint8_t, 12> wire{0, 192, 0, 2, 7, 0x14, 0xe9, 0, 3, 'u', 'd', 'p'};
     for (const bool prepared_constructor : {false, true}) {
         SCOPED_TRACE(prepared_constructor);
-#ifdef CNODE_TEST_BUFFER_STATS
         const auto live_before = common::test_buffers_live;
-#endif
         {
             common::MultiBuffer pending;
             ASSERT_TRUE(pending.AppendSpan(wire));
@@ -760,9 +758,7 @@ TEST(UotSs2022, NonConnectIpPacketDecodesFromPendingWithUnusedDomainRequestAndRe
                 EXPECT_EQ(Flatten(packet), std::vector<uint8_t>({'u', 'd', 'p'}));
             }));
         }
-#ifdef CNODE_TEST_BUFFER_STATS
         EXPECT_EQ(common::test_buffers_live, live_before);
-#endif
     }
 }
 

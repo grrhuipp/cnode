@@ -422,6 +422,8 @@ public:
             child.error != common::ErrorCode::OK &&
             child.error != common::ErrorCode::CANCELLED &&
             child.error != common::ErrorCode::SOCKET_EOF;
+        parent_context_.traffic.bytes_up += flow->context.traffic.bytes_up;
+        parent_context_.traffic.bytes_down += flow->context.traffic.bytes_down;
         RecordResult(child);
         FinishFlow(flow);
         if (end_link) {
@@ -646,6 +648,9 @@ UdpRouteFlow::UdpRouteFlow(
     : owner(owner_value), key(key_value),
       read_signal_(io_context.get_executor(), 1) {
     context.InitSubstreamFrom(parent);
+    context.inbound.udp_association_id = parent.inbound.udp_association_id != 0
+        ? parent.inbound.udp_association_id
+        : parent.conn_id;
     context.content.network = common::Network::UDP;
     context.outbound.target = *key.target->target;
 }
@@ -759,6 +764,8 @@ net::awaitable<void> DispatchUdpFlows(
 
     auto state = std::make_shared<UdpAssociationState>(
         parent_link, parent_context, stats, io_context, request.udp_addressing);
+    auto shared_rate_buckets = AllocateSharedRelayRateBuckets(
+        parent_context.content.speed_limit);
     common::ResidentTaskGroup children(io_context.get_executor());
     std::exception_ptr failure;
     common::MultiBuffer initial = std::move(request.first_payload).MoveToMultiBuffer();
@@ -771,6 +778,7 @@ net::awaitable<void> DispatchUdpFlows(
         const infra::TimeoutsConfig* timeouts,
         uint32_t pressure_idle_timeout,
         std::shared_ptr<UdpAssociationState> state,
+        std::shared_ptr<SharedRelayRateBuckets> rate_buckets,
         std::shared_ptr<UdpRouteFlow> flow) -> net::awaitable<void> {
         common::RelayResult child_result;
         common::ErrorCode child_cancellation = common::ErrorCode::OK;
@@ -780,7 +788,8 @@ net::awaitable<void> DispatchUdpFlows(
                 routing::DispatchRequest{transport::Link{flow.get(), flow.get()}},
                 flow->context, *stats, *timeouts,
                 pressure_idle_timeout,
-                child_result, child_cancellation);
+                child_result, child_cancellation,
+                rate_buckets.get());
         } catch (...) {
             const auto error = transport::ClassifyFailure(
                 std::current_exception(), common::ErrorCode::INTERNAL);
@@ -802,7 +811,7 @@ net::awaitable<void> DispatchUdpFlows(
         children.Spawn(
             run_flow(
                 &dispatcher, &io_context, &policy, &stats, &timeouts,
-                pressure_idle_timeout, state, flow),
+                pressure_idle_timeout, state, shared_rate_buckets, flow),
             &flow->Cancellation());
     };
 

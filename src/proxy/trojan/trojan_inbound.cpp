@@ -26,7 +26,9 @@ constexpr size_t kMaxTrojanHandshakeBytes =
     kRequestPrefixSize + common::kMaxEncodedAddressSize + 2;
 
 net::awaitable<tl::expected<TrojanRequest, common::ErrorCode>>
-ReadRawTrojanRequest(transport::AsyncStream& stream, common::Context& ctx) {
+ReadRawTrojanRequest(transport::BufferedStreamReader& reader,
+                     transport::AsyncStream& stream,
+                     common::Context& ctx) {
     std::array<uint8_t, kMaxTrojanHandshakeBytes> handshake_buf{};
     common::ScopedCleanse cleanse_handshake{handshake_buf};
     size_t total_read = 0;
@@ -38,7 +40,8 @@ ReadRawTrojanRequest(transport::AsyncStream& stream, common::Context& ctx) {
         if (total_read < required) {
             const auto progress = total_read == 0 ? proxy::HandshakeProgress::NotStarted
                                                   : proxy::HandshakeProgress::Started;
-            auto read = co_await proxy::ReadHandshakeExact(
+            auto read = co_await proxy::ReadBufferedHandshakeExact(
+                reader,
                 stream,
                 std::span<uint8_t>(handshake_buf.data() + total_read, required - total_read),
                 progress);
@@ -67,6 +70,7 @@ struct TrojanSession {
     TrojanSession(const TrojanSession&) = delete;
     TrojanSession(TrojanSession&&) = delete;
 
+    std::optional<transport::BufferedStreamReader> protocol_reader;
     std::optional<TrojanUdpStreamEndpoint> udp_endpoint;
 
     net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
@@ -74,38 +78,44 @@ struct TrojanSession {
                  app::InboundAuthentication authentication,
                  InboundContext& context) {
         auto& ctx = context.session;
-        auto parsed_request = co_await ReadRawTrojanRequest(stream, ctx);
+        protocol_reader.emplace(stream);
+        auto parsed_request = co_await ReadRawTrojanRequest(*protocol_reader, stream, ctx);
         if (!parsed_request) {
             co_return tl::unexpected(parsed_request.error());
         }
         auto& request = *parsed_request;
         common::ScopedCleanse cleanse_hash{request.password_hash};
-        const auto credential = co_await authentication.VerifyCredential({
+        const app::KeyedInboundCredential keyed{
             app::UserProtocol::Trojan,
-            {reinterpret_cast<const uint8_t*>(request.password_hash.data()), request.password_hash.size()}});
-        if (credential != common::ErrorCode::OK) co_return tl::unexpected(credential);
-        auto user_info = app::UserStore::FindTrojanUser(
+            {reinterpret_cast<const uint8_t*>(request.password_hash.data()), request.password_hash.size()}};
+        auto credential = authentication.TryVerifyCredentialSync(keyed);
+        if (!credential) credential.emplace(co_await authentication.VerifyCredential(keyed));
+        if (*credential != common::ErrorCode::OK) co_return tl::unexpected(*credential);
+        const auto* user_info = app::UserStore::FindTrojanUserBorrowed(
             ctx.inbound.tag, request.PasswordHashView());
         if (!user_info) {
             co_return tl::unexpected(co_await authentication.RejectCredential("no matching credential"));
         }
+        const common::UserProfile profile = user_info->profile;
         const common::Network network = request.command == TrojanCommand::UDP_ASSOCIATE
             ? common::Network::UDP : common::Network::TCP;
-        co_return std::move(authentication).Bind(user_info->profile,
+        co_return std::move(authentication).Bind(profile,
             app::InboundRequestTarget{network, std::move(request.target), std::move(request.forwarded)});
     }
 
     InboundPrepared Prepare(std::unique_ptr<transport::AsyncStream>& stream,
                             InboundContext& context) {
         if (context.session.content.network == common::Network::UDP) {
-            udp_endpoint.emplace(*stream);
+            udp_endpoint.emplace(*stream, *protocol_reader);
             // Every Trojan UDP packet names its destination.
             routing::DispatchRequest request{
                 std::move(stream), transport::Link{&*udp_endpoint, &*udp_endpoint}};
             request.udp_addressing = routing::UdpAddressing::PerPacket;
             return request;
         }
-        return routing::DispatchRequest{std::move(stream)};
+        return routing::DispatchRequest{
+            std::move(stream),
+            common::InitialPayload(protocol_reader->TakePendingBuffer())};
     }
 };
 }  // namespace

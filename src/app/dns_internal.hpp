@@ -85,6 +85,7 @@ public:
             return std::nullopt;
         }
 
+        order_.splice(order_.begin(), order_, node);
         DnsCacheEntry& entry = node->entry;
         DnsResult result;
         if (const auto* reason = std::get_if<std::string>(&entry.answer)) {
@@ -111,11 +112,13 @@ public:
         // cached. Any expired-negative metadata stays for a later "recovered".
         if (!result.Ok() && result.ttl == 0) return;
         const auto existing = entries_.find(domain);
+        const auto now = std::chrono::steady_clock::now();
         // 零 TTL 地址只供本次查询使用，不受本地 TTL 下限延长，也不保留载荷。
         if (result.Ok() && result.ttl == 0) {
             if (existing != entries_.end()) {
                 const auto node = existing->second;
-                if (std::holds_alternative<std::vector<net::ip::address>>(node->entry.answer)) {
+                if (now < node->entry.expire_time &&
+                    std::holds_alternative<std::vector<net::ip::address>>(node->entry.answer)) {
                     ++positive_invalidations_;
                 }
                 Report(*node, "recovered");
@@ -126,7 +129,6 @@ public:
             return;
         }
 
-        common::CheckTestAllocationFault();
         DnsCacheEntry prepared;
         if (result.Ok()) {
             auto& addresses = prepared.answer.emplace<std::vector<net::ip::address>>();
@@ -136,11 +138,11 @@ public:
                 result.error_msg.data(), result.error_msg.size());
         }
         const uint32_t ttl = result.ttl == 0 ? 0 : std::clamp(result.ttl, min_ttl_, max_ttl_);
-        prepared.expire_time = std::chrono::steady_clock::now() + std::chrono::seconds(ttl);
+        prepared.expire_time = now + std::chrono::seconds(ttl);
 
         if (existing != entries_.end()) {
             const auto node = existing->second;
-            if (!result.Ok() &&
+            if (!result.Ok() && now < node->entry.expire_time &&
                 std::holds_alternative<std::vector<net::ip::address>>(node->entry.answer)) {
                 ++positive_invalidations_;
             }
@@ -228,7 +230,7 @@ private:
         }
     }
 
-    // New and replaced entries move to the front. Read hits do not reorder.
+    // LRU order: hits and updates splice to the front; eviction drops back().
     NodeList order_;
     std::unordered_map<std::string_view, NodeList::iterator> entries_;
     size_t capacity_;
@@ -432,7 +434,6 @@ private:
         auto owner = shared_from_this();
         if (const auto refusal = Refusal(timeout)) co_return Reply{{}, refusal};
         ActiveExchange active(*this);
-        common::CheckTestAllocationFault();
         InFlight<udp::socket> exchange(*this, datagrams_);
         udp::socket& socket = exchange.socket;
         IoErrorCode error;
@@ -478,7 +479,6 @@ private:
         auto owner = shared_from_this();
         if (const auto refusal = Refusal(timeout)) co_return Reply{{}, refusal};
         ActiveExchange active(*this);
-        common::CheckTestAllocationFault();
         InFlight<tcp::socket> exchange(*this, streams_);
         tcp::socket& socket = exchange.socket;
         if (!scheduler_.ScheduleAfter(timeout, exchange)) {
@@ -566,14 +566,16 @@ private:
 class InflightResolves {
     struct Pending {
         Pending(net::io_context& io_context, std::string_view name)
-            : domain(name), completion(io_context) {}
+            : domain(name),
+              completion(io_context, net::steady_timer::time_point::max()) {}
 
         std::string domain;
-        common::SignalChannel completion;
+        net::steady_timer completion;
         std::optional<DnsResult> result;
         std::exception_ptr failure;
         common::CancellationSource cancellation;
         size_t waiters = 0;
+        bool completed = false;
     };
     using PendingPtr = std::shared_ptr<Pending>;
     using Table = std::unordered_map<std::string_view, PendingPtr>;
@@ -619,7 +621,8 @@ class InflightResolves {
         }
         Remove(*pending);
         --active_;
-        pending->completion.close();
+        pending->completed = true;
+        pending->completion.cancel();
     }
 
 public:
@@ -634,12 +637,8 @@ public:
         for (const auto& [domain, pending] : table_) {
             pending->result.emplace();
             pending->result->error = common::ErrorCode::CANCELLED;
-            try { pending->completion.close(); }
-            catch (const std::exception& error) {
-                common::FailRuntime("dns-inflight-stop", error.what());
-            } catch (...) {
-                common::FailRuntime("dns-inflight-stop", "unknown completion failure");
-            }
+            pending->completed = true;
+            pending->completion.cancel();
         }
         tasks_.Cancel();
     }
@@ -678,8 +677,12 @@ public:
         }
         ++pending->waiters;
         Subscription subscription{*this, *pending};
-        if (!pending->result && !pending->failure) {
-            (void)co_await pending->completion.async_receive(net::as_tuple(net::use_awaitable));
+        while (!pending->completed && !pending->result && !pending->failure &&
+               (co_await net::this_coro::cancellation_state).cancelled() ==
+                   net::cancellation_type::none) {
+            IoErrorCode ignored;
+            co_await pending->completion.async_wait(
+                net::redirect_error(net::use_awaitable, ignored));
         }
         const auto cancellation = co_await net::this_coro::cancellation_state;
         if (cancellation.cancelled() == net::cancellation_type::none) {

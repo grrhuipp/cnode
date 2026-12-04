@@ -216,3 +216,25 @@ TEST(MuxCodec, RejectsUnknownOptionBitsAcrossLayouts) {
         EXPECT_EQ(decoded->frame_size, 0u);
     }
 }
+
+TEST(MuxCodec, EncodesAndDecodesXudpGlobalIdAcrossSplits) {
+    std::array<uint8_t, common::kMaxFrameHeaderBytes> header{};
+    const std::array<uint8_t, 8> gid{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+    const common::TargetAddress target("198.51.100.7", 5353);
+    const size_t count = common::EncodeNewHeaderTo(
+        header, 3, common::NetworkType::UDP, target, 4, true, {}, &gid);
+    ASSERT_NE(count, 0u);
+    std::vector<uint8_t> wire(header.begin(), header.begin() + count);
+    wire.insert(wire.end(), {0xde, 0xad, 0xbe, 0xef});
+    for (size_t split = 0; split <= wire.size(); ++split) {
+        const auto decoded = Decode(wire, split);
+        ASSERT_TRUE(decoded);
+        EXPECT_EQ(decoded->frame_size, wire.size());
+        EXPECT_EQ(decoded->target.host, target.host);
+        EXPECT_EQ(decoded->target.port, target.port);
+        EXPECT_EQ(decoded->global_id, gid);
+        EXPECT_EQ(decoded->data_len, 4u);
+    }
+    EXPECT_EQ(common::EncodeNewHeaderTo(
+        header, 3, common::NetworkType::TCP, target, 0, false, {}, &gid), 0u);
+}

@@ -9,6 +9,7 @@
 #include "common/constants.hpp"
 #include <openssl/aead.h>
 #include <openssl/aes.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
@@ -349,17 +350,6 @@ bool HkdfExpandLabel(std::span<const uint8_t> secret,
     return true;
 }
 
-bool AesEcbEncrypt(std::span<const uint8_t, 16> key,
-                   std::span<const uint8_t, 16> in,
-                   std::span<uint8_t, 16> out) noexcept {
-    AES_KEY aes_key{};
-    if (AES_set_encrypt_key(key.data(), 128, &aes_key) != 0) {
-        return false;
-    }
-    AES_encrypt(in.data(), out.data(), &aes_key);
-    return true;
-}
-
 constexpr size_t kMaxCrypto = 64 * 1024;
 constexpr size_t kMaxInputs = 64;
 
@@ -652,13 +642,26 @@ SniffResult SniffBittorrent(std::span<const uint8_t> data) {
     return result;
 }
 
+QuicSniffer::~QuicSniffer() noexcept {
+    ClearState();
+}
+
+void QuicSniffer::ClearState() noexcept {
+    stopped_ = true;
+    crypto_.clear();
+    crypto_.shrink_to_fit();
+    coverage_.clear();
+    coverage_.shrink_to_fit();
+    aead_ctx_.Reset();
+    aead_ready_ = false;
+    OPENSSL_cleanse(&hp_aes_key_, sizeof(hp_aes_key_));
+    OPENSSL_cleanse(key_.data(), key_.size());
+    OPENSSL_cleanse(iv_.data(), iv_.size());
+}
+
 SniffResult QuicSniffer::Sniff(std::span<const uint8_t> data) {
     auto release_state = [&]() noexcept {
-        stopped_ = true;
-        crypto_.clear();
-        crypto_.shrink_to_fit();
-        coverage_.clear();
-        coverage_.shrink_to_fit();
+        ClearState();
     };
     auto fail = [&]() {
         release_state();
@@ -676,8 +679,6 @@ SniffResult QuicSniffer::Sniff(std::span<const uint8_t> data) {
 
     // Released on return: no plaintext is held while waiting for the next datagram.
     std::array<uint8_t, 1536> stack_decrypted;
-    common::ScopedAeadCtx aead_ctx;
-    bool aead_ready = false;
     std::vector<uint8_t> heap_decrypted;
     std::span<const uint8_t> decrypted;
     size_t offset = 0;
@@ -742,16 +743,23 @@ SniffResult QuicSniffer::Sniff(std::span<const uint8_t> data) {
         if (version_ == 0) {
             std::array<uint8_t, 32> initial_secret{};
             std::array<uint8_t, 32> client_secret{};
-            if (!HkdfExtract(spec->salt, dcid, initial_secret) ||
-                !HkdfExpandLabel(initial_secret, "client in", client_secret) ||
-                !HkdfExpandLabel(client_secret, spec->hp_label, hp_key_) ||
-                !HkdfExpandLabel(client_secret, spec->key_label, key_) ||
-                !HkdfExpandLabel(client_secret, spec->iv_label, iv_)) return fail();
+            std::array<uint8_t, 16> hp_key{};
+            const bool derived =
+                HkdfExtract(spec->salt, dcid, initial_secret) &&
+                HkdfExpandLabel(initial_secret, "client in", client_secret) &&
+                HkdfExpandLabel(client_secret, spec->hp_label, hp_key) &&
+                HkdfExpandLabel(client_secret, spec->key_label, key_) &&
+                HkdfExpandLabel(client_secret, spec->iv_label, iv_) &&
+                AES_set_encrypt_key(hp_key.data(), 128, &hp_aes_key_) == 0;
+            OPENSSL_cleanse(initial_secret.data(), initial_secret.size());
+            OPENSSL_cleanse(client_secret.data(), client_secret.size());
+            OPENSSL_cleanse(hp_key.data(), hp_key.size());
+            if (!derived) return fail();
         }
 
         std::array<uint8_t, 16> mask{};
         const std::span<const uint8_t, 16> sample(remaining.data() + hdr_len + 4, 16);
-        if (!AesEcbEncrypt(hp_key_, sample, mask)) return fail();
+        AES_encrypt(sample.data(), mask.data(), &hp_aes_key_);
         const uint8_t first = static_cast<uint8_t>(remaining[0] ^ (mask[0] & 0x0f));
         if ((first & 0x0c) != 0) return fail();
         const size_t pn_len = (first & 3) + 1;
@@ -776,12 +784,18 @@ SniffResult QuicSniffer::Sniff(std::span<const uint8_t> data) {
         auto nonce = iv_;
         for (size_t i = 0; i < 8; ++i)
             nonce[nonce.size() - 1 - i] ^= static_cast<uint8_t>(packet_number >> (8 * i));
-        if (!AesGcmDecrypt(aead_ctx, aead_ready, key_, nonce, first,
+        if (!AesGcmDecrypt(aead_ctx_, aead_ready_, key_, nonce, first,
                 remaining.subspan(1, hdr_len - 1),
                 std::span<const uint8_t>(pn_bytes.data(), pn_len),
                 remaining.subspan(hdr_len + pn_len,
                                   static_cast<size_t>(packet_len) - pn_len),
-                stack_decrypted, heap_decrypted, decrypted)) return fail();
+                stack_decrypted, heap_decrypted, decrypted)) {
+            if (version_ == 0) {
+                aead_ctx_.Reset();
+                aead_ready_ = false;
+            }
+            return fail();
+        }
         if (version_ == 0) {
             version_ = version;
             dcid_size_ = dcid_len;

@@ -88,23 +88,43 @@ std::chrono::milliseconds TokenBucket::DelayFrom(int64_t now) const noexcept {
         delay, std::numeric_limits<int64_t>::max()))};
 }
 
+class SharedRelayRateBuckets {
+public:
+    explicit SharedRelayRateBuckets(uint64_t rate) noexcept : up(rate), down(rate) {}
+    TokenBucket up;
+    TokenBucket down;
+};
+
+std::shared_ptr<SharedRelayRateBuckets> AllocateSharedRelayRateBuckets(uint64_t speed_limit) {
+    if (speed_limit == 0) return nullptr;
+    return std::make_shared<SharedRelayRateBuckets>(speed_limit);
+}
+
 namespace {
 
 constexpr uint64_t kRelayStatsFlushBytes = 64 * 1024;
 
 struct RelayRateLimits {
-    TokenBucket up;
-    TokenBucket down;
+    std::optional<SharedRelayRateBuckets> owned_buckets;
+    SharedRelayRateBuckets* buckets = nullptr;
     transport::AsyncDelay up_wait;
     transport::AsyncDelay down_wait;
 
-    RelayRateLimits(net::io_context& io, uint64_t rate)
-        : up(rate), down(rate), up_wait(io), down_wait(io) {}
+    RelayRateLimits(net::io_context& io, uint64_t rate, SharedRelayRateBuckets* shared)
+        : up_wait(io), down_wait(io) {
+        if (shared) {
+            buckets = shared;
+        } else {
+            owned_buckets.emplace(rate);
+            buckets = &*owned_buckets;
+        }
+    }
 };
 
-std::unique_ptr<RelayRateLimits> AllocateRelayRateLimits(net::io_context& io, uint64_t rate) {
-    if (rate == 0) return nullptr;
-    return std::make_unique<RelayRateLimits>(io, rate);
+std::unique_ptr<RelayRateLimits> AllocateRelayRateLimits(
+    net::io_context& io, uint64_t rate, SharedRelayRateBuckets* shared) {
+    if (!shared && rate == 0) return nullptr;
+    return std::make_unique<RelayRateLimits>(io, rate, shared);
 }
 
 void CancelRelayRateWaits(RelayRateLimits& limits) noexcept {
@@ -114,7 +134,7 @@ void CancelRelayRateWaits(RelayRateLimits& limits) noexcept {
 
 [[nodiscard]] std::chrono::milliseconds ReserveRelayBytes(
     RelayRateLimits& limits, bool upload, size_t bytes) noexcept {
-    return (upload ? limits.up : limits.down).Consume(bytes);
+    return (upload ? limits.buckets->up : limits.buckets->down).Consume(bytes);
 }
 
 [[nodiscard]] net::awaitable<void> WaitRelayRate(
@@ -330,7 +350,8 @@ net::awaitable<common::RelayResult> DoRelayLink(
 
     using namespace net::experimental::awaitable_operators;
     RelayState state(io_context);
-    const auto limits = AllocateRelayRateLimits(io_context, config.speed_limit);
+    const auto limits = AllocateRelayRateLimits(
+        io_context, config.speed_limit, config.shared_rate_buckets);
     ctx.traffic.bytes_up = ctx.traffic.bytes_down = 0;
     const auto parent_cancellation = co_await net::this_coro::cancellation_state;
 

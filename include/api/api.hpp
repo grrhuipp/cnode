@@ -25,6 +25,7 @@ namespace api {
 // ============================================================================
 struct Config {
     std::string Name;
+    std::string Type = std::string(common::kV2Board);
     std::string APIHost;
     std::string Key;
     std::chrono::seconds RequestTimeout{common::kPanelRequestTimeout};
@@ -158,6 +159,13 @@ public:
     ReportUserTraffic(const std::vector<api::UserTraffic>& data) = 0;
 
 };
+
+using PanelClientFactory = std::unique_ptr<API> (*)(
+    net::io_context& io_context,
+    Config config,
+    transport::DnsResolver& dns_service);
+
+void RegisterPanelClient(std::string_view type, PanelClientFactory factory);
 
 [[nodiscard]] std::unique_ptr<API> CreatePanelClient(
     net::io_context& io_context,

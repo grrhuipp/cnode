@@ -68,71 +68,40 @@ enum Flag : uint8_t {
     kWriteBlockedHint       = 1u << 5,
 };
 
-struct TcpStream::Impl {
-    static constexpr uint8_t kReadDrainBudget = 16;
+TcpStream::Impl::Impl(tcp::socket sock, TcpStream& owner)
+    : socket(std::move(sock))
+    , owner(owner)
+    , timeouts(SocketIoContext(this->socket), *this) {}
 
-    explicit Impl(tcp::socket sock, TcpStream& owner)
-        : socket(std::move(sock))
-        , owner(owner)
-        , timeouts(SocketIoContext(this->socket), *this) {}
+void TcpStream::Impl::OnTimeout(common::ErrorCode reason) noexcept {
+    // A deadline is terminal, not a graceful EOF. Select reset before
+    // notifying subscribers: a subscriber can close the socket reentrantly,
+    // and a normal close would leave queued writes draining without a bound.
+    SetFlag(kAbortiveClose);
+    if (reason != common::ErrorCode::CANCELLED) owner.Cancellation().Stop(reason);
+    owner.Cancel();
+    owner.Close();
+}
 
-    void OnTimeout(common::ErrorCode reason) noexcept {
-        // A deadline is terminal, not a graceful EOF. Select reset before
-        // notifying subscribers: a subscriber can close the socket reentrantly,
-        // and a normal close would leave queued writes draining without a bound.
-        SetFlag(kAbortiveClose);
-        if (reason != common::ErrorCode::CANCELLED) owner.Cancellation().Stop(reason);
-        owner.Cancel();
-        owner.Close();
-    }
+void TcpStream::Impl::MarkCancelled() noexcept {
+    ++cancellation_epoch_;
+    read_drain_budget = 0;
+}
 
-    void MarkCancelled() noexcept {
-        ++cancellation_epoch_;
-        read_drain_budget = 0;
-    }
-
-    tcp::socket::executor_type GetExecutor() noexcept {
-        return socket.get_executor();
-    }
-
-    net::awaitable<IoErrorCode> Wait(
-        tcp::socket::wait_type type, net::cancellation_slot cancellation) {
-        return WaitSocket(
-            socket, type, cancellation, cancellation_epoch_);
-    }
-
-    [[nodiscard]] bool HasFlag(Flag flag) const noexcept {
-        return (flags & static_cast<uint8_t>(flag)) != 0;
-    }
-
-    void SetFlag(Flag flag, bool enabled = true) noexcept {
-        if (enabled) {
-            flags |= static_cast<uint8_t>(flag);
-        } else {
-            flags &= static_cast<uint8_t>(~static_cast<uint8_t>(flag));
-        }
-    }
-
-    tcp::socket socket;
-    TcpStream& owner;
-    ConnectionTimeouts<Impl> timeouts;
-    common::MultiBuffer pending_data;
-    IoErrorCode pending_read_error;
-    IoErrorCode pending_write_error;
-    std::uint64_t cancellation_epoch_ = 0;
-    uint8_t read_drain_budget = 0;
-    uint8_t flags = 0;
-};
+net::awaitable<IoErrorCode> TcpStream::Impl::Wait(
+    tcp::socket::wait_type type, net::cancellation_slot cancellation) {
+    return WaitSocket(socket, type, cancellation, cancellation_epoch_);
+}
 
 // ============================================================================
 // TcpStream 实现
 // ============================================================================
 
 TcpStream::TcpStream(tcp::socket socket)
-    : impl_(std::make_unique<Impl>(std::move(socket), *this)) {
-    if (impl_->socket.is_open()) {
-        SetupConnectedSocket(impl_->socket);
-        impl_->socket.non_blocking(true);
+    : impl_(std::move(socket), *this) {
+    if (impl_.socket.is_open()) {
+        SetupConnectedSocket(impl_.socket);
+        impl_.socket.non_blocking(true);
     }
 }
 
@@ -142,13 +111,13 @@ TcpStream::~TcpStream() {
 }
 
 net::awaitable<std::size_t> TcpStream::AsyncRead(net::mutable_buffer buf) {
-    if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
-        impl_->read_drain_budget = 0;
+    if (!impl_.socket.is_open() || impl_.HasFlag(kReadShutdown)) {
+        impl_.read_drain_budget = 0;
         co_return 0;
     }
 
     // 先返回 pending 数据；Buffer 游标推进后，消费完立即归还。
-    if (!impl_->pending_data.empty()) {
+    if (!impl_.pending_data.empty()) {
         const size_t copy = ConsumePendingData(buf);
         TouchActivity();
         co_return copy;
@@ -179,49 +148,49 @@ net::awaitable<std::size_t> TcpStream::AsyncRead(net::mutable_buffer buf) {
 // pending_data remains ordered before unread socket bytes.
 // ============================================================================
 net::awaitable<common::MultiBuffer> TcpStream::ReadMultiBuffer() {
-    if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
-        impl_->read_drain_budget = 0;
+    if (!impl_.socket.is_open() || impl_.HasFlag(kReadShutdown)) {
+        impl_.read_drain_budget = 0;
         co_return common::MultiBuffer{};
     }
 
     // 先消费 pending_data；MultiBuffer move 即转移剩余 Buffer 所有权。
-    if (!impl_->pending_data.empty()) {
-        common::MultiBuffer pending = std::move(impl_->pending_data);
+    if (!impl_.pending_data.empty()) {
+        common::MultiBuffer pending = std::move(impl_.pending_data);
         TouchActivity();
         co_return pending;
     }
 
-    impl_->timeouts.CheckCanBeginRead();
+    impl_.timeouts.CheckCanBeginRead();
     const auto cancellation = co_await net::this_coro::cancellation_state;
     std::optional<WriteCompletion> completion;
-    std::optional<OperationTimeoutScope<decltype(impl_->timeouts), true>> timeout_scope;
+    std::optional<OperationTimeoutScope<decltype(impl_.timeouts), true>> timeout_scope;
 
     for (;;) {
         if ((completion ? completion->Cancelled() : Cancellation().Stopped()) ||
             cancellation.cancelled() != net::cancellation_type::none) {
-            impl_->read_drain_budget = 0;
+            impl_.read_drain_budget = 0;
             throw IoSystemError(io_error::operation_aborted);
         }
 
         bool fresh_wait = false;
-        if (impl_->read_drain_budget != 0) {
-            --impl_->read_drain_budget;
+        if (impl_.read_drain_budget != 0) {
+            --impl_.read_drain_budget;
         } else {
             if (!completion) completion.emplace(Cancellation());
-            if (!timeout_scope) timeout_scope.emplace(impl_->timeouts);
+            if (!timeout_scope) timeout_scope.emplace(impl_.timeouts);
             if (completion->Cancelled() ||
                 cancellation.cancelled() != net::cancellation_type::none) {
-                impl_->read_drain_budget = 0;
+                impl_.read_drain_budget = 0;
                 throw IoSystemError(io_error::operation_aborted);
             }
-            const IoErrorCode wait_ec = co_await impl_->Wait(
+            const IoErrorCode wait_ec = co_await impl_.Wait(
                 tcp::socket::wait_read, cancellation.slot());
             if (completion->Cancelled() && !wait_ec) {
-                impl_->read_drain_budget = 0;
+                impl_.read_drain_budget = 0;
                 throw IoSystemError(io_error::operation_aborted);
             }
             if (wait_ec) {
-                impl_->read_drain_budget = 0;
+                impl_.read_drain_budget = 0;
                 if (wait_ec == io_error::eof) {
                     co_return common::MultiBuffer{};
                 }
@@ -230,18 +199,18 @@ net::awaitable<common::MultiBuffer> TcpStream::ReadMultiBuffer() {
             fresh_wait = true;
         }
 
-        if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
-            impl_->read_drain_budget = 0;
+        if (!impl_.socket.is_open() || impl_.HasFlag(kReadShutdown)) {
+            impl_.read_drain_budget = 0;
             co_return common::MultiBuffer{};
         }
-        if (!impl_->pending_data.empty()) {
-            common::MultiBuffer pending = std::move(impl_->pending_data);
+        if (!impl_.pending_data.empty()) {
+            common::MultiBuffer pending = std::move(impl_.pending_data);
             TouchActivity();
             co_return pending;
         }
-        if (impl_->pending_read_error) {
-            impl_->read_drain_budget = 0;
-            throw IoSystemError(std::exchange(impl_->pending_read_error, {}));
+        if (impl_.pending_read_error) {
+            impl_.read_drain_budget = 0;
+            throw IoSystemError(std::exchange(impl_.pending_read_error, {}));
         }
 
         common::BufferGuard buffer{common::Buffer::New()};
@@ -250,29 +219,29 @@ net::awaitable<common::MultiBuffer> TcpStream::ReadMultiBuffer() {
         }
         const auto avail = buffer->Available();
         const auto received = ::recv(
-            impl_->socket.native_handle(),
+            impl_.socket.native_handle(),
             buffer->Tail().data(),
             avail,
             MSG_DONTWAIT);
         if (received > 0) {
             if (static_cast<size_t>(received) < avail) {
-                impl_->read_drain_budget = 0;
+                impl_.read_drain_budget = 0;
             } else if (fresh_wait) {
-                impl_->read_drain_budget = Impl::kReadDrainBudget - 1;
+                impl_.read_drain_budget = Impl::kReadDrainBudget - 1;
             }
             buffer->Produce(static_cast<uint32_t>(received));
             TouchActivity();
             co_return common::MultiBuffer{std::move(buffer)};
         }
         if (received == 0) {
-            impl_->read_drain_budget = 0;
+            impl_.read_drain_budget = 0;
             co_return common::MultiBuffer{};
         }
         if (errno == EINTR) {
-            if (fresh_wait) impl_->read_drain_budget = 1;
+            if (fresh_wait) impl_.read_drain_budget = 1;
             continue;
         }
-        impl_->read_drain_budget = 0;
+        impl_.read_drain_budget = 0;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             continue;
         }
@@ -319,33 +288,33 @@ bool TcpStream::DrainWriteAvailable(
 
 bool TcpStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
     if (!CanRead() || Cancellation().Stopped() ||
-        impl_->timeouts.Stopped() || impl_->timeouts.IsPending(true)) {
+        impl_.timeouts.Stopped() || impl_.timeouts.IsPending(true)) {
         return false;
     }
-    if (!impl_->pending_data.empty()) {
-        out = std::move(impl_->pending_data);
+    if (!impl_.pending_data.empty()) {
+        out = std::move(impl_.pending_data);
         TouchActivity();
         return true;
     }
-    if (impl_->pending_read_error || impl_->read_drain_budget == 0) {
+    if (impl_.pending_read_error || impl_.read_drain_budget == 0) {
         return false;
     }
     common::BufferGuard buffer{common::Buffer::New()};
     if (!buffer) {
         return false;
     }
-    --impl_->read_drain_budget;
+    --impl_.read_drain_budget;
     ssize_t received = 0;
     do {
         received = ::recv(
-            impl_->socket.native_handle(),
+            impl_.socket.native_handle(),
             buffer->Tail().data(),
             buffer->Available(),
             MSG_DONTWAIT);
     } while (received < 0 && errno == EINTR);
     if (received > 0) {
         if (static_cast<size_t>(received) < buffer->Available()) {
-            impl_->read_drain_budget = 0;
+            impl_.read_drain_budget = 0;
         }
         buffer->Produce(static_cast<uint32_t>(received));
         out = common::MultiBuffer{std::move(buffer)};
@@ -353,19 +322,19 @@ bool TcpStream::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
         return true;
     }
     if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        impl_->pending_read_error = IoErrorCode(errno, io_error::get_system_category());
+        impl_.pending_read_error = IoErrorCode(errno, io_error::get_system_category());
     }
-    impl_->read_drain_budget = 0;
+    impl_.read_drain_budget = 0;
     return false;
 }
 
 bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
-    impl_->SetFlag(kWriteBlockedHint, false);
+    impl_.SetFlag(kWriteBlockedHint, false);
     if (!CanWrite() || Cancellation().Stopped() ||
-        impl_->timeouts.Stopped() || impl_->timeouts.IsPending(false)) {
+        impl_.timeouts.Stopped() || impl_.timeouts.IsPending(false)) {
         return false;
     }
-    if (impl_->pending_write_error) {
+    if (impl_.pending_write_error) {
         return false;
     }
     const auto bytes = mb.FrontSpan();
@@ -375,14 +344,14 @@ bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
     }
     ssize_t sent = 0;
     do {
-        sent = ::send(impl_->socket.native_handle(), bytes.data(),
+        sent = ::send(impl_.socket.native_handle(), bytes.data(),
                       bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
     } while (sent < 0 && errno == EINTR);
     if (sent < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            impl_->SetFlag(kWriteBlockedHint, true);
+            impl_.SetFlag(kWriteBlockedHint, true);
         } else {
-            impl_->pending_write_error = IoErrorCode(errno, io_error::get_system_category());
+            impl_.pending_write_error = IoErrorCode(errno, io_error::get_system_category());
         }
         return false;
     }
@@ -396,19 +365,19 @@ bool TcpStream::TryWriteMultiBuffer(common::MultiBuffer& mb) noexcept {
         return true;
     }
     (void)mb.DropPrefixBytes(written);
-    impl_->SetFlag(kWriteBlockedHint, true);
+    impl_.SetFlag(kWriteBlockedHint, true);
     return false;
 }
 
 net::awaitable<void> TcpStream::WriteMultiBuffer(common::MultiBuffer mb) {
-    const bool blocked = impl_->HasFlag(kWriteBlockedHint);
-    impl_->SetFlag(kWriteBlockedHint, false);
+    const bool blocked = impl_.HasFlag(kWriteBlockedHint);
+    impl_.SetFlag(kWriteBlockedHint, false);
     return WriteBuffersFrom({}, 0, blocked, std::move(mb), true);
 }
 
 net::awaitable<void> TcpStream::WriteBuffers(
     std::span<const net::const_buffer> buffers) {
-    impl_->SetFlag(kWriteBlockedHint, false);
+    impl_.SetFlag(kWriteBlockedHint, false);
     return WriteBuffersFrom(buffers, 0, false);
 }
 
@@ -427,7 +396,7 @@ net::awaitable<void> TcpStream::WriteBuffersFrom(
     if (is_multi_buffer && owned.byte_size() == 0) {
         co_return;
     }
-    if (!impl_->socket.is_open() || impl_->HasFlag(kWriteShutdown)) {
+    if (!impl_.socket.is_open() || impl_.HasFlag(kWriteShutdown)) {
         throw IoSystemError(io_error::broken_pipe);
     }
     net::const_buffer single_owned;
@@ -440,7 +409,7 @@ net::awaitable<void> TcpStream::WriteBuffersFrom(
         while (!buffers.empty() && buffers.front().size() == 0) buffers = buffers.subspan(1);
         if (buffers.empty()) co_return;
     }
-    impl_->timeouts.CheckCanBeginWrite();
+    impl_.timeouts.CheckCanBeginWrite();
     const auto cancellation = co_await net::this_coro::cancellation_state;
     const bool deferred = IsWriteCancellationDeferred();
     if (blocked) {
@@ -451,14 +420,14 @@ net::awaitable<void> TcpStream::WriteBuffersFrom(
     }
 
     WriteCompletion completion(Cancellation());
-    OperationTimeoutScope<decltype(impl_->timeouts), false> timeout_scope{impl_->timeouts};
+    OperationTimeoutScope<decltype(impl_.timeouts), false> timeout_scope{impl_.timeouts};
     const auto slot = deferred ? net::cancellation_slot{} : cancellation.slot();
     const bool previous_throw = co_await net::this_coro::throw_if_cancelled();
     co_await net::this_coro::throw_if_cancelled(false);
     std::exception_ptr failure;
     try {
         for (;;) {
-            const auto ec = co_await impl_->Wait(tcp::socket::wait_write, slot);
+            const auto ec = co_await impl_.Wait(tcp::socket::wait_write, slot);
             if (ec) throw IoSystemError(ec);
             if (DrainWriteAvailable(
                     buffers, offset, completion.Cancelled(), deferred, cancellation.cancelled())) {
@@ -472,72 +441,87 @@ net::awaitable<void> TcpStream::WriteBuffersFrom(
 
 void TcpStream::ShutdownRead() {
     ReleasePendingData();
-    impl_->pending_read_error.clear();
-    impl_->read_drain_budget = 0;
-    if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
+    impl_.pending_read_error.clear();
+    impl_.read_drain_budget = 0;
+    if (!impl_.socket.is_open() || impl_.HasFlag(kReadShutdown)) {
         return;
     }
 
     IoErrorCode ec;
-    impl_->socket.shutdown(tcp::socket::shutdown_receive, ec);
-    impl_->SetFlag(kReadShutdown);
+    impl_.socket.shutdown(tcp::socket::shutdown_receive, ec);
+    impl_.SetFlag(kReadShutdown);
 }
 
 void TcpStream::ShutdownWrite() {
-    impl_->SetFlag(kWriteBlockedHint, false);
-    impl_->pending_write_error.clear();
-    if (!impl_->socket.is_open() || impl_->HasFlag(kWriteShutdown)) {
+    impl_.SetFlag(kWriteBlockedHint, false);
+    impl_.pending_write_error.clear();
+    if (!impl_.socket.is_open() || impl_.HasFlag(kWriteShutdown)) {
         return;
     }
 
     IoErrorCode ec;
-    impl_->socket.shutdown(tcp::socket::shutdown_send, ec);
-    impl_->SetFlag(kWriteShutdown);
+    impl_.socket.shutdown(tcp::socket::shutdown_send, ec);
+    impl_.SetFlag(kWriteShutdown);
 }
 
 void TcpStream::Close() {
     ReleasePendingData();
-    impl_->pending_read_error.clear();
-    impl_->pending_write_error.clear();
-    impl_->MarkCancelled();
-    impl_->timeouts.Stop();
+    impl_.pending_read_error.clear();
+    impl_.pending_write_error.clear();
+    impl_.MarkCancelled();
+    impl_.timeouts.Stop();
     NotifyClosed();
-    if (impl_->socket.is_open()) {
+    if (impl_.socket.is_open()) {
         IoErrorCode ec;
         // 仅错误路径使用 abortive close；正常关闭保持 FIN 语义，
         // 避免高并发下统一 RST 导致对端看到 connection reset。
-        if (impl_->HasFlag(kAbortiveClose)) {
+        if (impl_.HasFlag(kAbortiveClose)) {
             struct linger lg = {1, 0};
-            ::setsockopt(impl_->socket.native_handle(), SOL_SOCKET, SO_LINGER,
+            ::setsockopt(impl_.socket.native_handle(), SOL_SOCKET, SO_LINGER,
                          reinterpret_cast<const char*>(&lg), sizeof(lg));
         }
-        impl_->socket.shutdown(tcp::socket::shutdown_both, ec);
-        impl_->socket.close(ec);
+        impl_.socket.shutdown(tcp::socket::shutdown_both, ec);
+        impl_.socket.close(ec);
     }
-    impl_->SetFlag(kWriteBlockedHint, false);
-    impl_->SetFlag(kReadShutdown);
-    impl_->SetFlag(kWriteShutdown);
+    impl_.SetFlag(kWriteBlockedHint, false);
+    impl_.SetFlag(kReadShutdown);
+    impl_.SetFlag(kWriteShutdown);
 }
 
 void TcpStream::Cancel() noexcept {
-    impl_->SetFlag(kWriteBlockedHint, false);
-    impl_->MarkCancelled();
+    impl_.SetFlag(kWriteBlockedHint, false);
+    impl_.MarkCancelled();
     NotifyCancellation();
-    if (impl_->socket.is_open()) {
+    if (impl_.socket.is_open()) {
         IoErrorCode ec;
-        impl_->socket.cancel(ec);
+        impl_.socket.cancel(ec);
     }
 }
 
 int TcpStream::NativeHandle() const {
-    if (!impl_->socket.is_open()) {
+    if (!impl_.socket.is_open()) {
         return -1;
     }
-    return static_cast<int>(const_cast<tcp::socket&>(impl_->socket).native_handle());
+    return static_cast<int>(const_cast<tcp::socket&>(impl_.socket).native_handle());
 }
 
 bool TcpStream::IsOpen() const {
-    return impl_->socket.is_open();
+    return impl_.socket.is_open();
+}
+
+bool TcpStream::IsCleanForIdlePool() const noexcept {
+    if (!CanRead() || !CanWrite() || !impl_.pending_data.empty() ||
+        impl_.pending_read_error || impl_.pending_write_error) {
+        return false;
+    }
+    const int fd = NativeHandle();
+    if (fd < 0) return false;
+    uint8_t probe = 0;
+    ssize_t rc = 0;
+    do {
+        rc = ::recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+    } while (rc < 0 && errno == EINTR);
+    return rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
 // The complete receive whenever it needs no readiness wait; nullopt means the
@@ -546,8 +530,8 @@ std::optional<TcpStream::ReceiveResult> TcpStream::TryReceiveSome(
     net::mutable_buffer buffer,
     bool peek,
     net::cancellation_type coro_cancelled) {
-    if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
-        impl_->read_drain_budget = 0;
+    if (!impl_.socket.is_open() || impl_.HasFlag(kReadShutdown)) {
+        impl_.read_drain_budget = 0;
         return ReceiveResult{io_error::not_connected, 0};
     }
 
@@ -555,7 +539,7 @@ std::optional<TcpStream::ReceiveResult> TcpStream::TryReceiveSome(
         if (!peek) TouchActivity();
         return ReceiveResult{};
     }
-    impl_->timeouts.CheckCanBeginRead();
+    impl_.timeouts.CheckCanBeginRead();
     return ReceiveAvailable(
         buffer, peek,
         Cancellation().Stopped() || coro_cancelled != net::cancellation_type::none);
@@ -564,24 +548,24 @@ std::optional<TcpStream::ReceiveResult> TcpStream::TryReceiveSome(
 std::optional<TcpStream::ReceiveResult> TcpStream::ReceiveAvailable(
     net::mutable_buffer buffer, bool peek, bool aborted) noexcept {
     if (aborted) {
-        impl_->read_drain_budget = 0;
+        impl_.read_drain_budget = 0;
         return ReceiveResult{io_error::operation_aborted, 0};
     }
-    if (impl_->pending_read_error) {
-        impl_->read_drain_budget = 0;
-        return ReceiveResult{std::exchange(impl_->pending_read_error, {}), 0};
+    if (impl_.pending_read_error) {
+        impl_.read_drain_budget = 0;
+        return ReceiveResult{std::exchange(impl_.pending_read_error, {}), 0};
     }
     for (;;) {
-        const auto received = ::recv(impl_->socket.native_handle(), buffer.data(), buffer.size(),
+        const auto received = ::recv(impl_.socket.native_handle(), buffer.data(), buffer.size(),
                                     MSG_DONTWAIT | (peek ? MSG_PEEK : 0));
         if (received > 0) {
             if (peek || static_cast<size_t>(received) < buffer.size()) {
-                impl_->read_drain_budget = 0;
+                impl_.read_drain_budget = 0;
             }
             if (!peek) TouchActivity();
             return ReceiveResult{IoErrorCode{}, static_cast<size_t>(received)};
         }
-        impl_->read_drain_budget = 0;
+        impl_.read_drain_budget = 0;
         if (received == 0) return ReceiveResult{io_error::eof, 0};
         if (errno == EINTR) continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK)
@@ -597,11 +581,11 @@ net::awaitable<TcpStream::ReceiveResult> TcpStream::ReceiveSomeWhenReadable(
     bool peek) {
     const auto cancellation = co_await net::this_coro::cancellation_state;
     WriteCompletion completion(Cancellation());
-    OperationTimeoutScope<decltype(impl_->timeouts), true> timeout_scope{impl_->timeouts, true};
+    OperationTimeoutScope<decltype(impl_.timeouts), true> timeout_scope{impl_.timeouts, true};
     for (;;) {
         if (completion.Cancelled() || cancellation.cancelled() != net::cancellation_type::none)
             co_return ReceiveResult{io_error::operation_aborted, 0};
-        const auto ec = co_await impl_->Wait(tcp::socket::wait_read, cancellation.slot());
+        const auto ec = co_await impl_.Wait(tcp::socket::wait_read, cancellation.slot());
         if (ec) co_return ReceiveResult{ec, 0};
         if (const auto received = ReceiveAvailable(
                 buffer, peek,
@@ -691,7 +675,7 @@ net::awaitable<ProxyProtocolReadResult> TcpStream::ReadProxyProtocolHeader(
         }
         if (result.consumed < buf.size()) {
             ReleasePendingData();
-            if (!impl_->pending_data.AppendSpan(
+            if (!impl_.pending_data.AppendSpan(
                     std::span<const uint8_t>(buf).subspan(result.consumed))) {
                 throw std::bad_alloc();
             }
@@ -704,7 +688,7 @@ net::awaitable<ProxyProtocolReadResult> TcpStream::ReadProxyProtocolHeader(
 
 void TcpStream::PrependReadBytes(std::span<const uint8_t> data) {
     if (data.empty()) return;
-    if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
+    if (!impl_.socket.is_open() || impl_.HasFlag(kReadShutdown)) {
         throw IoSystemError(io_error::operation_aborted, "TCP read closed");
     }
     common::MultiBuffer prefix;
@@ -719,111 +703,111 @@ void TcpStream::PrependReadMultiBuffer(common::MultiBuffer&& mb) {
         mb.clear();
         return;
     }
-    if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
+    if (!impl_.socket.is_open() || impl_.HasFlag(kReadShutdown)) {
         mb.clear();
         throw IoSystemError(io_error::operation_aborted, "TCP read closed");
     }
     // MoveTo reserves before transferring; allocation failure preserves old data.
-    impl_->pending_data.MoveTo(mb);
-    impl_->pending_data = std::move(mb);
+    impl_.pending_data.MoveTo(mb);
+    impl_.pending_data = std::move(mb);
 }
 
 void TcpStream::SetAbortiveClose(bool enable) noexcept {
-    impl_->SetFlag(kAbortiveClose, enable);
+    impl_.SetFlag(kAbortiveClose, enable);
 }
 
 void TcpStream::SetWriteCancellationDeferred() noexcept {
-    impl_->SetFlag(kDeferWriteCancellation);
+    impl_.SetFlag(kDeferWriteCancellation);
 }
 
 bool TcpStream::IsWriteCancellationDeferred() const noexcept {
-    return impl_->HasFlag(kDeferWriteCancellation);
+    return impl_.HasFlag(kDeferWriteCancellation);
 }
 
 tcp::socket::executor_type TcpStream::GetExecutor() noexcept {
-    return impl_->GetExecutor();
+    return impl_.GetExecutor();
 }
 
 std::optional<IoErrorCode> TcpStream::ReadableWithoutWait() noexcept {
-    if (!impl_->socket.is_open() || impl_->HasFlag(kReadShutdown)) {
-        impl_->read_drain_budget = 0;
+    if (!impl_.socket.is_open() || impl_.HasFlag(kReadShutdown)) {
+        impl_.read_drain_budget = 0;
         return io_error::eof;
     }
-    if (impl_->pending_data.byte_size() != 0 || impl_->pending_read_error) {
+    if (impl_.pending_data.byte_size() != 0 || impl_.pending_read_error) {
         return IoErrorCode{};
     }
     return std::nullopt;
 }
 
 bool TcpStream::IsPending(bool is_read) const noexcept {
-    return impl_->timeouts.IsPending(is_read);
+    return impl_.timeouts.IsPending(is_read);
 }
 
 void TcpStream::BeginRead() {
-    impl_->timeouts.BeginRead();
+    impl_.timeouts.BeginRead();
 }
 
 void TcpStream::EndRead() noexcept {
-    impl_->timeouts.EndRead();
+    impl_.timeouts.EndRead();
 }
 
 net::awaitable<IoErrorCode> TcpStream::WaitSocketReadable(net::cancellation_slot cancellation) {
-    return impl_->Wait(tcp::socket::wait_read, cancellation);
+    return impl_.Wait(tcp::socket::wait_read, cancellation);
 }
 
 IoErrorCode TcpStream::FinishReadableWait(IoErrorCode ec, bool cancelled) noexcept {
     if (cancelled && !ec) ec = io_error::operation_aborted;
-    impl_->read_drain_budget = ec ? 0 : static_cast<uint8_t>(Impl::kReadDrainBudget - 1);
+    impl_.read_drain_budget = ec ? 0 : static_cast<uint8_t>(Impl::kReadDrainBudget - 1);
     return ec;
 }
 
 bool TcpStream::CanRead() const noexcept {
-    return impl_->socket.is_open() && !impl_->HasFlag(kReadShutdown);
+    return impl_.socket.is_open() && !impl_.HasFlag(kReadShutdown);
 }
 
 bool TcpStream::CanWrite() const noexcept {
-    return impl_->socket.is_open() && !impl_->HasFlag(kWriteShutdown);
+    return impl_.socket.is_open() && !impl_.HasFlag(kWriteShutdown);
 }
 
 bool TcpStream::TryConsumeReadableBudget() noexcept {
     if (!CanRead()) {
-        impl_->read_drain_budget = 0;
+        impl_.read_drain_budget = 0;
         return false;
     }
-    if (!impl_->pending_data.empty() || impl_->pending_read_error) {
+    if (!impl_.pending_data.empty() || impl_.pending_read_error) {
         return true;
     }
-    if (impl_->read_drain_budget != 0) {
-        --impl_->read_drain_budget;
+    if (impl_.read_drain_budget != 0) {
+        --impl_.read_drain_budget;
         return true;
     }
     return false;
 }
 
 void TcpStream::ResetReadableBudget() noexcept {
-    impl_->read_drain_budget = 0;
+    impl_.read_drain_budget = 0;
 }
 
 std::size_t TcpStream::ReadAvailable(
     net::mutable_buffer target, IoErrorCode& error) noexcept {
     error.clear();
     if (!CanRead()) {
-        impl_->read_drain_budget = 0;
+        impl_.read_drain_budget = 0;
         error = io_error::eof;
         return 0;
     }
     if (target.size() == 0) return 0;
     std::size_t n = ConsumePendingData(target);
     if (n == 0) {
-        if (impl_->pending_read_error) {
-            impl_->read_drain_budget = 0;
-            error = std::exchange(impl_->pending_read_error, {});
+        if (impl_.pending_read_error) {
+            impl_.read_drain_budget = 0;
+            error = std::exchange(impl_.pending_read_error, {});
             return 0;
         }
         ssize_t received = 0;
         do {
             received = ::recv(
-                impl_->socket.native_handle(),
+                impl_.socket.native_handle(),
                 target.data(),
                 target.size(),
                 MSG_DONTWAIT);
@@ -831,10 +815,10 @@ std::size_t TcpStream::ReadAvailable(
         if (received > 0) {
             n = static_cast<std::size_t>(received);
             if (n < target.size()) {
-                impl_->read_drain_budget = 0;
+                impl_.read_drain_budget = 0;
             }
         } else {
-            impl_->read_drain_budget = 0;
+            impl_.read_drain_budget = 0;
             error = received == 0
                 ? IoErrorCode(io_error::eof)
                 : IoErrorCode(errno, io_error::get_system_category());
@@ -853,15 +837,15 @@ std::size_t TcpStream::WriteAvailable(
         error = io_error::broken_pipe;
         return 0;
     }
-    if (impl_->pending_write_error) {
-        error = std::exchange(impl_->pending_write_error, {});
+    if (impl_.pending_write_error) {
+        error = std::exchange(impl_.pending_write_error, {});
         return 0;
     }
     ssize_t sent;
     if (buffers.size() == 1) {
         const auto buffer = buffers.front() + offset;
         if (buffer.size() == 0) return 0;
-        sent = ::send(impl_->socket.native_handle(), buffer.data(),
+        sent = ::send(impl_.socket.native_handle(), buffer.data(),
                       buffer.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
     } else {
         std::array<iovec, 16> vectors;
@@ -875,7 +859,7 @@ std::size_t TcpStream::WriteAvailable(
         msghdr message{};
         message.msg_iov = vectors.data();
         message.msg_iovlen = count;
-        sent = ::sendmsg(impl_->socket.native_handle(), &message,
+        sent = ::sendmsg(impl_.socket.native_handle(), &message,
                          MSG_DONTWAIT | MSG_NOSIGNAL);
     }
     if (sent < 0) {
@@ -891,11 +875,11 @@ std::size_t TcpStream::WriteAvailable(
 }
 
 std::optional<tcp::endpoint> TcpStream::LocalEndpoint() const {
-    if (!impl_->socket.is_open()) {
+    if (!impl_.socket.is_open()) {
         return std::nullopt;
     }
     IoErrorCode ec;
-    auto ep = impl_->socket.local_endpoint(ec);
+    auto ep = impl_.socket.local_endpoint(ec);
     if (ec) {
         return std::nullopt;
     }
@@ -903,11 +887,11 @@ std::optional<tcp::endpoint> TcpStream::LocalEndpoint() const {
 }
 
 tcp::endpoint TcpStream::RemoteEndpoint() const {
-    if (!impl_->socket.is_open()) {
+    if (!impl_.socket.is_open()) {
         return tcp::endpoint();
     }
     IoErrorCode ec;
-    auto ep = impl_->socket.remote_endpoint(ec);
+    auto ep = impl_.socket.remote_endpoint(ec);
     return ec ? tcp::endpoint() : ep;
 }
 
@@ -939,7 +923,7 @@ net::awaitable<DialResult> TcpStream::Connect(
 
     auto stream = std::make_unique<TcpStream>(std::move(socket));
     ConnectTimeout deadline(*stream);
-    auto& scheduler = TimeoutScheduler::ForIoContext(SocketIoContext(stream->impl_->socket));
+    auto& scheduler = TimeoutScheduler::ForIoContext(SocketIoContext(stream->impl_.socket));
     if (!scheduler.ScheduleAfter(
             std::chrono::duration_cast<std::chrono::milliseconds>(timeout), deadline))
         co_return DialResult::Fail(common::ErrorCode::CANCELLED, "connection cancelled");
@@ -949,7 +933,7 @@ net::awaitable<DialResult> TcpStream::Connect(
     if (result != 0 && errno != EISCONN) {
         if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) {
             const auto cancellation = co_await net::this_coro::cancellation_state;
-            connect_ec = co_await stream->impl_->Wait(tcp::socket::wait_write, cancellation.slot());
+            connect_ec = co_await stream->impl_.Wait(tcp::socket::wait_write, cancellation.slot());
             if (!connect_ec) {
                 int error = 0;
                 socklen_t size = sizeof(error);
@@ -974,36 +958,36 @@ net::awaitable<DialResult> TcpStream::Connect(
 // ============================================================================
 
 void TcpStream::SetIdleTimeout(std::chrono::seconds timeout) {
-    impl_->timeouts.SetIdleTimeout(timeout);
+    impl_.timeouts.SetIdleTimeout(timeout);
 }
 
 bool TcpStream::ConsumeIdleTimeout() noexcept {
-    return impl_->timeouts.ConsumeIdleTimeout();
+    return impl_.timeouts.ConsumeIdleTimeout();
 }
 
 void TcpStream::SetWriteTimeout(std::chrono::seconds timeout) {
-    impl_->timeouts.SetWriteTimeout(timeout);
+    impl_.timeouts.SetWriteTimeout(timeout);
 }
 
 bool TcpStream::ConsumeWriteTimeout() noexcept {
-    return impl_->timeouts.ConsumeWriteTimeout();
+    return impl_.timeouts.ConsumeWriteTimeout();
 }
 
 PhaseDeadlineToken TcpStream::StartPhaseDeadline(std::chrono::seconds timeout) {
-    if (!impl_->socket.is_open()) return {};
-    return impl_->timeouts.StartPhaseDeadline(timeout);
+    if (!impl_.socket.is_open()) return {};
+    return impl_.timeouts.StartPhaseDeadline(timeout);
 }
 
 void TcpStream::ClearPhaseDeadline() noexcept {
-    impl_->timeouts.ClearPhaseDeadline();
+    impl_.timeouts.ClearPhaseDeadline();
 }
 
 bool TcpStream::ConsumePhaseDeadline() noexcept {
-    return impl_->timeouts.ConsumePhaseDeadline();
+    return impl_.timeouts.ConsumePhaseDeadline();
 }
 
 size_t TcpStream::ConsumePendingData(net::mutable_buffer target) noexcept {
-    auto& pending = impl_->pending_data;
+    auto& pending = impl_.pending_data;
     const auto consumed = pending.ConsumePrefixTo(
         std::span<uint8_t>(
             static_cast<uint8_t*>(target.data()),
@@ -1013,12 +997,12 @@ size_t TcpStream::ConsumePendingData(net::mutable_buffer target) noexcept {
 }
 
 void TcpStream::ReleasePendingData() noexcept {
-    impl_->pending_data.clear();
+    impl_.pending_data.clear();
 }
 
 // Successful I/O refreshes the authoritative connection idle deadline.
 void TcpStream::TouchActivity() noexcept {
-    impl_->timeouts.TouchActivity();
+    impl_.timeouts.TouchActivity();
 }
 
 

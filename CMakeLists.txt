@@ -65,6 +65,7 @@ foreach(directory IN LISTS cnode_queue_includes)
 endforeach()
 
 set(CNODE_COMMON_SOURCES
+    src/common/allocator.cpp
     src/common/linear_regex.cpp
     src/common/rule.cpp
     src/common/session.cpp
@@ -119,16 +120,24 @@ set(CNODE_APP_SOURCES
     src/app/rate_limiter.cpp
     src/app/relay.cpp
     src/app/inbound_handler.cpp
+    src/app/udp_reclaimer.cpp
     src/app/udp_ingress.cpp
     src/app/udp_session_relay.cpp
     src/app/user_store.cpp
     src/app/outbound_handler.cpp
+    src/app/tcp_probe_listeners.cpp
     src/app/worker.cpp
     src/app/worker_extension.cpp
     src/app/group_coordinator.cpp
     src/app/session_owner_directory.cpp
     src/app/prepared_inbound.cpp
     src/app/router.cpp
+)
+
+set(CNODE_PROXY_SPECS_SOURCES
+    src/proxy/anytls/anytls_padding.cpp
+    src/proxy/vless/vless_encryption_config.cpp
+    src/proxy/vless/vless_encryption_primitives.cpp
 )
 
 set(CNODE_PROXY_SOURCES
@@ -141,8 +150,6 @@ set(CNODE_PROXY_SOURCES
     src/proxy/vmess/vmess_inbound.cpp
     src/proxy/vmess/vmess_outbound.cpp
     src/proxy/vless/vless_codec.cpp
-    src/proxy/vless/vless_encryption_config.cpp
-    src/proxy/vless/vless_encryption_primitives.cpp
     src/proxy/vless/vless_encryption_handshake.cpp
     src/proxy/vless/vless_encryption_ticket.cpp
     src/proxy/vless/vless_encryption_record.cpp
@@ -191,6 +198,7 @@ set(CNODE_CORE_SOURCES
     ${CNODE_SNIFF_SOURCES}
     ${CNODE_INFRA_BASE_SOURCES}
     ${CNODE_TRANSPORT_SOURCES}
+    ${CNODE_PROXY_SPECS_SOURCES}
     ${CNODE_APP_SOURCES}
     ${CNODE_PROXY_SOURCES}
     ${CNODE_INFRA_CONFIG_SOURCES}
@@ -221,19 +229,24 @@ target_include_directories(cnode_transport PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(cnode_transport PUBLIC cnode_common cnode_infra_base)
 target_precompile_headers(cnode_transport PRIVATE src/pch.hpp)
 
+add_library(cnode_proxy_specs STATIC ${CNODE_PROXY_SPECS_SOURCES})
+target_include_directories(cnode_proxy_specs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy")
+target_link_libraries(cnode_proxy_specs PUBLIC cnode_transport cnode_common)
+target_precompile_headers(cnode_proxy_specs REUSE_FROM cnode_transport)
+
 add_library(cnode_app STATIC ${CNODE_APP_SOURCES})
 target_include_directories(cnode_app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/app")
-target_link_libraries(cnode_app PUBLIC cnode_common cnode_infra_base cnode_geo cnode_sniff cnode_transport)
+target_link_libraries(cnode_app PUBLIC cnode_proxy_specs cnode_common cnode_infra_base cnode_geo cnode_sniff cnode_transport)
 target_precompile_headers(cnode_app PRIVATE src/pch.hpp)
 
 add_library(cnode_proxy STATIC ${CNODE_PROXY_SOURCES})
 target_include_directories(cnode_proxy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy")
-target_link_libraries(cnode_proxy PUBLIC cnode_app cnode_transport cnode_infra_base cnode_common)
+target_link_libraries(cnode_proxy PUBLIC cnode_proxy_specs cnode_app cnode_transport cnode_infra_base cnode_common)
 target_precompile_headers(cnode_proxy PRIVATE src/pch.hpp)
 
 add_library(cnode_infra_config STATIC ${CNODE_INFRA_CONFIG_SOURCES})
 target_include_directories(cnode_infra_config PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/infra")
-target_link_libraries(cnode_infra_config PUBLIC cnode_proxy cnode_transport cnode_infra_base cnode_common)
+target_link_libraries(cnode_infra_config PUBLIC cnode_proxy_specs cnode_transport cnode_infra_base cnode_common)
 
 add_library(cnode_api STATIC ${CNODE_API_SOURCES})
 target_include_directories(cnode_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/api")
@@ -250,7 +263,7 @@ target_link_libraries(cnode_bootstrap PUBLIC cnode_controller cnode_api cnode_pr
 add_library(cnode_core INTERFACE)
 target_link_libraries(cnode_core INTERFACE
     cnode_bootstrap cnode_controller cnode_api cnode_infra_config
-    cnode_proxy cnode_app cnode_transport cnode_infra_base
+    cnode_proxy cnode_app cnode_proxy_specs cnode_transport cnode_infra_base
     cnode_sniff cnode_geo cnode_common)
 
 if(NOT DEFINED BUILD_ID OR BUILD_ID STREQUAL "")
@@ -276,7 +289,9 @@ add_custom_target(cnode_tests DEPENDS cnode)
 
 # 单元测试、E2E 与基准共用的测试编译选项：Release 下断言同样生效，夹具从源码树读取。
 add_library(cnode_test_options INTERFACE)
-target_compile_options(cnode_test_options INTERFACE -UNDEBUG)
+target_compile_options(cnode_test_options INTERFACE
+    -UNDEBUG
+    "-include${CMAKE_CURRENT_SOURCE_DIR}/tests/test_allocation_state.hpp")
 target_include_directories(cnode_test_options INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests")
@@ -286,25 +301,25 @@ target_compile_definitions(cnode_test_options INTERFACE
 add_library(cnode_test_builtins_init OBJECT EXCLUDE_FROM_ALL tests/builtin_protocols_test_init.cpp)
 target_link_libraries(cnode_test_builtins_init PRIVATE cnode_build_options)
 
-# These recovery/lifetime fixtures observe buffer ownership and allocator failure.
-# One consistently instrumented archive avoids both ODR violations and a complete
-# production rebuild per fixture. Never link this archive together with cnode_core.
-add_library(cnode_test_core STATIC EXCLUDE_FROM_ALL ${CNODE_CORE_SOURCES})
-target_link_libraries(cnode_test_core PUBLIC cnode_build_options PRIVATE cnode_test_options)
-target_compile_definitions(cnode_test_core PUBLIC
-    CNODE_TEST_ALLOCATOR CNODE_TEST_BUFFER_STATS)
-# 宏定义与 cnode_core 不同，不能 REUSE_FROM，单独生成一份 PCH。
-target_precompile_headers(cnode_test_core PRIVATE src/pch.hpp)
-
-# Fixtures that observe or fail global new/delete wrap it at link time and
-# define allocation_hook::hooks; __real_* stays the overriding mimalloc.
+# Fixtures that observe or fail global new/delete or Buffer/RingDeque raw
+# allocations wrap them at link time; __real_* stays the overriding mimalloc.
 add_library(cnode_allocation_hook INTERFACE)
 target_sources(cnode_allocation_hook INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/tests/allocation_hook.cpp)
 target_link_options(cnode_allocation_hook INTERFACE
     -Wl,--wrap=_Znwm -Wl,--wrap=_Znam
+    -Wl,--wrap=_ZnwmSt11align_val_t -Wl,--wrap=_ZnamSt11align_val_t
     -Wl,--wrap=_ZnwmRKSt9nothrow_t -Wl,--wrap=_ZnamRKSt9nothrow_t
+    -Wl,--wrap=_ZnwmSt11align_val_tRKSt9nothrow_t -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
     -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdaPv -Wl,--wrap=_ZdlPvm -Wl,--wrap=_ZdaPvm
+    -Wl,--wrap=_ZdlPvSt11align_val_t -Wl,--wrap=_ZdaPvSt11align_val_t
+    -Wl,--wrap=_ZdlPvmSt11align_val_t -Wl,--wrap=_ZdaPvmSt11align_val_t
     -Wl,--wrap=_ZdlPvRKSt9nothrow_t -Wl,--wrap=_ZdaPvRKSt9nothrow_t)
+
+add_library(cnode_buffer_fault_hook INTERFACE)
+target_sources(cnode_buffer_fault_hook INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/tests/buffer_fault_hook.cpp)
+target_link_options(cnode_buffer_fault_hook INTERFACE
+    -Wl,--wrap=cnode_buffer_alloc -Wl,--wrap=cnode_buffer_free
+    -Wl,--wrap=mi_malloc_aligned)
 
 # 独立链接的特殊单元测试（含 --wrap、allocation_hook、自定义宏/-include 或 fork/dup2）。
 # 其余 tests/*_test.cpp 按编译选项分别聚合成 cnode_unit_tests 与 cnode_instrumented_unit_tests，
@@ -337,7 +352,7 @@ foreach(name IN LISTS CNODE_INSTRUMENTED_UNIT_NAMES)
 endforeach()
 add_executable(cnode_instrumented_unit_tests EXCLUDE_FROM_ALL ${CNODE_INSTRUMENTED_UNIT_SOURCES})
 target_link_libraries(cnode_instrumented_unit_tests PRIVATE
-    cnode_test_core cnode_test_options GTest::gtest_main)
+    cnode_core cnode_allocation_hook cnode_buffer_fault_hook cnode_test_options GTest::gtest_main)
 target_precompile_headers(cnode_instrumented_unit_tests PRIVATE src/pch.hpp <gtest/gtest.h>)
 add_dependencies(cnode_tests cnode_instrumented_unit_tests)
 gtest_discover_tests(cnode_instrumented_unit_tests DISCOVERY_MODE PRE_TEST
@@ -379,11 +394,13 @@ foreach(name IN LISTS CNODE_ISOLATED_CORE_UNIT_NAMES)
     cnode_unit(${name} PCH_FROM cnode_unit_tests)
 endforeach()
 foreach(name IN LISTS CNODE_ISOLATED_INSTRUMENTED_UNIT_NAMES)
-    cnode_unit(${name} LIBRARY cnode_test_core PCH_FROM cnode_instrumented_unit_tests)
+    cnode_unit(${name} LIBRARY cnode_core PCH_FROM cnode_unit_tests)
+    target_link_libraries(cnode_${name}_test PRIVATE cnode_buffer_fault_hook)
 endforeach()
 cnode_unit(awaitable_batch LIBRARY cnode_build_options)
 cnode_unit(awaitable_task_group LIBRARY cnode_build_options)
-cnode_unit(shadowsocks_stream_crypto LIBRARY cnode_build_options SOURCES src/proxy/shadowsocks/shadowsocks_protocol.cpp)
+cnode_unit(shadowsocks_stream_crypto LIBRARY cnode_common SOURCES src/proxy/shadowsocks/shadowsocks_protocol.cpp)
+target_link_libraries(cnode_shadowsocks_stream_crypto_test PRIVATE cnode_buffer_fault_hook)
 cnode_unit(timeout_scheduler LIBRARY cnode_build_options SOURCES src/transport/timeout_scheduler.cpp src/app/group_coordinator.cpp src/infra/log.cpp)
 cnode_unit(vmess_cipher LIBRARY cnode_build_options SOURCES src/proxy/vmess/vmess_crypto.cpp)
 
@@ -401,10 +418,8 @@ endforeach()
 target_compile_definitions(cnode_vmess_cipher_test PRIVATE CNODE_TEST_CRYPTO_FAULT)
 target_link_options(cnode_vmess_cipher_test PRIVATE
     -Wl,--wrap=EVP_MD_CTX_new -Wl,--wrap=EVP_AEAD_CTX_new -Wl,--wrap=EVP_DigestSqueeze)
-target_compile_definitions(cnode_shadowsocks_stream_crypto_test PRIVATE
-    CNODE_TEST_ALLOCATOR CNODE_WRAP_MALLOC)
 target_link_options(cnode_shadowsocks_stream_crypto_test PRIVATE
-    -Wl,--wrap=malloc -Wl,--wrap=EVP_AEAD_CTX_new)
+    -Wl,--wrap=EVP_AEAD_CTX_new)
 target_link_options(cnode_autosign_scheduler_wait_test PRIVATE
     -Wl,--wrap=timerfd_settime)
 foreach(target IN ITEMS cnode_anytls_outbound_lifecycle_test cnode_anytls_padding_test

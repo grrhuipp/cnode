@@ -92,7 +92,8 @@ public:
         const infra::TimeoutsConfig& timeouts,
         uint32_t pressure_idle_timeout,
         common::RelayResult& result,
-        common::ErrorCode& cancellation_reason);
+        common::ErrorCode& cancellation_reason,
+        SharedRelayRateBuckets* shared_rate_buckets = nullptr);
 
 private:
     net::awaitable<common::RelayResult> Dispatch(

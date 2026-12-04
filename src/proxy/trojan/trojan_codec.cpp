@@ -227,10 +227,10 @@ void TrojanUdpFramer::Fail() noexcept {
 }
 
 net::awaitable<common::MultiBuffer> ReadUdpDatagram(
-    transport::AsyncStream& stream,
+    transport::MultiBufferReader& src,
     TrojanUdpFramer& framer) {
     return ReadFramedUdpDatagram(
-        stream,
+        src,
         [&framer]() noexcept { return framer.Finished(); },
         [&framer](common::MultiBuffer& out) {
             TrojanFramedUdpPacket packet;

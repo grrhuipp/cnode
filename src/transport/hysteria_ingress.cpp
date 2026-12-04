@@ -153,7 +153,7 @@ struct HysteriaSocketState final {
     udp::endpoint local;
     udp::endpoint remote;
     struct Output {
-        std::vector<uint8_t> data;
+        common::BufferGuard data;
         udp::endpoint remote;
         std::shared_ptr<HysteriaConnection> connection;
         bool terminal = false;
@@ -197,31 +197,34 @@ std::shared_ptr<HysteriaConnection> HysteriaConnection::Create(
     auto connection = std::shared_ptr<HysteriaConnection>(
         new HysteriaConnection(listener, socket, remote, host));
     if (!connection->Initialize(header)) return nullptr;
-    bool tracked = false;
     try {
         listener.Associate(header.dcid, connection);
         listener.Associate(connection->core_->server_cid, connection);
         listener.sessions.emplace(connection.get(), connection);
         host->OnConnectionAccepted();
         connection->stats_open_ = true;
-        ++listener.tasks;
-        tracked = true;
-        net::co_spawn(connection->Reactor(), connection->Run(),
-            [connection](std::exception_ptr error) {
-                auto* owner = connection->listener_;
-                connection->Close();
-                owner->sessions.erase(connection.get());
-                common::MaybeShrinkHashContainer(owner->sessions);
-                --owner->tasks;
-                owner->changed.cancel();
-                if (error && !common::IsOperationCancelled(error))
-                    LOG_ERROR("Hysteria connection task failed worker={}", owner->worker_id);
-            });
+        listener.task_group_.Spawn([](std::shared_ptr<HysteriaConnection> conn) -> net::awaitable<void> {
+            struct SessionGuard {
+                std::shared_ptr<HysteriaConnection> conn;
+                ~SessionGuard() noexcept {
+                    auto* owner = conn->listener_;
+                    conn->Close();
+                    owner->sessions.erase(conn.get());
+                    common::MaybeShrinkHashContainer(owner->sessions);
+                }
+            } guard{conn};
+            try {
+                co_await conn->Run();
+            } catch (...) {
+                if (!common::IsOperationCancelled(std::current_exception())) {
+                    LOG_ERROR("Hysteria connection task failed worker={}", conn->listener_->worker_id);
+                }
+            }
+        }(connection));
     } catch (...) {
         connection->Close();
         listener.sessions.erase(connection.get());
         common::MaybeShrinkHashContainer(listener.sessions);
-        if (tracked) --listener.tasks;
         throw;
     }
     return connection;
@@ -1487,7 +1490,7 @@ HysteriaIngress::HysteriaIngress(
     , worker_count(worker_count_value)
     , io(io_value)
     , flush_signal(io_value.get_executor(), 1)
-    , changed(io, std::chrono::steady_clock::time_point::max()) {
+    , task_group_(io_value.get_executor()) {
     if (!host) throw std::invalid_argument("missing Hysteria carrier host");
     if (worker_count == 0 || worker_count > common::kMaxWorkers || worker_id >= worker_count)
         throw std::invalid_argument("invalid Hysteria listener worker");
@@ -1517,23 +1520,19 @@ void HysteriaIngress::FinishAdmission(bool commit) noexcept {
 HysteriaIngress::~HysteriaIngress() noexcept { RequestStop(); }
 
 void HysteriaIngress::Spawn(net::awaitable<void> task) {
-    ++tasks;
-    try {
-        net::co_spawn(io, std::move(task), [this](std::exception_ptr error) {
-            --tasks;
-            changed.cancel();
-            if (!error || stopping) return;
-            try { std::rethrow_exception(error); }
-            catch (const std::exception& failure) {
+    task_group_.Spawn([this](net::awaitable<void> inner) -> net::awaitable<void> {
+        try {
+            co_await std::move(inner);
+        } catch (const std::exception& failure) {
+            if (!stopping && !common::IsOperationCancelled(std::current_exception())) {
                 LOG_ERROR("Hysteria task failed worker={} > {}", worker_id, failure.what());
-            } catch (...) {
+            }
+        } catch (...) {
+            if (!stopping && !common::IsOperationCancelled(std::current_exception())) {
                 LOG_ERROR("Hysteria task failed worker={} > unknown error", worker_id);
             }
-        });
-    } catch (...) {
-        --tasks;
-        throw;
-    }
+        }
+    }(std::move(task)));
 }
 
 HysteriaIngress::SocketOutput HysteriaIngress::Queue(
@@ -1553,8 +1552,14 @@ HysteriaIngress::SocketOutput HysteriaIngress::Queue(
     if (terminal ? socket.output.size() >= kMaxQueuedSocketPackets
                  : AwaitSocketRoom(socket, connection))
         return SocketOutput::Full;
+    common::BufferGuard buf{common::Buffer::New(data.size())};
+    if (!buf) return SocketOutput::Full;
+    if (!data.empty()) {
+        std::memcpy(buf->Tail().data(), data.data(), data.size());
+        buf->Produce(data.size());
+    }
     socket.output.push_back({
-        std::vector<uint8_t>(data.begin(), data.end()),
+        std::move(buf),
         remote, connection.shared_from_this(), terminal});
     (void)socket.changed.try_send(IoErrorCode{});
     return SocketOutput::Accepted;
@@ -1800,33 +1805,65 @@ void HysteriaIngress::ProcessPacket(
 }
 
 net::awaitable<void> HysteriaIngress::SendLoop(std::shared_ptr<HysteriaSocketState> socket) {
+    constexpr size_t kSendBatchMax = 64;
     while (!stopping && socket->socket && socket->socket->is_open()) {
+        while (!socket->output.empty() && !stopping) {
+            auto& front = socket->output.front();
+            if (!front.connection || !front.connection->Closed() || front.terminal) break;
+            socket->output.pop_front();
+            if (!socket->blocked.empty() && socket->output.size() <= kResumeQueuedSocketPackets) {
+                ResumeBlockedConnections(*socket);
+            }
+        }
+        if (stopping || !socket->socket || !socket->socket->is_open()) co_return;
         if (socket->output.empty()) {
             auto [error] = co_await socket->changed.async_receive(
                 net::as_tuple(net::use_awaitable));
             if (error && stopping) co_return;
             continue;
         }
-        bool blocked = false;
-        for (size_t drained = 0; drained < 64 && !socket->output.empty() && !stopping; ++drained) {
-            auto& front = socket->output.front();
-            if (front.connection && front.connection->Closed() && !front.terminal) {
-                socket->output.pop_front();
-                if (!socket->blocked.empty() && socket->output.size() <= kResumeQueuedSocketPackets)
-                    ResumeBlockedConnections(*socket);
-                continue;
-            }
-            IoErrorCode error;
-            (void)socket->socket->send_to(
-                net::buffer(front.data), front.remote, 0, error);
-            if (error == net::error::operation_aborted) co_return;
-            if (error == net::error::would_block || error == net::error::try_again) {
-                blocked = true;
+        std::array<iovec, kSendBatchMax> iovs{};
+        std::array<mmsghdr, kSendBatchMax> msgs{};
+        size_t batch = 0;
+        const size_t available = std::min(socket->output.size(), kSendBatchMax);
+        for (; batch < available; ++batch) {
+            const auto& item = socket->output[batch];
+            if (item.connection && item.connection->Closed() && !item.terminal) {
                 break;
             }
-            socket->output.pop_front();
-            if (!socket->blocked.empty() && socket->output.size() <= kResumeQueuedSocketPackets)
-                ResumeBlockedConnections(*socket);
+            const auto bytes = item.data ? item.data->Bytes() : std::span<const uint8_t>{};
+            iovs[batch] = iovec{const_cast<uint8_t*>(bytes.data()), bytes.size()};
+            msgs[batch].msg_hdr.msg_name = const_cast<sockaddr*>(item.remote.data());
+            msgs[batch].msg_hdr.msg_namelen = static_cast<socklen_t>(item.remote.size());
+            msgs[batch].msg_hdr.msg_iov = &iovs[batch];
+            msgs[batch].msg_hdr.msg_iovlen = 1;
+        }
+        bool blocked = false;
+        if (batch > 0) {
+            int sent = 0;
+            const int fd = static_cast<int>(socket->socket->native_handle());
+            do {
+                sent = ::sendmmsg(fd, msgs.data(), static_cast<unsigned int>(batch), MSG_DONTWAIT);
+            } while (sent < 0 && errno == EINTR);
+            if (sent > 0) {
+                for (int i = 0; i < sent; ++i) {
+                    socket->output.pop_front();
+                }
+                if (!socket->blocked.empty() && socket->output.size() <= kResumeQueuedSocketPackets) {
+                    ResumeBlockedConnections(*socket);
+                }
+            } else {
+                const int err = sent == 0 ? EAGAIN : errno;
+                if (err == EBADF || err == ECANCELED) co_return;
+                if (err == EAGAIN || err == EWOULDBLOCK) {
+                    blocked = true;
+                } else {
+                    socket->output.pop_front();
+                    if (!socket->blocked.empty() && socket->output.size() <= kResumeQueuedSocketPackets) {
+                        ResumeBlockedConnections(*socket);
+                    }
+                }
+            }
         }
         if (stopping || !socket->socket || !socket->socket->is_open()) co_return;
         if (blocked) {
@@ -1837,6 +1874,18 @@ net::awaitable<void> HysteriaIngress::SendLoop(std::shared_ptr<HysteriaSocketSta
             co_await net::post(io, net::use_awaitable);
         }
     }
+}
+
+QuicListenerResourceStats HysteriaIngress::GetResourceStats() const noexcept {
+    QuicListenerResourceStats stats;
+    stats.sockets = sockets.size();
+    stats.sessions = sessions.size();
+    stats.connection_ids = connections.size();
+    for (const auto& [key, socket] : sockets) {
+        (void)key;
+        if (socket) stats.queued_packets += socket->output.size();
+    }
+    return stats;
 }
 
 HysteriaIngress::SocketPtr HysteriaIngress::MakeSocket() {
@@ -1907,7 +1956,6 @@ void HysteriaIngress::RequestStop() noexcept {
     if (stopping) return;
     stopping = true;
     IoErrorCode ignored;
-    changed.cancel();
     flush_signal.cancel();
     DrainPendingFlushes();
     for (auto& [key, socket] : sockets) {
@@ -1919,17 +1967,13 @@ void HysteriaIngress::RequestStop() noexcept {
         (void)owner;
         connection->Close();
     }
+    task_group_.Cancel();
 }
 
 net::awaitable<void> HysteriaIngress::AsyncJoin() {
     co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
     RequestStop();
-    while (tasks != 0) {
-        auto [error] = co_await changed.async_wait(
-            net::bind_cancellation_slot(
-                net::cancellation_slot{}, net::as_tuple(net::use_awaitable)));
-        (void)error;
-    }
+    co_await task_group_.AsyncJoin();
 }
 
 std::unique_ptr<QuicListener> CreateHysteriaListener(

@@ -64,9 +64,17 @@ struct NodeSnapshot {
     std::string config_etag;
     std::shared_ptr<const std::vector<common::DetectRule>> rules;
     std::string tag;
-    // Prepared by the shared inbound builder; carries the prepared users.
+    // Prepared by the shared inbound builder; pre-indexed users release raw UserSet early.
     std::shared_ptr<const app::PreparedInbound> inbound;
     std::shared_ptr<const app::PreparedOutboundConfig> outbound;
+    std::optional<app::UserProtocol> user_protocol;
+    uint64_t users_token = 0;
+    bool has_preindexed_users = false;
+    mutable std::shared_ptr<const app::UserStore::PreparedTagUsers> preindexed_users;
+
+    void ReleasePreindexedUsers() const noexcept {
+        preindexed_users.reset();
+    }
 };
 
 struct PendingNodePublication {
@@ -97,6 +105,19 @@ struct NodeState {
             || (pending && pending->inbound_changed &&
                 (pending->candidate->config.Port == port ||
                  (pending->previous && pending->previous->config.Port == port)));
+    }
+
+    [[nodiscard]] bool ConflictsWithEndpoint(
+        const transport::InboundListen& listen,
+        const transport::EndpointClaim& candidate) const noexcept {
+        const auto conflicts = [&](const std::shared_ptr<const NodeSnapshot>& snap) noexcept {
+            if (!snap) return false;
+            return transport::EndpointClaim::ForProtocol(
+                snap->config.Port, listen, snap->config.NodeType).ConflictsWith(candidate);
+        };
+        return conflicts(committed) ||
+            (pending && pending->inbound_changed &&
+             (conflicts(pending->candidate) || conflicts(pending->previous)));
     }
 };
 
@@ -394,14 +415,18 @@ net::awaitable<void> ApplyNodeChange(
     Runtime& runtime, NodeState& state, std::shared_ptr<const NodeSnapshot> next) {
     co_await CleanPendingNodeRuntime(runtime, state);
     const auto old = state.committed;
-    if (!next || !next->inbound || !next->outbound || !next->inbound->users) {
+    if (!next || !next->inbound || !next->outbound ||
+        (!next->inbound->users && !next->has_preindexed_users)) {
         throw std::logic_error("node change requires complete prepared runtime snapshots");
     }
     const bool different_tag = !old || old->tag != next->tag;
+    const bool users_changed = next->has_preindexed_users
+        ? (!old || !old->has_preindexed_users || old->users_token != next->users_token)
+        : (!old || old->inbound->users != next->inbound->users);
     const NodePublicationChange changed{
         .inbound = !old || NodeConfigChanged(old->config, next->config),
         .outbound = different_tag || old->outbound != next->outbound,
-        .users = different_tag || old->inbound->users != next->inbound->users,
+        .users = different_tag || users_changed,
         .rules = different_tag || old->rules != next->rules,
     };
     const auto cancellation = co_await net::this_coro::cancellation_state;
@@ -428,6 +453,7 @@ net::awaitable<void> ApplyNodeChange(
         // No suspension or throwing operations split the data-plane gate and
         // the last committed panel snapshot, including both validators.
         state.pending->gate->Commit(std::move(users));
+        next->ReleasePreindexedUsers();
         state.committed = std::move(next);
     } catch (...) {
         failure = std::current_exception();

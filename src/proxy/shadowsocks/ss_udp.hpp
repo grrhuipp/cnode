@@ -31,6 +31,26 @@ struct StatsShard;
 }  // namespace app
 namespace proxy {
 
+// Snapshot-bound user index hint: invalidated automatically whenever a hot
+// reload publishes a new ShadowsocksUserList snapshot pointer.
+struct SsMatchedUserHint {
+    const app::UserStore::ShadowsocksUserList* snapshot = nullptr;
+    size_t index = 0;
+
+    [[nodiscard]] size_t IndexFor(
+        const app::UserStore::ShadowsocksUsersView& users) const noexcept {
+        return users.users.get() == snapshot && index < users.size()
+            ? index
+            : users.size();
+    }
+
+    void Record(const app::UserStore::ShadowsocksUsersView& users,
+                size_t matched_index) noexcept {
+        snapshot = users.users.get();
+        index = matched_index;
+    }
+};
+
 class Ss2022UdpReplayWindow {
 public:
     static constexpr size_t kWindowBits = 2048;
@@ -109,12 +129,139 @@ private:
 //   - 无 chunk 分帧（整包一次性 AEAD）
 // ============================================================================
 
+struct Ss2022UdpTxCryptoCache {
+    struct EihHop {
+        AES_KEY encrypt_key{};
+        std::array<uint8_t, 16> next_psk_hash{};
+    };
+
+    bool initialized = false;
+    bool is_response = false;
+    SsCipherType cipher_type = SsCipherType::AES_128_GCM;
+    size_t key_size = 0;
+    const KeyBytes* chain_ptr = nullptr;
+    size_t chain_len = 0;
+    std::array<uint8_t, 8> session_id{};
+    AES_KEY header_aes_key{};
+    std::vector<EihHop> eih_hops;
+    common::AeadContext body_aead;
+
+    Ss2022UdpTxCryptoCache() noexcept = default;
+    // Copying a state starts with an unexpanded cache that initializes on first packet.
+    Ss2022UdpTxCryptoCache(const Ss2022UdpTxCryptoCache&) noexcept {}
+    Ss2022UdpTxCryptoCache& operator=(const Ss2022UdpTxCryptoCache&) noexcept {
+        Clear();
+        return *this;
+    }
+    Ss2022UdpTxCryptoCache(Ss2022UdpTxCryptoCache&& other) noexcept
+        : initialized(std::exchange(other.initialized, false))
+        , is_response(other.is_response)
+        , cipher_type(other.cipher_type)
+        , key_size(other.key_size)
+        , chain_ptr(std::exchange(other.chain_ptr, nullptr))
+        , chain_len(std::exchange(other.chain_len, 0))
+        , session_id(other.session_id)
+        , header_aes_key(other.header_aes_key)
+        , eih_hops(std::move(other.eih_hops))
+        , body_aead(std::move(other.body_aead)) {
+        OPENSSL_cleanse(&other.header_aes_key, sizeof(other.header_aes_key));
+        OPENSSL_cleanse(other.session_id.data(), other.session_id.size());
+    }
+    Ss2022UdpTxCryptoCache& operator=(Ss2022UdpTxCryptoCache&& other) noexcept {
+        if (this != &other) {
+            Clear();
+            initialized = std::exchange(other.initialized, false);
+            is_response = other.is_response;
+            cipher_type = other.cipher_type;
+            key_size = other.key_size;
+            chain_ptr = std::exchange(other.chain_ptr, nullptr);
+            chain_len = std::exchange(other.chain_len, 0);
+            session_id = other.session_id;
+            header_aes_key = other.header_aes_key;
+            eih_hops = std::move(other.eih_hops);
+            body_aead = std::move(other.body_aead);
+            OPENSSL_cleanse(&other.header_aes_key, sizeof(other.header_aes_key));
+            OPENSSL_cleanse(other.session_id.data(), other.session_id.size());
+        }
+        return *this;
+    }
+
+    void Clear() noexcept {
+        initialized = false;
+        chain_ptr = nullptr;
+        chain_len = 0;
+        OPENSSL_cleanse(&header_aes_key, sizeof(header_aes_key));
+        OPENSSL_cleanse(session_id.data(), session_id.size());
+        for (auto& hop : eih_hops) {
+            OPENSSL_cleanse(&hop, sizeof(hop));
+        }
+        eih_hops.clear();
+        body_aead = {};
+    }
+
+    ~Ss2022UdpTxCryptoCache() noexcept { Clear(); }
+};
+
+struct Ss2022UdpRxCryptoCache {
+    bool header_ready = false;
+    bool body_ready = false;
+    SsCipherType cipher_type = SsCipherType::AES_128_GCM;
+    size_t key_size = 0;
+    AES_KEY header_aes_key{};
+    std::array<uint8_t, 8> server_session_id{};
+    common::AeadContext body_aead;
+
+    Ss2022UdpRxCryptoCache() noexcept = default;
+    Ss2022UdpRxCryptoCache(const Ss2022UdpRxCryptoCache&) noexcept {}
+    Ss2022UdpRxCryptoCache& operator=(const Ss2022UdpRxCryptoCache&) noexcept {
+        Clear();
+        return *this;
+    }
+    Ss2022UdpRxCryptoCache(Ss2022UdpRxCryptoCache&& other) noexcept
+        : header_ready(std::exchange(other.header_ready, false))
+        , body_ready(std::exchange(other.body_ready, false))
+        , cipher_type(other.cipher_type)
+        , key_size(other.key_size)
+        , header_aes_key(other.header_aes_key)
+        , server_session_id(other.server_session_id)
+        , body_aead(std::move(other.body_aead)) {
+        OPENSSL_cleanse(&other.header_aes_key, sizeof(other.header_aes_key));
+        OPENSSL_cleanse(other.server_session_id.data(), other.server_session_id.size());
+    }
+    Ss2022UdpRxCryptoCache& operator=(Ss2022UdpRxCryptoCache&& other) noexcept {
+        if (this != &other) {
+            Clear();
+            header_ready = std::exchange(other.header_ready, false);
+            body_ready = std::exchange(other.body_ready, false);
+            cipher_type = other.cipher_type;
+            key_size = other.key_size;
+            header_aes_key = other.header_aes_key;
+            server_session_id = other.server_session_id;
+            body_aead = std::move(other.body_aead);
+            OPENSSL_cleanse(&other.header_aes_key, sizeof(other.header_aes_key));
+            OPENSSL_cleanse(other.server_session_id.data(), other.server_session_id.size());
+        }
+        return *this;
+    }
+
+    void Clear() noexcept {
+        header_ready = false;
+        body_ready = false;
+        OPENSSL_cleanse(&header_aes_key, sizeof(header_aes_key));
+        OPENSSL_cleanse(server_session_id.data(), server_session_id.size());
+        body_aead = {};
+    }
+
+    ~Ss2022UdpRxCryptoCache() noexcept { Clear(); }
+};
+
 struct Ss2022UdpTxState {
     SsCipherInfo cipher_info{};
     KeyBytes key;
     std::array<uint8_t, 8> client_session_id{};
     std::array<uint8_t, 8> server_session_id{};
     uint64_t next_packet_id = 0;
+    Ss2022UdpTxCryptoCache tx_cache;
 
     Ss2022UdpTxState() = default;
     Ss2022UdpTxState(const Ss2022UdpTxState&) = default;
@@ -123,6 +270,7 @@ struct Ss2022UdpTxState {
     Ss2022UdpTxState& operator=(Ss2022UdpTxState&&) noexcept = default;
 
     void Clear() noexcept {
+        tx_cache.Clear();
         OPENSSL_cleanse(key.bytes.data(), key.bytes.size());
         key.size = 0;
         OPENSSL_cleanse(client_session_id.data(), client_session_id.size());
@@ -159,6 +307,7 @@ private:
 
 struct Ss2022UdpSessionState : Ss2022UdpTxState {
     Ss2022UdpReplayCache receive_replay_cache;
+    Ss2022UdpRxCryptoCache rx_cache;
 };
 
 // SS UDP 解码结果
@@ -192,7 +341,8 @@ struct SsUdpDecodeResult {
     const app::UserStore::ShadowsocksUsersView& users,
     SsCipherType                 cipher_type,
     size_t                       key_size,
-    size_t                       salt_size);
+    size_t                       salt_size,
+    SsMatchedUserHint*           matched_user = nullptr);
 
 // ============================================================================
 // EncodeUdpPacket — 编码 SS AEAD UDP 回包
@@ -203,6 +353,19 @@ struct SsUdpDecodeResult {
 //   - output 为空或缓冲不足：不写入，返回所需总长度
 //   - 编码失败：返回 0
 // ============================================================================
+[[nodiscard]] size_t EncodeUdpPacketWithAddrSize(
+    const common::TargetAddress&        target,
+    size_t                      addr_size,
+    const uint8_t*              payload,
+    size_t                      payload_len,
+    std::span<const uint8_t>    master_key,
+    SsCipherType                cipher_type,
+    size_t                      key_size,
+    size_t                      salt_size,
+    uint8_t*                    output,
+    size_t                      output_size,
+    common::ForwardedMetadataView       forwarded = {});
+
 [[nodiscard]] size_t EncodeUdpPacketTo(
     const common::TargetAddress&        target,
     const uint8_t*              payload,
@@ -227,6 +390,17 @@ struct SsUdpDecodeResult {
     Ss2022UdpSessionState& state,
     const SsCipherInfo& cipher_info,
     const KeyBytes& key);
+
+[[nodiscard]] size_t Encode2022UdpRequestPacketWithAddrSize(
+    const common::TargetAddress& target,
+    size_t addr_size,
+    const uint8_t* payload,
+    size_t payload_len,
+    Ss2022UdpTxState& state,
+    std::span<const KeyBytes> psk_chain,
+    uint8_t* output,
+    size_t output_size,
+    common::ForwardedMetadataView forwarded = {});
 
 [[nodiscard]] size_t Encode2022UdpRequestPacketTo(
     const common::TargetAddress& target,

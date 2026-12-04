@@ -18,12 +18,18 @@ struct Context;
 
 namespace app {
 
+class SharedRelayRateBuckets;
+
+[[nodiscard]] std::shared_ptr<SharedRelayRateBuckets> AllocateSharedRelayRateBuckets(
+    uint64_t speed_limit);
+
 struct RelayConfig {
     std::chrono::seconds uplink_only{common::kUplinkOnlyTimeout};     // 下行 EOF 后上行最多保留多久
     std::chrono::seconds downlink_only{common::kDownlinkOnlyTimeout}; // 上行 EOF 后下行最多保留多久
     std::chrono::seconds idle_timeout{0};
     std::chrono::seconds write_timeout{0};
     uint64_t speed_limit = 0;              // bytes/s，0 = 不限速
+    SharedRelayRateBuckets* shared_rate_buckets = nullptr;
 };
 
 inline constexpr auto kRelayCloseGraceTimeout = std::chrono::seconds(1);

@@ -1,7 +1,7 @@
 #pragma once
 #include "common/allocator.hpp"
 #include "transport/header_block_buffer.hpp"
-#include "transport/http_headers.hpp"
+#include "common/http_headers.hpp"
 #include <array>
 #include <algorithm>
 #include <limits>
@@ -357,9 +357,9 @@ private:
         return std::nullopt;
     }
 
-    static std::optional<std::string> DecodeHuffman(
-        std::span<const uint8_t> data) {
-        std::string out;
+    [[nodiscard]] static bool DecodeHuffmanInto(
+        std::span<const uint8_t> data, std::string& out) {
+        out.clear();
         out.reserve(data.size());
         uint16_t node = 0;
         uint32_t code = 0;
@@ -371,7 +371,7 @@ private:
                 ++bits;
                 node = kHpackHuffmanTrie[node].child[b];
                 if (node == 0) {
-                    return std::nullopt;
+                    return false;
                 }
                 if (kHpackHuffmanTrie[node].symbol_plus_one != 0) {
                     out.push_back(static_cast<char>(
@@ -384,12 +384,12 @@ private:
         }
         // RFC 7541 5.2: padding is under 8 bits of the EOS prefix (all ones).
         if (bits > 7) {
-            return std::nullopt;
+            return false;
         }
         if (bits > 0 && code != ((1u << bits) - 1u)) {
-            return std::nullopt;
+            return false;
         }
-        return out;
+        return true;
     }
 
     static std::optional<std::string_view> ReadStringViewOrDecode(
@@ -407,9 +407,7 @@ private:
         std::span<const uint8_t> encoded(block.data() + offset, *len);
         offset += *len;
         if (huffman) {
-            auto decoded = DecodeHuffman(encoded);
-            if (!decoded) return std::nullopt;
-            scratch = std::move(*decoded);
+            if (!DecodeHuffmanInto(encoded, scratch)) return std::nullopt;
             return scratch;
         }
         return std::string_view(

@@ -4,7 +4,7 @@
 #include "common/const_buffer_span.hpp"
 #include "common/ip_address.hpp"
 #include "infra/log.hpp"
-#include "transport/http_headers.hpp"
+#include "common/http_headers.hpp"
 #include "transport/tcp_stream.hpp"
 #include "transport/ws_stream.hpp"
 #include <openssl/base64.h>
@@ -476,7 +476,7 @@ private:
                 }
                 std::string_view trailer_name;
                 std::string_view trailer_value;
-                if (!SplitAndValidateHttpHeaderLine(
+                if (!common::SplitAndValidateHttpHeaderLine(
                         line_, trailer_name, trailer_value)) {
                     FailBodyRead("invalid HTTP/1 chunk trailer line");
                 }
@@ -488,7 +488,7 @@ private:
                 ChargeTrailerLine(line_bytes);
                 continue;
             }
-            const auto chunk_size = ParseHttpChunkSize(line_);
+            const auto chunk_size = common::ParseHttpChunkSize(line_);
             ResetLine();
             if (!chunk_size) FailBodyRead("invalid HTTP/1 chunk-size line");
             if (*chunk_size == 0) {
@@ -583,11 +583,6 @@ private:
            common::EqualsAsciiCI(key, "Sec-WebSocket-Version");
 }
 
-[[nodiscard]] bool HasWebSocketUpgradeHeaders(std::string_view head) {
-    return common::EqualsAsciiCI(common::TrimAscii(ExtractHeaderValueCI(head, "Upgrade")), "websocket") &&
-           HeaderListContainsTokenCI(head, "Connection", "upgrade");
-}
-
 void LogHeadReadFailure(std::string_view scope, uint64_t conn_id, common::ErrorCode error) {
     if (error == common::ErrorCode::SOCKET_EOF) {
         LOG_CONN_DEBUG(conn_id, "{} peer closed while reading HTTP/1 message head", scope);
@@ -661,7 +656,7 @@ bool IsValidHttp1Host(std::string_view value) {
 bool ReadContentLengths(std::string_view value, std::optional<uint64_t>& length) {
     while (!value.empty()) {
         const auto comma = value.find(',');
-        const auto part = TrimHttpOws(value.substr(0, comma));
+        const auto part = common::TrimHttpOws(value.substr(0, comma));
         if (!part.empty()) {
             uint64_t bytes = 0;
             const auto [last, ec] = std::from_chars(part.data(), part.data() + part.size(), bytes);
@@ -686,13 +681,13 @@ struct Http1TransferCodings {
 bool ReadTransferCodings(std::string_view value, Http1TransferCodings& codings) {
     const auto consume_token = [&value] {
         size_t length = 0;
-        while (length < value.size() && IsValidHttpHeaderName(value.substr(length, 1))) ++length;
+        while (length < value.size() && common::IsValidHttpHeaderName(value.substr(length, 1))) ++length;
         const auto token = value.substr(0, length);
         value.remove_prefix(length);
         return token;
     };
     while (!value.empty()) {
-        value = TrimHttpOws(value);
+        value = common::TrimHttpOws(value);
         if (value.empty()) break;
         if (value.front() == ',') {
             value.remove_prefix(1);
@@ -706,15 +701,15 @@ bool ReadTransferCodings(std::string_view value, Http1TransferCodings& codings) 
         codings.final_chunked = chunked;
         codings.unsupported |= !chunked;
         for (;;) {
-            value = TrimHttpOws(value);
+            value = common::TrimHttpOws(value);
             if (value.empty() || value.front() == ',') break;
             // Chunked defines no parameters (RFC 9112 7.1).
             if (value.front() != ';' || chunked) return false;
-            value = TrimHttpOws(value.substr(1));
+            value = common::TrimHttpOws(value.substr(1));
             if (consume_token().empty()) return false;
-            value = TrimHttpOws(value);
+            value = common::TrimHttpOws(value);
             if (!value.starts_with('=')) return false;
-            value = TrimHttpOws(value.substr(1));
+            value = common::TrimHttpOws(value.substr(1));
             if (!value.starts_with('"')) {
                 if (consume_token().empty()) return false;
                 continue;
@@ -736,7 +731,34 @@ enum class Http1FieldError { Malformed, UnsupportedCoding };
 struct Http1Fields {
     std::optional<std::string_view> host;
     std::optional<Http1ReadFraming> framing;
+    std::optional<std::string_view> ws_key;
+    std::optional<std::string_view> ws_version;
+    bool connection_close = false;
+    bool connection_upgrade = false;
+    bool seen_upgrade = false;
+    bool first_upgrade_websocket = false;
+    bool expect_100_continue = false;
+    bool duplicate_ws_key = false;
+    bool duplicate_ws_version = false;
+
+    [[nodiscard]] bool HasWebSocketUpgrade() const noexcept {
+        return first_upgrade_websocket && connection_upgrade;
+    }
 };
+
+[[nodiscard]] bool HeaderValueContainsTokenCI(std::string_view value, std::string_view token) {
+    while (!value.empty()) {
+        const size_t comma = value.find(',');
+        if (common::EqualsAsciiCI(common::TrimAscii(value.substr(0, comma)), token)) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        value.remove_prefix(comma + 1);
+    }
+    return false;
+}
 
 // The single header pass is shared by both receivers. HTTP/1.0 TE is
 // faulty regardless of body presence; otherwise bodyless responses apply
@@ -752,7 +774,7 @@ tl::expected<Http1Fields, Http1FieldError> ParseHttp1Fields(
         const size_t end = fields.find("\r\n");
         if (end == std::string_view::npos) return tl::unexpected(Http1FieldError::Malformed);
         std::string_view name, value;
-        if (!SplitAndValidateHttpHeaderLine(fields.substr(0, end), name, value))
+        if (!common::SplitAndValidateHttpHeaderLine(fields.substr(0, end), name, value))
             return tl::unexpected(Http1FieldError::Malformed);
         fields.remove_prefix(end + 2);
         if (request && common::EqualsAsciiCI(name, "Host")) {
@@ -767,6 +789,23 @@ tl::expected<Http1Fields, Http1FieldError> ParseHttp1Fields(
             has_length = true;
             if (!ReadContentLengths(value, length))
                 return tl::unexpected(Http1FieldError::Malformed);
+        } else if (common::EqualsAsciiCI(name, "Connection")) {
+            result.connection_close |= HeaderValueContainsTokenCI(value, "close");
+            result.connection_upgrade |= HeaderValueContainsTokenCI(value, "upgrade");
+        } else if (common::EqualsAsciiCI(name, "Upgrade")) {
+            if (!result.seen_upgrade) {
+                result.seen_upgrade = true;
+                result.first_upgrade_websocket =
+                    common::EqualsAsciiCI(common::TrimAscii(value), "websocket");
+            }
+        } else if (request && common::EqualsAsciiCI(name, "Expect")) {
+            result.expect_100_continue |= HeaderValueContainsTokenCI(value, "100-continue");
+        } else if (request && common::EqualsAsciiCI(name, "Sec-WebSocket-Key")) {
+            if (result.ws_key) result.duplicate_ws_key = true;
+            else result.ws_key = common::TrimAscii(value);
+        } else if (request && common::EqualsAsciiCI(name, "Sec-WebSocket-Version")) {
+            if (result.ws_version) result.duplicate_ws_version = true;
+            else result.ws_version = common::TrimAscii(value);
         }
     }
     if (request && http11 && !result.host)
@@ -827,7 +866,7 @@ net::awaitable<tl::expected<void, common::ErrorCode>> ReadHttp1Response(
         if ((!http11 && version != "HTTP/1.0") ||
             token.size() != 3 || ec != std::errc{} ||
             end != token.data() + token.size() || status < 100 || status > 599 ||
-            !IsValidHttpHeaderValue(rest))
+            !common::IsValidHttpHeaderValue(rest))
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
 
         const auto fields = ParseHttp1Fields(text.substr(line.size() + 2), http11,
@@ -840,6 +879,9 @@ net::awaitable<tl::expected<void, common::ErrorCode>> ReadHttp1Response(
         if (status < 200 && status != 101) continue;
         response.status = status;
         response.framing = fields->framing.value_or(Http1BodyUntilClose{});
+        response.keep_alive = http11 && !fields->connection_close &&
+            !std::holds_alternative<Http1BodyUntilClose>(response.framing);
+        response.has_websocket_upgrade = fields->HasWebSocketUpgrade();
         co_return tl::expected<void, common::ErrorCode>{};
     }
 }
@@ -1269,8 +1311,8 @@ net::awaitable<tl::expected<Http1Request, common::ErrorCode>> ReadHttp1Request(
         PublicHttpTargetForLog(request.host),
         request.head.size);
     const bool valid_line = (http11 || request.line.version == "HTTP/1.0") &&
-        IsValidHttpHeaderName(request.line.method) &&
-        IsValidHttpHeaderValue(request.start_line);
+        common::IsValidHttpHeaderName(request.line.method) &&
+        common::IsValidHttpHeaderValue(request.start_line);
     if (!fields || !valid_line) {
         const bool unsupported = valid_line && fields.error() == Http1FieldError::UnsupportedCoding;
         constexpr std::string_view kBadRequest =
@@ -1283,6 +1325,13 @@ net::awaitable<tl::expected<Http1Request, common::ErrorCode>> ReadHttp1Request(
                                             : common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
     request.body_framing = fields->framing;
+    request.keep_alive = http11 && !fields->connection_close;
+    request.expect_100_continue = http11 && fields->expect_100_continue;
+    request.has_websocket_upgrade = fields->HasWebSocketUpgrade();
+    request.ws_key = fields->ws_key.value_or(std::string_view{});
+    request.ws_version = fields->ws_version.value_or(std::string_view{});
+    request.duplicate_ws_key = fields->duplicate_ws_key;
+    request.duplicate_ws_version = fields->duplicate_ws_version;
     co_return std::move(request);
 }
 
@@ -1314,9 +1363,9 @@ ExecuteHttp1UpgradeClientHandshake(
     uint64_t conn_id,
     std::string_view host,
     std::string_view path,
-    const HttpHeaders* headers,
+    const common::HttpHeaders* headers,
     std::string_view ws_key) {
-    const std::string_view req_path = EffectiveHttpPath(path);
+    const std::string_view req_path = common::EffectiveHttpPath(path);
     {
         size_t reserve_size =
             (ws_key.empty() ? 96 : 160) + req_path.size() + host.size() + ws_key.size();
@@ -1362,7 +1411,7 @@ ExecuteHttp1UpgradeClientHandshake(
         LOG_CONN_DEBUG(conn_id, "{} client upgrade rejected", scope);
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
-    if (!HasWebSocketUpgradeHeaders(parsed.head.Text())) {
+    if (!parsed.has_websocket_upgrade) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
     co_return std::move(parsed.head);
@@ -1403,7 +1452,7 @@ void LogPathMismatch(std::string_view scope,
     LOG_CONN_DEBUG(conn_id,
         "{} path mismatch expected='{}' actual='{}'",
         scope,
-        PublicHttpTargetForLog(EffectiveHttpPath(configured_path)),
+        PublicHttpTargetForLog(common::EffectiveHttpPath(configured_path)),
         PublicHttpTargetForLog(target));
 }
 
@@ -1421,7 +1470,7 @@ net::awaitable<TransportBuildResult> DoHttp1ServerHandshake(
         co_return tl::unexpected(request.error());
     }
     const Http1RequestLine& line = request->line;
-    if (line.method.empty() || !PathPrefixMatchesSegment(cfg.path, line.target)) {
+    if (line.method.empty() || !common::PathPrefixMatchesSegment(cfg.path, line.target)) {
         LogPathMismatch(kScope, conn_id, cfg.path, line.target);
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
@@ -1433,7 +1482,7 @@ net::awaitable<TransportBuildResult> DoHttp1ServerHandshake(
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
     if (RejectHostMismatch(kScope, conn_id,
-                           ResolveConfiguredHttpHost(cfg.host, &cfg.headers),
+                           common::ResolveConfiguredHttpHost(cfg.host, &cfg.headers),
                            request->host)) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
@@ -1465,7 +1514,7 @@ net::awaitable<TransportBuildResult> DoHttp1ServerHandshake(
 
     MoveReadAhead(*stream, request->head);
     LOG_CONN_DEBUG(conn_id, "HTTP server handshake completed (path={})",
-                   PublicHttpTargetForLog(EffectiveHttpPath(cfg.path)));
+                   PublicHttpTargetForLog(common::EffectiveHttpPath(cfg.path)));
     co_return std::move(stream);
 }
 
@@ -1474,7 +1523,7 @@ net::awaitable<TransportBuildResult> DoHttp1ClientHandshake(
     const HttpConfig& cfg,
     std::string_view host,
     uint64_t conn_id) {
-    const std::string_view req_path = EffectiveHttpPath(cfg.path);
+    const std::string_view req_path = common::EffectiveHttpPath(cfg.path);
     const std::string_view method = cfg.method.empty()
         ? std::string_view("PUT") : std::string_view(cfg.method);
     {
@@ -1530,11 +1579,11 @@ net::awaitable<TransportBuildResult> DoHttpUpgradeServerHandshake(
         co_return tl::unexpected(request.error());
     }
     if (!request->start_line.starts_with("GET ") ||
-        !PathMatchesExactly(cfg.path, request->line.target)) {
+        !common::PathMatchesExactly(cfg.path, request->line.target)) {
         LogPathMismatch(kScope, conn_id, cfg.path, request->line.target);
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
-    if (!HasWebSocketUpgradeHeaders(request->head.Text())) {
+    if (!request->has_websocket_upgrade) {
         LOG_CONN_DEBUG(conn_id, "HTTPUpgrade server received invalid upgrade headers");
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
@@ -1543,7 +1592,7 @@ net::awaitable<TransportBuildResult> DoHttpUpgradeServerHandshake(
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
     if (RejectHostMismatch(kScope, conn_id,
-                           ResolveConfiguredHttpHost(cfg.host, &cfg.headers),
+                           common::ResolveConfiguredHttpHost(cfg.host, &cfg.headers),
                            request->host)) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
@@ -1557,7 +1606,7 @@ net::awaitable<TransportBuildResult> DoHttpUpgradeServerHandshake(
 
     MoveReadAhead(*stream, request->head);
     LOG_CONN_DEBUG(conn_id, "HTTPUpgrade server handshake completed (path={})",
-                   PublicHttpTargetForLog(EffectiveHttpPath(cfg.path)));
+                   PublicHttpTargetForLog(common::EffectiveHttpPath(cfg.path)));
     co_return std::move(stream);
 }
 
@@ -1566,9 +1615,9 @@ net::awaitable<TransportBuildResult> DoHttpUpgradeClientHandshake(
     const HttpUpgradeConfig& cfg,
     std::string_view host,
     uint64_t conn_id) {
-    const std::string_view req_path = EffectiveHttpPath(cfg.path);
+    const std::string_view req_path = common::EffectiveHttpPath(cfg.path);
     const std::string_view effective_host =
-        ResolveConfiguredHttpHost(cfg.host, &cfg.headers, host);
+        common::ResolveConfiguredHttpHost(cfg.host, &cfg.headers, host);
     auto head = co_await ExecuteHttp1UpgradeClientHandshake(
         *stream, "HTTPUpgrade", conn_id, effective_host, req_path, &cfg.headers);
     if (!head) {
@@ -1593,33 +1642,35 @@ net::awaitable<TransportBuildResult> DoWsServerHandshake(
         co_return tl::unexpected(request.error());
     }
     const std::string_view text = request->head.Text();
-    if (!HasWebSocketUpgradeHeaders(text)) {
+    if (!request->has_websocket_upgrade) {
         LOG_CONN_DEBUG(conn_id, "WebSocket server missing 'Upgrade: websocket' header");
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
     if (!request->start_line.starts_with("GET ") ||
         !request->start_line.ends_with(" HTTP/1.1") ||
-        common::TrimAscii(ExtractHeaderValueCI(text, "Sec-WebSocket-Version")) != "13") {
+        request->duplicate_ws_version ||
+        request->ws_version != "13") {
         LOG_CONN_DEBUG(conn_id, "WebSocket server received invalid upgrade request");
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
     if (request->MayHaveBody()) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
-    if (!PathMatchesExactly(ws_cfg.path, request->line.target)) {
+    if (!common::PathMatchesExactly(ws_cfg.path, request->line.target)) {
         LogPathMismatch(kScope, conn_id, ws_cfg.path, request->line.target);
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
     if (RejectHostMismatch(kScope, conn_id,
-                           ResolveConfiguredHttpHost({}, &ws_cfg.headers),
+                           common::ResolveConfiguredHttpHost({}, &ws_cfg.headers),
                            request->host)) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
 
-    // RFC 6455 4.2.1: the key is a base64-encoded 16-byte nonce.
-    const std::string_view ws_key = common::TrimAscii(ExtractHeaderValueCI(text, "Sec-WebSocket-Key"));
+    // RFC 6455 4.2.1: the key is a singleton base64-encoded 16-byte nonce.
+    const std::string_view ws_key = request->ws_key;
     std::array<uint8_t, 18> decoded_key;
-    if (ws_key.size() != 24 || ws_key[22] != '=' || ws_key[23] != '=' ||
+    if (request->duplicate_ws_key || ws_key.size() != 24 ||
+        ws_key[22] != '=' || ws_key[23] != '=' ||
         EVP_DecodeBlock(decoded_key.data(),
             reinterpret_cast<const uint8_t*>(ws_key.data()), 24) != 18) {
         LOG_CONN_DEBUG(conn_id, "WebSocket server received invalid Sec-WebSocket-Key header");
@@ -1655,7 +1706,7 @@ net::awaitable<TransportBuildResult> DoWsServerHandshake(
         ws->SetPendingMultiBuffer(std::move(read_ahead));
     }
     LOG_CONN_DEBUG(conn_id, "WebSocket server handshake completed (path={} pending={})",
-                   PublicHttpTargetForLog(EffectiveHttpPath(ws_cfg.path)),
+                   PublicHttpTargetForLog(common::EffectiveHttpPath(ws_cfg.path)),
                    pending_bytes);
     co_return std::unique_ptr<AsyncStream>(std::move(ws));
 }

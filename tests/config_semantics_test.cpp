@@ -148,6 +148,23 @@ INSTANTIATE_TEST_SUITE_P(
         InboundEndpointCase{"DistinctPorts", "auto", 12002, "127.0.0.1", 12001, false}),
     [](const testing::TestParamInfo<InboundEndpointCase>& test) { return test.param.name; });
 
+TEST(ConfigSemantics, AllowsTcpAndQuicCoexistenceOnSamePortWhileRejectingUdpOverlap) {
+    auto vless_tcp = Inbound("vless-tcp", "0.0.0.0", 443);
+    vless_tcp.protocol = "vless";
+    auto hy2_quic = Inbound("hy2-quic", "0.0.0.0", 443);
+    hy2_quic.protocol = "hysteria2";
+    const std::vector coexist{vless_tcp, hy2_quic};
+    EXPECT_TRUE(infra::ValidateStaticInboundSemantics(coexist).Ok());
+
+    auto ss_both = Inbound("ss-both", "0.0.0.0", 443);
+    ss_both.protocol = "shadowsocks";
+    const std::vector udp_conflict{hy2_quic, ss_both};
+    const auto conflict_result = infra::ValidateStaticInboundSemantics(udp_conflict);
+    EXPECT_EQ(conflict_result.error, infra::StaticInboundSemanticError::DuplicateEndpoint);
+    EXPECT_EQ(conflict_result.index, 1U);
+    EXPECT_EQ(conflict_result.conflicting_index, 0U);
+}
+
 TEST(ConfigSemantics, PanelTagsDistinguishPanelAndNodeIdentity) {
     const auto first = common::BuildPanelNodeTag("same-panel", 1, "vmess", 12001);
     EXPECT_NE(first, common::BuildPanelNodeTag("same-panel", 2, "vmess", 12001));

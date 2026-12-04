@@ -1,39 +1,18 @@
 #pragma once
 
 #include "common/allocator.hpp"
+#include "common/hash.hpp"
 
 #include <openssl/mem.h>
-#include <openssl/rand.h>
-#include <openssl/siphash.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <unordered_map>
 #include <utility>
 
 // 带 TTL 与容量上限的密钥化过期表：防重放会话键（VMess）、SS2022 Salt 与 0-RTT 票据（VLESS）共用。
 namespace common {
-
-// 对端可控的定长键按进程随机种子做 SipHash，防止哈希洪泛。
-struct SecretKeyedHash {
-    std::array<uint64_t, 2> key{};
-
-    [[nodiscard]] static SecretKeyedHash Random() noexcept {
-        SecretKeyedHash hash;
-        if (RAND_bytes(reinterpret_cast<uint8_t*>(hash.key.data()), sizeof(hash.key)) != 1) {
-            // 没有随机种子时整个防重放前提不成立，不可降级继续服务。
-            std::abort();
-        }
-        return hash;
-    }
-
-    template <size_t N>
-    [[nodiscard]] size_t operator()(const std::array<uint8_t, N>& value) const noexcept {
-        return static_cast<size_t>(SIPHASH_24(key.data(), value.data(), N));
-    }
-};
 
 struct TimingSafeEqual {
     template <size_t N>
@@ -63,12 +42,10 @@ public:
     };
 
     explicit ExpiringKeyedMap(size_t capacity)
-        : entries_(0, SecretKeyedHash::Random(), TimingSafeEqual{})
-        , capacity_(capacity) {}
+        : capacity_(capacity) {}
     ExpiringKeyedMap(const ExpiringKeyedMap&) = delete;
     ExpiringKeyedMap& operator=(const ExpiringKeyedMap&) = delete;
 
-    [[nodiscard]] SecretKeyedHash hash_function() const noexcept { return entries_.hash_function(); }
     [[nodiscard]] size_t size() const noexcept { return entries_.size(); }
     [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
@@ -94,7 +71,6 @@ public:
     Entry* Insert(const Key& key, TimePoint expires_at, Value value, OnErase&& on_erase = {}) {
         if (capacity_ == 0 || entries_.find(key) != entries_.end()) return nullptr;
         while (entries_.size() >= capacity_) EvictOldest(on_erase);
-        CheckTestAllocationFault();
         auto [it, inserted] = entries_.try_emplace(key, Entry{expires_at, std::move(value)});
         if (!inserted) return nullptr;
         it->second.key = &it->first;
@@ -133,7 +109,7 @@ private:
         entry.previous = entry.next = nullptr;
     }
 
-    std::unordered_map<Key, Entry, SecretKeyedHash, TimingSafeEqual> entries_;
+    std::unordered_map<Key, Entry, ProcessSipHash, TimingSafeEqual> entries_;
     size_t capacity_;
     Entry* first_ = nullptr;
     Entry* last_ = nullptr;

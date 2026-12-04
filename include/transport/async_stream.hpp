@@ -232,6 +232,9 @@ public:
      * @return true 如果连接仍然有效
      */
     virtual bool IsOpen() const = 0;
+    // Non-blocking check that an idle keep-alive byte stream has no unread
+    // buffered bytes, errors, shutdowns, or peer EOF/RST waiting in the socket.
+    [[nodiscard]] virtual bool IsCleanForIdlePool() const noexcept { return false; }
     virtual void PrependReadBytes(std::span<const uint8_t> data);
     virtual void PrependReadMultiBuffer(common::MultiBuffer&& mb);
 
@@ -241,6 +244,7 @@ public:
 
     void SetIdleTimeout(std::chrono::seconds timeout) override;
     void SetWriteTimeout(std::chrono::seconds timeout) override;
+    void TouchActivity() noexcept;
     void SetAbortiveClose(bool enable = true) noexcept;
     // Shared byte transports can finish a started write when a logical caller
     // is cancelled. Explicit socket cancellation, closure and timeouts still act.

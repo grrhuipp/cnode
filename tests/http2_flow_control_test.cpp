@@ -245,6 +245,7 @@ TEST(Http2FlowControl, ClientWaitsForPeerWindows) {
     RawPeer peer(server, 24);
     RunUntil(io, [&] { peer.Poll(); return peer.HasHeaders(1) || finished; },
              "client request headers missing");
+    EXPECT_EQ(peer.WindowCredit(0), (8u << 20) - kDefaultWindow);
     // Empty SETTINGS keeps the 65535-octet defaults; 0x88 is :status 200.
     peer.Write(Frame(4, 0, 0) + Frame(1, 4, 1, "\x88"));
     RunUntil(io, [&] { peer.Poll(); return peer.DataBytes(1) >= kDefaultWindow || finished; },
@@ -277,8 +278,9 @@ TEST(Http2FlowControl, ClientWaitsForPeerWindows) {
 // gRPC client whose writer stays parked on send credit, so its frame pump is
 // what consumes the peer's frames while no reader runs.
 struct ParkedWriterClient {
-    explicit ParkedWriterClient(net::io_context& io)
+    explicit ParkedWriterClient(net::io_context& io, std::optional<uint32_t> recv_window = kDefaultWindow)
         : io_(io), acceptor(io, {net::ip::address_v4::loopback(), 0}), dialed(io), server(io) {
+        settings.grpc.initial_window_size = recv_window;
         dialed.connect(acceptor.local_endpoint());
         acceptor.accept(server);
         auto client = [this, raw = std::make_unique<::transport::TcpStream>(std::move(dialed))]()

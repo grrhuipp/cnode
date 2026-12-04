@@ -156,7 +156,6 @@ struct transport::TimeoutScheduler::Impl {
             }
             return;
         }
-        common::CheckTestAllocationFault();
         SetTimerFd(deadline);
         timer.async_wait(net::posix::stream_descriptor::wait_read,
                          [this](const IoErrorCode& ec) { OnTimer(ec); });
@@ -166,7 +165,6 @@ struct transport::TimeoutScheduler::Impl {
             return;
         }
         timer.expires_at(deadline);
-        common::CheckTestAllocationFault();
         timer.async_wait([this](const IoErrorCode& ec) { OnTimer(ec); });
 #endif
         armed_deadline = deadline;

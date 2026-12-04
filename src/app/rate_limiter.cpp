@@ -118,6 +118,18 @@ net::awaitable<ConnectionLimiter::Admission> ConnectionLimiter::ReservePhysical(
 }
 
 
+bool ConnectionLimiter::HasActiveCredentialBan() const noexcept {
+    return core_->HasActiveCredentialBan();
+}
+
+bool ConnectionLimiter::HasActiveIpBan() const noexcept {
+    return core_->HasActiveIpBan();
+}
+
+bool ConnectionLimiter::AdmissionClosed() const noexcept {
+    return coordinator_->AdmissionClosed();
+}
+
 AuthCredentialKey ConnectionLimiter::FingerprintCredential(
     std::string_view tag, std::span<const uint8_t> credential,
     uint64_t credential_revision) const noexcept {

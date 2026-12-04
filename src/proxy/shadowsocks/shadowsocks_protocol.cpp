@@ -4,7 +4,7 @@
 
 #include "common/binary_text_codec.hpp"
 #include "common/constants.hpp"
-#include "transport/http_headers.hpp"
+#include "common/http_headers.hpp"
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hkdf.h>
@@ -18,33 +18,6 @@
 #include <utility>
 
 namespace proxy {
-
-// ============================================================================
-// ParseCipherMethod
-// ============================================================================
-std::optional<SsCipherInfo> ParseCipherMethod(std::string_view method) {
-
-    if (common::EqualsAsciiCI(method, common::kAes128Gcm)) {
-        return SsCipherInfo{SsCipherType::AES_128_GCM, 16, 16};
-    }
-    if (common::EqualsAsciiCI(method, common::kAes256Gcm)) {
-        return SsCipherInfo{SsCipherType::AES_256_GCM, 32, 32};
-    }
-    if (common::EqualsAsciiCI(method, common::kChacha20IetfPoly1305) ||
-        common::EqualsAsciiCI(method, "chacha20-poly1305")) {
-        return SsCipherInfo{SsCipherType::CHACHA20_POLY1305, 32, 32};
-    }
-    if (common::EqualsAsciiCI(method, common::kSs2022Blake3Aes128Gcm)) {
-        return SsCipherInfo{SsCipherType::AES_128_GCM_2022, 16, 16};
-    }
-    if (common::EqualsAsciiCI(method, common::kSs2022Blake3Aes256Gcm)) {
-        return SsCipherInfo{SsCipherType::AES_256_GCM_2022, 32, 32};
-    }
-    if (common::EqualsAsciiCI(method, common::kSs2022Blake3Chacha20Poly1305)) {
-        return SsCipherInfo{SsCipherType::CHACHA20_POLY1305_2022, 32, 32};
-    }
-    return std::nullopt;
-}
 
 bool Is2022Cipher(SsCipherType type) noexcept {
     switch (type) {

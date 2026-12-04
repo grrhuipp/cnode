@@ -22,17 +22,11 @@
 namespace {
 bool fail_cipher_context = false;
 }
-#if defined(CNODE_WRAP_MALLOC)
-extern "C" void* __real_malloc(size_t);
-extern "C" void* __wrap_malloc(size_t size) {
-    return __real_malloc(size);
-}
 extern "C" EVP_AEAD_CTX* __real_EVP_AEAD_CTX_new(const EVP_AEAD*, const uint8_t*, size_t, size_t);
 extern "C" EVP_AEAD_CTX* __wrap_EVP_AEAD_CTX_new(
     const EVP_AEAD* cipher, const uint8_t* key, size_t key_size, size_t tag_size) {
     return fail_cipher_context ? nullptr : __real_EVP_AEAD_CTX_new(cipher, key, key_size, tag_size);
 }
-#endif
 
 namespace {
 
@@ -222,12 +216,10 @@ public:
         common::MultiBuffer raw;
         EXPECT_TRUE((raw.AppendSpan({wire_.data() + offset_, count}))) << "wire input allocation failed";
         offset_ += count;
-#ifdef CNODE_TEST_ALLOCATOR
         if (fail_payload_allocation) {
             fail_payload_allocation = false;
             common::reject_next_process_allocation = true;
         }
-#endif
         co_return raw;
     }
 
@@ -413,7 +405,6 @@ TEST(ShadowsocksStreamCrypto, ResetKeyAllowsIndependentAuthenticationTrials) {
               !trials.Decrypt(nonce.data(), ciphertext.data(), ciphertext.size(), decoded.data()))) << "reused authentication context accepted wrong key";
     }
 }
-#ifdef CNODE_WRAP_MALLOC
 TEST(ShadowsocksStreamCrypto, ContextAllocationFailureRejectsConstruction) {
     struct FaultReset {
         ~FaultReset() { fail_cipher_context = false; }
@@ -426,14 +417,14 @@ TEST(ShadowsocksStreamCrypto, ContextAllocationFailureRejectsConstruction) {
     fail_cipher_context = false;
     EXPECT_TRUE((failed)) << "EVP allocation failure created usable SS state";
 }
-#endif
-#ifdef CNODE_TEST_ALLOCATOR
+
 TEST(ShadowsocksStreamCrypto, PayloadAllocationFailureRetiresReaderWithoutPlaintext) {
     proxy::SsAeadCipher encoder(proxy::SsCipherType::AES_256_GCM, kRecordKey.data(), 32);
     std::vector<uint8_t> wire;
     uint64_t counter = 0;
     const std::vector<uint8_t> large_plain(common::Buffer::kSize + 1, 0x5a);
     AppendRecord(encoder, counter, large_plain, wire);
+    wire.push_back(0);
     net::io_context io;
     WireReader source(wire);
     source.fail_payload_allocation = true;
@@ -456,7 +447,6 @@ TEST(ShadowsocksStreamCrypto, PayloadAllocationFailureRetiresReaderWithoutPlaint
     io.run();
     done.get();
 }
-#endif
 
 }  // namespace
 

@@ -1,13 +1,20 @@
 #pragma once
 
 #include "transport/async_stream.hpp"
+#include "transport/async_write_gate.hpp"
 #include "transport/tcp_stream.hpp"
+#include <openssl/bio.h>
 #include <openssl/ssl.h>
+#include <cstdint>
+#include <exception>
 #include <memory>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 
 namespace transport {
@@ -130,6 +137,7 @@ public:
     void CloseAbortive() override;
     void Cancel() noexcept override;
     bool IsOpen() const override;
+    [[nodiscard]] bool IsCleanForIdlePool() const noexcept override;
 
     // Return decrypted handshake read-ahead before OpenSSL's unread plaintext.
     // Never forwards these bytes to the TCP ciphertext layer.
@@ -144,7 +152,96 @@ protected:
     const TcpStream* BaseTcpStream() const override;
 
 private:
-    struct Impl;
+    struct Impl final : private common::CancellationSubscription {
+        using Gate = AsyncWriteGate;
+        enum class Kind { Handshake, Read, Write, Shutdown };
+
+        struct Invocation {
+            static constexpr std::size_t kOutputLimit = 64 * 1024;
+            std::optional<std::vector<uint8_t>> output;
+            IoErrorCode transport_error;
+            std::exception_ptr failure;
+            std::uint64_t generation = 0;
+            std::uint32_t library_error = 0;
+            int ssl_error = SSL_ERROR_NONE;
+            int result = 0;
+            bool write_blocked = false;
+        };
+
+        struct OutputTurn {
+            explicit OutputTurn(Impl& owner);
+            ~OutputTurn();
+            Impl& owner;
+            OutputTurn* previous;
+            OutputTurn* next = nullptr;
+            std::optional<common::SignalChannel> wake;
+        };
+
+        struct InputWait {
+            InputWait(Impl& owner, net::cancellation_slot parent);
+            ~InputWait();
+            Impl& owner;
+            transport::CancellationBridge bridge;
+        };
+
+        struct ActiveDirection {
+            explicit ActiveDirection(bool& active) : active(active) {
+                if (active) throw std::logic_error("concurrent TLS operations in one direction");
+                active = true;
+            }
+            ~ActiveDirection() { active = false; }
+            bool& active;
+        };
+
+        Impl(std::unique_ptr<TcpStream> inner, const SslContext& context, bool server);
+        ~Impl();
+
+        void OnCancellation(common::Cancellation event) noexcept override;
+        void CheckCancellation(std::uint64_t epoch) const;
+        void Abort() noexcept;
+        static int BioRead(BIO* bio, char* data, int size) noexcept;
+        static int BioWrite(BIO* bio, const char* data, int size) noexcept;
+        static long BioControl(BIO*, int command, long, void*) noexcept;
+        void Invoke(Invocation& call, Kind kind, net::mutable_buffer target,
+                    net::const_buffer source) noexcept;
+        [[noreturn]] void Fail(const Invocation& call);
+        net::awaitable<void> WaitForInput(std::uint64_t epoch, std::uint64_t generation,
+                                          bool deferred = false);
+        net::awaitable<void> FlushPendingOutput(
+            Invocation& call, Gate::Lease& lease, std::uint64_t epoch,
+            bool deferred, bool release_lease);
+        bool TryInvokeOnce(Kind kind, Gate::Lease& lease,
+                           std::optional<Invocation>& pending_call,
+                           std::uint64_t epoch, net::mutable_buffer target,
+                           net::const_buffer source, common::BufferGuard* allocated,
+                           int& sync_result);
+        net::awaitable<int> FinishPerform(
+            Kind kind, Gate::Lease lease, std::optional<Invocation> pending_call,
+            std::uint64_t epoch, bool deferred,
+            net::mutable_buffer target, net::const_buffer source,
+            common::BufferGuard* allocated);
+        net::awaitable<int> Perform(Kind kind);
+        net::awaitable<std::size_t> AsyncRead(net::mutable_buffer target);
+        net::awaitable<common::MultiBuffer> ReadMultiBuffer();
+        net::awaitable<void> Write(
+            std::span<const net::const_buffer> buffers,
+            common::MultiBuffer owned = {});
+
+        std::unique_ptr<TcpStream> tcp;
+        std::unique_ptr<SSL, decltype(&SSL_free)> ssl;
+        Gate engine_gate;
+        Gate input_gate;
+        common::MultiBuffer prepended_plaintext;
+        Invocation* invocation = nullptr;
+        OutputTurn* output_tail = nullptr;
+        transport::CancellationBridge* input_wait = nullptr;
+        std::uint64_t input_generation = 0;
+        std::uint64_t cancel_epoch = 0;
+        bool read_active = false;
+        bool write_active = false;
+        bool handshaking = false;
+        bool raw_read = false;
+    };
 
     net::awaitable<std::size_t> AsyncReadSlow(net::mutable_buffer buf);
     net::awaitable<common::MultiBuffer> ReadMultiBufferSlow();
@@ -152,7 +249,7 @@ private:
     SSL* NativeSsl() noexcept;
     const SSL* NativeSsl() const noexcept;
 
-    std::unique_ptr<Impl> impl_;
+    Impl impl_;
     bool is_server_ = false;
     bool handshake_done_ = false;
     bool shutdown_initiated_ = false;  // 防止多次 SSL_shutdown

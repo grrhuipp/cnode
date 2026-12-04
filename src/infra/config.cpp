@@ -1888,9 +1888,13 @@ StaticInboundSemanticValidation ValidateStaticInboundSemantics(
             }
         }
 
+        const auto claim = transport::EndpointClaim::ForProtocol(
+            inbound.port, inbound.listen, inbound.protocol);
         for (size_t previous = 0; previous < i; ++previous) {
-            if (inbounds[previous].port == inbound.port &&
-                inbounds[previous].listen.Overlaps(inbound.listen)) {
+            const auto previous_claim = transport::EndpointClaim::ForProtocol(
+                inbounds[previous].port, inbounds[previous].listen,
+                inbounds[previous].protocol);
+            if (previous_claim.ConflictsWith(claim)) {
                 return {
                     .error = StaticInboundSemanticError::DuplicateEndpoint,
                     .index = i,

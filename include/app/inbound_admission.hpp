@@ -19,7 +19,11 @@
 
 #include <tl/expected.hpp>
 
+#include <openssl/crypto.h>
+
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <optional>
 #include <span>
@@ -102,11 +106,51 @@ class AuthenticatedInbound;
 
 class InboundAuthentication {
 public:
-    InboundAuthentication(InboundAuthentication&&) noexcept = default;
+    InboundAuthentication(InboundAuthentication&& other) noexcept
+        : environment_(other.environment_)
+        , ctx_(other.ctx_)
+        , credential_(other.credential_)
+        , pending_credential_(other.pending_credential_) {
+        other.ClearPendingCredential();
+    }
     InboundAuthentication(const InboundAuthentication&) = delete;
+    ~InboundAuthentication() noexcept { ClearPendingCredential(); }
+
+    // Synchronous fast path when no active credential ban exists: defers SHA-256
+    // fingerprinting unless authentication later fails, and avoids allocating a
+    // coroutine frame on the common steady-state path.
+    [[nodiscard]] std::optional<common::ErrorCode>
+    TryVerifyCredentialSync(KeyedInboundCredential credential) noexcept {
+        const auto revision = UserStore::CredentialRevision(credential.protocol, ctx_->inbound.tag);
+        if (environment_->limiter.HasActiveCredentialBan()) {
+            return std::nullopt;
+        }
+        if (environment_->limiter.AdmissionClosed()) {
+            return common::ErrorCode::CANCELLED;
+        }
+        if (credential.raw.size() <= pending_credential_.bytes.size()) {
+            pending_credential_.revision = revision;
+            pending_credential_.size = static_cast<uint8_t>(credential.raw.size());
+            if (!credential.raw.empty()) {
+                std::memcpy(pending_credential_.bytes.data(),
+                            credential.raw.data(), credential.raw.size());
+            }
+            pending_credential_.valid = true;
+            credential_.reset();
+        } else {
+            ClearPendingCredential();
+            credential_ = environment_->limiter.FingerprintCredential(
+                ctx_->inbound.tag, credential.raw, revision);
+        }
+        return common::ErrorCode::OK;
+    }
 
     [[nodiscard]] net::awaitable<common::ErrorCode> VerifyCredential(KeyedInboundCredential credential) {
+        if (const auto sync = TryVerifyCredentialSync(credential)) {
+            return ReadyError(*sync);
+        }
         const auto revision = UserStore::CredentialRevision(credential.protocol, ctx_->inbound.tag);
+        ClearPendingCredential();
         credential_ = environment_->limiter.FingerprintCredential(ctx_->inbound.tag, credential.raw, revision);
         // The lazy operation owns the fingerprint, never the caller's raw bytes
         // or this movable phase value.
@@ -114,6 +158,7 @@ public:
     }
 
     [[nodiscard]] net::awaitable<common::ErrorCode> RejectCredential(std::string_view reason) {
+        MaterializePendingCredential();
         return RecordFailure(*environment_, *ctx_, reason, credential_, common::ErrorCode::PROTOCOL_AUTH_FAILED);
     }
 
@@ -121,11 +166,42 @@ public:
                                             std::optional<InboundRequestTarget> request) &&;
 
 private:
+    friend std::optional<tl::expected<InboundAuthentication, common::ErrorCode>>
+    TryBeginInboundAuthenticationSync(const AdmissionEnvironment&, common::Context&) noexcept;
     friend net::awaitable<tl::expected<InboundAuthentication, common::ErrorCode>>
     BeginInboundAuthentication(const AdmissionEnvironment&, common::Context&);
 
+    struct PendingCredential {
+        std::array<uint8_t, 64> bytes{};
+        uint64_t revision = 0;
+        uint8_t size = 0;
+        bool valid = false;
+    };
+
     InboundAuthentication(const AdmissionEnvironment& environment, common::Context& ctx) noexcept
         : environment_(&environment), ctx_(&ctx) {}
+
+    void ClearPendingCredential() noexcept {
+        if (pending_credential_.valid || pending_credential_.size != 0) {
+            OPENSSL_cleanse(pending_credential_.bytes.data(), pending_credential_.bytes.size());
+            pending_credential_.revision = 0;
+            pending_credential_.size = 0;
+            pending_credential_.valid = false;
+        }
+    }
+
+    void MaterializePendingCredential() noexcept {
+        if (!pending_credential_.valid) return;
+        credential_ = environment_->limiter.FingerprintCredential(
+            ctx_->inbound.tag,
+            {pending_credential_.bytes.data(), pending_credential_.size},
+            pending_credential_.revision);
+        ClearPendingCredential();
+    }
+
+    static net::awaitable<common::ErrorCode> ReadyError(common::ErrorCode code) {
+        co_return code;
+    }
 
     static net::awaitable<common::ErrorCode> CheckCredentialAdmission(
         const AdmissionEnvironment& environment, common::Context& ctx,
@@ -166,6 +242,7 @@ private:
     const AdmissionEnvironment* environment_;
     common::Context* ctx_;
     std::optional<AuthCredentialKey> credential_;
+    PendingCredential pending_credential_;
 };
 
 class AuthenticatedInbound {
@@ -176,6 +253,29 @@ public:
     [[nodiscard]] common::ErrorCode Reject(std::string_view reason, common::ErrorCode error) && {
         LogInboundRequestRejected(*ctx_, reason);
         return error;
+    }
+
+    // Synchronous fast path when device_limit == 0 or user_id <= 0.
+    // Returns std::nullopt only when async coordinator reservation is required.
+    [[nodiscard]] std::optional<tl::expected<UserOnlineSessionGuard, common::ErrorCode>>
+    TryAdmitSync() {
+        try {
+            auto sync = environment_->online_users.TryConnectSessionSync(
+                ctx_->inbound.tag, user_id_, ctx_->inbound.source_ip, device_limit_);
+            if (!sync) return std::nullopt;
+            if (!*sync) {
+                LOG_CONN_DEBUG(*ctx_, "User {} exceeded device limit ({})", user_id_, device_limit_);
+                LOG_ACCESS(common::FormatAccessLog(*ctx_, common::AccessStatus::Rejected, "device limit"));
+                return tl::expected<UserOnlineSessionGuard, common::ErrorCode>(
+                    tl::unexpected(common::ErrorCode::PERMISSION_DENIED));
+            }
+            LOG_CONN_DEBUG(*ctx_, "authentication succeeded from {}:{}",
+                           ctx_->inbound.source_ip, ctx_->inbound.source_port);
+            return tl::expected<UserOnlineSessionGuard, common::ErrorCode>(std::move(**sync));
+        } catch (...) {
+            return tl::expected<UserOnlineSessionGuard, common::ErrorCode>(
+                tl::unexpected(ClassifyInboundAdmissionException(std::current_exception())));
+        }
     }
 
     [[nodiscard]] net::awaitable<tl::expected<UserOnlineSessionGuard, common::ErrorCode>> Admit() && {
@@ -215,6 +315,7 @@ private:
 
 inline AuthenticatedInbound InboundAuthentication::Bind(
     const common::UserProfile& profile, std::optional<InboundRequestTarget> request) && {
+    ClearPendingCredential();
     ctx_->inbound.user_id = profile.user_id;
     ctx_->inbound.user_email = profile.email;
     ctx_->content.speed_limit = profile.speed_limit;
@@ -222,13 +323,33 @@ inline AuthenticatedInbound InboundAuthentication::Bind(
     return AuthenticatedInbound(*environment_, *ctx_, profile);
 }
 
-[[nodiscard]] inline net::awaitable<tl::expected<InboundAuthentication, common::ErrorCode>>
-BeginInboundAuthentication(const AdmissionEnvironment& environment, common::Context& ctx) {
+[[nodiscard]] inline std::optional<tl::expected<InboundAuthentication, common::ErrorCode>>
+TryBeginInboundAuthenticationSync(const AdmissionEnvironment& environment, common::Context& ctx) noexcept {
     ctx.inbound.user_id = 0;
     ctx.inbound.user_email.clear();
+    if (!environment.limiter.TracksAuthBan() || !ctx.inbound.HasProxyProtocolClientIP() ||
+        ctx.inbound.source_ip.empty()) {
+        return tl::expected<InboundAuthentication, common::ErrorCode>(
+            InboundAuthentication(environment, ctx));
+    }
+    if (!environment.limiter.HasActiveIpBan()) {
+        if (environment.limiter.AdmissionClosed()) {
+            return tl::expected<InboundAuthentication, common::ErrorCode>(
+                tl::unexpected(common::ErrorCode::CANCELLED));
+        }
+        return tl::expected<InboundAuthentication, common::ErrorCode>(
+            InboundAuthentication(environment, ctx));
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline net::awaitable<tl::expected<InboundAuthentication, common::ErrorCode>>
+BeginInboundAuthentication(const AdmissionEnvironment& environment, common::Context& ctx) {
+    if (auto sync = TryBeginInboundAuthenticationSync(environment, ctx)) {
+        co_return std::move(*sync);
+    }
     try {
-        if (environment.limiter.TracksAuthBan() && ctx.inbound.HasProxyProtocolClientIP() &&
-            co_await environment.limiter.IsBanned(ctx.inbound.tag, ctx.inbound.source_ip)) {
+        if (co_await environment.limiter.IsBanned(ctx.inbound.tag, ctx.inbound.source_ip)) {
             LOG_ACCESS(common::FormatAccessLog(ctx, common::AccessStatus::Rejected, "IP banned"));
             co_return tl::unexpected(common::ErrorCode::BLOCKED);
         }
@@ -240,31 +361,33 @@ BeginInboundAuthentication(const AdmissionEnvironment& environment, common::Cont
 
 struct NativeAssociationAdmission {
     ConnectionLimiter::Reservation connection;
-    ConnectionLimiter::Reservation ip;
     UserOnlineSessionGuard user_session;
 
     [[nodiscard]] static net::awaitable<std::optional<NativeAssociationAdmission>>
     Admit(const AdmissionEnvironment& environment, common::Context& ctx, AuthenticatedInbound bound) {
         NativeAssociationAdmission admitted;
-        for (auto scope : {ConnectionLimiter::ReservationScope::Physical, ConnectionLimiter::ReservationScope::ClientIp}) {
-            if (auto pending = ReserveInboundConnection(environment, scope, ctx)) {
-                auto admission = co_await std::move(*pending);
-                if (admission.reason != ConnectionLimiter::RejectReason::NONE) {
-                    RejectInboundAdmission(ctx, environment.stats, admission.reason);
-                    co_return std::nullopt;
-                }
-                (scope == ConnectionLimiter::ReservationScope::Physical ? admitted.connection : admitted.ip) =
-                    std::move(admission.reservation);
+        if (auto pending = ReserveInboundConnection(
+                environment, ConnectionLimiter::ReservationScope::PhysicalClientIp, ctx)) {
+            auto admission = co_await std::move(*pending);
+            if (admission.reason != ConnectionLimiter::RejectReason::NONE) {
+                RejectInboundAdmission(ctx, environment.stats, admission.reason);
+                co_return std::nullopt;
             }
+            admitted.connection = std::move(admission.reservation);
         }
-        auto session = co_await std::move(bound).Admit();
+        std::optional<tl::expected<UserOnlineSessionGuard, common::ErrorCode>> session =
+            bound.TryAdmitSync();
         if (!session) {
-            if (session.error() != common::ErrorCode::CANCELLED && session.error() != common::ErrorCode::SOCKET_EOF) {
+            session.emplace(co_await std::move(bound).Admit());
+        }
+        if (!*session) {
+            if (session->error() != common::ErrorCode::CANCELLED &&
+                session->error() != common::ErrorCode::SOCKET_EOF) {
                 environment.stats.OnError();
             }
             co_return std::nullopt;
         }
-        admitted.user_session = std::move(*session);
+        admitted.user_session = std::move(**session);
         co_return std::move(admitted);
     }
 };

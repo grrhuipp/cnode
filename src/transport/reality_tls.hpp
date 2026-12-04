@@ -80,7 +80,7 @@ struct RealityClientState {
     }
     RealityShortId short_id{};
     std::array<uint8_t, 32> auth_key{};
-    std::string spider_x;
+    std::string_view spider_x;
     const MLDSA65_public_key* mldsa65_verify_key = nullptr;
     std::vector<uint8_t> client_hello_raw;
     std::vector<uint8_t> server_hello_raw;

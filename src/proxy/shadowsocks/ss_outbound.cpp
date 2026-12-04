@@ -445,6 +445,11 @@ public:
         , response_state_(std::in_place_type<PendingResponseState>,
                           cipher_info, master_key, request_salt) {}
 
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        auto* reader = std::get_if<proxy::BodyReader>(&response_state_);
+        return reader && reader->TryReadMultiBuffer(out);
+    }
+
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
         if (auto* reader = std::get_if<proxy::BodyReader>(&response_state_)) {
             return reader->ReadMultiBuffer();
@@ -510,6 +515,7 @@ DialAndHandshakeShadowsocks(
         stream->StartPhaseDeadline(handshake_timeout);
     stream->SetIdleTimeout(handshake_timeout);
 
+    const bool uot_v2 = use_uot && *prepared.config.uot_version != proxy::UotVersion::V1;
     {
         const common::TargetAddress uot_magic_target = use_uot
             ? common::TargetAddress(proxy::MagicAddress(*prepared.config.uot_version), 0)
@@ -521,7 +527,7 @@ DialAndHandshakeShadowsocks(
             prepared.credentials.MasterKey(),
             prepared.credentials.PskChain(),
             *stream,
-            dialer.ForwardedMetadata(ctx));
+            uot_v2 ? common::ForwardedMetadataView{} : dialer.ForwardedMetadata(ctx));
         if (!request_writer_result) {
             const bool timed_out = proxy::ConsumeOutboundHandshakeTimeout(
                 *stream, outbound_protocol_deadline);
@@ -539,7 +545,7 @@ DialAndHandshakeShadowsocks(
             *stream);
     }
 
-    if (use_uot && *prepared.config.uot_version != proxy::UotVersion::V1) {
+    if (uot_v2) {
         auto request = proxy::EncodeUotRequest(
             false, ctx.outbound.target, dialer.ForwardedMetadata(ctx));
         if (!request) {
@@ -575,7 +581,7 @@ struct proxy::SsOutboundHandler::Session final : OutboundSession {
         std::optional<SsUdpRequest>,
         std::optional<ShadowsocksOutboundEndpoint>>
         target;
-    std::unique_ptr<UotEndpoint> uot;
+    std::optional<UotEndpoint> uot;
 
     Session(OutboundPrepareContext& context, const SsPreparedSettings& prepared) noexcept
         : context(context), prepared(prepared) {}
@@ -627,7 +633,7 @@ private:
         if (!dialed) co_return tl::unexpected(dialed.error());
         stream = std::move(*dialed);
         if (use_uot) {
-            uot = std::make_unique<UotEndpoint>(*endpoint, false, ctx.outbound.target);
+            uot.emplace(*endpoint, false, ctx.outbound.target);
             co_return uot->AsLink();
         }
         co_return endpoint->AsLink();

@@ -103,6 +103,9 @@ bool VlessEncryptionReader::EnableRawRead() noexcept {
 }
 
 net::awaitable<common::MultiBuffer> VlessEncryptionReader::ReadRawBytes() {
+    if (failure_) {
+        std::rethrow_exception(failure_);
+    }
     auto out = co_await src_.ReadMultiBuffer();
     if (out.byte_size() == 0) {
         common::ThrowIfCancelledOnEof(co_await net::this_coro::cancellation_state, "VLESS Encryption read cancelled");
@@ -157,6 +160,147 @@ size_t VlessEncryptionReader::OpenRecord(
     return *opened;
 }
 
+bool VlessEncryptionReader::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
+    if (failure_) {
+        return false;
+    }
+    if (raw_read_) {
+        common::MultiBuffer raw;
+        if (!src_.TryReadMultiBuffer(raw) || raw.byte_size() == 0) {
+            return false;
+        }
+        if (header_xor_) {
+            if (const auto bytes = raw.MutableFrontSpan();
+                !bytes.empty() && !header_xor_->XorInboundInPlace(bytes)) {
+                try {
+                    ThrowVlessEncryptionIoError("VLESS Encryption direct header xor failed");
+                } catch (...) {
+                    failure_ = std::current_exception();
+                }
+                return false;
+            }
+        }
+        out = std::move(raw);
+        return true;
+    }
+
+    try {
+        auto* aead = std::get_if<VlessEncryptionAead>(&keys_);
+        if (!aead) {
+            if (!src_.ReadBuffered(server_random_.data(), server_random_.size(), bytes_read_)) {
+                (void)src_.TryFillPending(server_random_.size() - bytes_read_);
+                if (!src_.ReadBuffered(server_random_.data(), server_random_.size(), bytes_read_)) {
+                    return false;
+                }
+            }
+            aead = &KeyDeferredRead(std::get<VlessEncryptionDeferredRead>(keys_));
+        }
+
+        for (;;) {
+            if (encrypted_size_ == 0) {
+                auto& header = read_header_;
+                if (!src_.ReadBuffered(header.data(), header.size(), header_read_)) {
+                    (void)src_.TryFillPending(header.size() - header_read_);
+                    if (!src_.ReadBuffered(header.data(), header.size(), header_read_)) {
+                        return false;
+                    }
+                }
+                DecodeLoadedRecordHeader();
+            }
+
+            if (bytes_read_ == 0 && read_record_.Empty()) {
+                if (src_.PendingBytes() < encrypted_size_ &&
+                    !src_.TryFillPending(encrypted_size_)) {
+                    return false;
+                }
+                if (auto sealed = src_.TakeFrontIfLen(encrypted_size_)) {
+                    auto encrypted_span = sealed->Bytes();
+                    if (header_xor_ && !header_xor_->XorInboundInPlace(encrypted_span)) {
+                        ThrowVlessEncryptionIoError("VLESS Encryption body xor state failed");
+                    }
+                    const auto opened = OpenRecord(*aead, encrypted_span, encrypted_span);
+                    header_read_ = 0;
+                    bytes_read_ = 0;
+                    encrypted_size_ = 0;
+                    if (opened == 0) {
+                        continue;
+                    }
+                    sealed->end = sealed->start + static_cast<uint32_t>(opened);
+                    out = common::MultiBuffer{std::move(sealed)};
+                    return true;
+                }
+                if (auto prefix = src_.MutablePrefixSpan(encrypted_size_); !prefix.empty()) {
+                    if (header_xor_ && !header_xor_->XorInboundInPlace(prefix)) {
+                        ThrowVlessEncryptionIoError("VLESS Encryption body xor state failed");
+                    }
+                    const size_t plain_cap = encrypted_size_ - kVlessEncryptionTagSize;
+                    if (plain_cap == 0) {
+                        uint8_t empty_plain = 0;
+                        (void)OpenRecord(*aead, prefix, {&empty_plain, 0});
+                        src_.DropBufferedPrefix(encrypted_size_);
+                        header_read_ = 0;
+                        bytes_read_ = 0;
+                        encrypted_size_ = 0;
+                        continue;
+                    }
+                    common::BufferGuard out_buf{common::Buffer::New(plain_cap)};
+                    if (!out_buf) {
+                        ThrowVlessEncryptionIoError("VLESS Encryption buffer allocation failed");
+                    }
+                    const auto opened = OpenRecord(
+                        *aead, prefix, out_buf->Tail().first(plain_cap));
+                    src_.DropBufferedPrefix(encrypted_size_);
+                    header_read_ = 0;
+                    bytes_read_ = 0;
+                    encrypted_size_ = 0;
+                    if (opened == 0) {
+                        continue;
+                    }
+                    out_buf->Produce(opened);
+                    out = common::MultiBuffer{std::move(out_buf)};
+                    return true;
+                }
+                (void)read_record_.Prepare(encrypted_size_);
+            }
+
+            uint8_t* record_bytes = read_record_.Data();
+            if (!src_.ReadBuffered(record_bytes, encrypted_size_, bytes_read_)) {
+                (void)src_.TryFillPending(encrypted_size_ - bytes_read_);
+                if (!src_.ReadBuffered(record_bytes, encrypted_size_, bytes_read_)) {
+                    return false;
+                }
+            }
+            auto encrypted_span = std::span<uint8_t>(record_bytes, encrypted_size_);
+            if (header_xor_ && !header_xor_->XorInboundInPlace(encrypted_span)) {
+                ThrowVlessEncryptionIoError("VLESS Encryption body xor state failed");
+            }
+            const auto opened = OpenRecord(*aead, encrypted_span, encrypted_span);
+            header_read_ = 0;
+            bytes_read_ = 0;
+            encrypted_size_ = 0;
+            if (opened == 0) {
+                read_record_.Reset();
+                continue;
+            }
+            common::MultiBuffer decoded;
+            if (!read_record_.TryAppendTo(opened, decoded)) {
+                throw IoSystemError(io_error::fault,
+                                    "VLESS Encryption buffer allocation failed");
+            }
+            out = std::move(decoded);
+            return true;
+        }
+    } catch (...) {
+        RejectDeferredTicket();
+        header_read_ = 0;
+        bytes_read_ = 0;
+        encrypted_size_ = 0;
+        read_record_.Reset();
+        failure_ = std::current_exception();
+        return false;
+    }
+}
+
 net::awaitable<common::MultiBuffer> VlessEncryptionReader::ReadMultiBuffer() {
     if (raw_read_) {
         return ReadRawBytes();
@@ -165,6 +309,9 @@ net::awaitable<common::MultiBuffer> VlessEncryptionReader::ReadMultiBuffer() {
 }
 
 net::awaitable<common::MultiBuffer> VlessEncryptionReader::ReadEncryptedMultiBuffer() {
+    if (failure_) {
+        std::rethrow_exception(failure_);
+    }
     try {
         auto* aead = std::get_if<VlessEncryptionAead>(&keys_);
         if (!aead) {

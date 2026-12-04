@@ -162,9 +162,9 @@ net::awaitable<DialResult> DialAndBuildTransport(
     const OutboundTransportTarget& target,
     std::span<const OutboundDialCandidate> candidates) {
 
-    DialResult tcp_result = candidates.size() == 1
-        ? co_await ConnectOutboundCandidate(io_context, candidates.front(), target.timeout)
-        : (co_await RaceOutboundCandidates(io_context, ctx.conn_id, candidates, target.timeout)).tcp;
+    auto connection = co_await ConnectOrRaceOutboundCandidates(
+        io_context, ctx.conn_id, candidates, target.timeout);
+    DialResult tcp_result = std::move(connection.tcp);
     if (!tcp_result.Ok()) {
         co_return tcp_result;
     }
@@ -464,6 +464,19 @@ net::awaitable<OutboundCandidateConnection> RaceOutboundCandidates(
         });
     race.group = nullptr;
     co_return OutboundCandidateConnection{.tcp = std::move(race.result), .candidate = race.winner};
+}
+
+net::awaitable<OutboundCandidateConnection> ConnectOrRaceOutboundCandidates(
+    net::io_context& io_context,
+    uint64_t conn_id,
+    std::span<const OutboundDialCandidate> candidates,
+    std::chrono::seconds timeout) {
+    if (candidates.size() == 1) {
+        auto tcp = co_await ConnectOutboundCandidate(io_context, candidates.front(), timeout);
+        const OutboundDialCandidate* winner = tcp.Ok() ? &candidates.front() : nullptr;
+        co_return OutboundCandidateConnection{.tcp = std::move(tcp), .candidate = winner};
+    }
+    co_return co_await RaceOutboundCandidates(io_context, conn_id, candidates, timeout);
 }
 
 __attribute__((weak)) net::awaitable<DialResult> DialOutboundTransport(

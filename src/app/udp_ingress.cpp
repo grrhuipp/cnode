@@ -33,165 +33,6 @@
 
 namespace app {
 
-namespace {
-// Rows inspected per wake; further due rows wait for the next event-loop turn.
-constexpr std::size_t kMaxChecks = 64;
-}
-
-UdpAssociationHook::TimePoint UdpAssociationExpiry(
-    UdpAssociationHook::TimePoint last_active, std::chrono::seconds idle_timeout) noexcept {
-    using TimePoint = UdpAssociationHook::TimePoint;
-    if (idle_timeout <= std::chrono::seconds::zero()) return TimePoint::max();
-    // Saturate instead of overflowing the clock: such a row never expires.
-    if (idle_timeout >= std::chrono::duration_cast<std::chrono::seconds>(
-            TimePoint::max() - last_active)) {
-        return TimePoint::max();
-    }
-    return last_active + idle_timeout;
-}
-
-UdpAssociationReclaimer::UdpAssociationReclaimer(
-    transport::TimeoutScheduler& scheduler,
-    void* failure_context,
-    FailureCallback on_failure) noexcept
-    : scheduler_(scheduler)
-    , failure_context_(failure_context)
-    , on_failure_(on_failure) {}
-
-UdpAssociationReclaimer::~UdpAssociationReclaimer() noexcept { Stop(); }
-
-void UdpAssociationReclaimer::ReserveRow() {
-    if (heap_.size() < heap_.capacity()) return;
-    heap_.reserve(std::max<std::size_t>(4, heap_.capacity() * 2));
-}
-
-void UdpAssociationReclaimer::Register(
-    UdpReclaimHook& hook, TimePoint deadline, UdpReclaimHook::Reclaim reclaim) noexcept {
-    if (stopped_) {
-        common::FailRuntime("udp-maintenance", "row registered after reclaimer stop");
-    }
-    if (hook.reclaim) {
-        common::FailRuntime("udp-maintenance", "reclaimer hook registered twice");
-    }
-    if (heap_.size() == heap_.capacity()) {
-        common::FailRuntime("udp-maintenance", "row registered without reserved capacity");
-    }
-    hook.reclaim = reclaim;
-    hook.deadline = deadline;
-    heap_.push_back(&hook);
-    SiftUp(heap_.size() - 1);
-    Schedule();
-}
-
-void UdpAssociationReclaimer::Rearm(UdpReclaimHook& hook, TimePoint deadline) noexcept {
-    if (!hook.reclaim) return;
-    hook.deadline = deadline;
-    Repair(hook.heap_index);
-    Schedule();
-}
-
-void UdpAssociationReclaimer::Unregister(UdpReclaimHook& hook) noexcept {
-    if (!hook.reclaim) return;
-    const auto index = hook.heap_index;
-    auto* last = heap_.back();
-    heap_.pop_back();
-    if (index != heap_.size()) {
-        Place(index, last);
-        Repair(index);
-    }
-    hook = {};
-    if (heap_.empty()) {
-        scheduler_.Cancel(*this);
-        // Idle Workers release the index storage.
-        decltype(heap_){}.swap(heap_);
-    } else {
-        Schedule();
-    }
-}
-
-void UdpAssociationReclaimer::Stop() noexcept {
-    if (stopped_) return;
-    stopped_ = true;
-    scheduler_.Cancel(*this);
-}
-
-void UdpAssociationReclaimer::OnTimeout() noexcept {
-    if (stopped_) return;
-    const auto now = std::chrono::steady_clock::now();
-    running_batch_ = true;
-    // Re-read the head each time: reclaiming may synchronously unlink other rows.
-    // The callback either unlinks its row or re-arms it no earlier than `now`.
-    for (std::size_t checks = 0;
-         checks < kMaxChecks && !heap_.empty() && heap_.front()->deadline < now; ++checks) {
-        auto& row = *heap_.front();
-        row.reclaim(row, now);
-    }
-    running_batch_ = false;
-    Schedule();
-}
-
-void UdpAssociationReclaimer::Schedule() noexcept {
-    if (stopped_ || failed_ || running_batch_) return;
-    if (heap_.empty() || heap_.front()->deadline == TimePoint::max()) {
-        scheduler_.Cancel(*this);
-        return;
-    }
-    const auto deadline = heap_.front()->deadline;
-    // A pending wake at or before the head is kept: a wake that finds nothing
-    // due only re-arms, so the event is moved earlier, never pushed back.
-    if (Valid() && armed_deadline_ <= deadline) return;
-    const auto now = std::chrono::steady_clock::now();
-    const auto delay = deadline <= now
-        ? std::chrono::milliseconds::zero()
-        : std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
-    try {
-        if (!scheduler_.ScheduleAfter(delay, *this))
-            common::FailRuntime("udp-maintenance", "association schedule refused after release");
-        armed_deadline_ = deadline;
-    } catch (...) {
-        failed_ = true;
-        if (on_failure_) on_failure_(failure_context_, std::current_exception());
-    }
-}
-
-void UdpAssociationReclaimer::Place(std::size_t index, UdpReclaimHook* hook) noexcept {
-    heap_[index] = hook;
-    hook->heap_index = index;
-}
-
-void UdpAssociationReclaimer::SiftUp(std::size_t index) noexcept {
-    auto* hook = heap_[index];
-    while (index != 0) {
-        const auto parent = (index - 1) / 2;
-        if (!(hook->deadline < heap_[parent]->deadline)) break;
-        Place(index, heap_[parent]);
-        index = parent;
-    }
-    Place(index, hook);
-}
-
-void UdpAssociationReclaimer::SiftDown(std::size_t index) noexcept {
-    auto* hook = heap_[index];
-    const auto size = heap_.size();
-    for (;;) {
-        auto child = index * 2 + 1;
-        if (child >= size) break;
-        if (child + 1 < size && heap_[child + 1]->deadline < heap_[child]->deadline) ++child;
-        if (!(heap_[child]->deadline < hook->deadline)) break;
-        Place(index, heap_[child]);
-        index = child;
-    }
-    Place(index, hook);
-}
-
-void UdpAssociationReclaimer::Repair(std::size_t index) noexcept {
-    if (index != 0 && heap_[index]->deadline < heap_[(index - 1) / 2]->deadline) {
-        SiftUp(index);
-    } else {
-        SiftDown(index);
-    }
-}
-
 std::span<const net::const_buffer>
 UdpIngress::PendingUdpReply::SendBuffers() const noexcept {
     return send_buffer.size() == 0
@@ -301,21 +142,66 @@ bool UdpIngress::HasReplyRoom(const SocketState& socket, size_t bytes) const noe
     return !WouldOverflowUdpQueue(socket.pending.size(), socket.queued_bytes, bytes);
 }
 
-net::awaitable<bool> UdpIngress::AwaitReplyRoom(SocketState& socket, ClientSession& session) {
-    socket.reply_waiters.push_back(&session);
+void UdpIngress::WakeEligibleReplyWaiters(SocketState& queue) noexcept {
+    size_t projected_datagrams = queue.pending.size();
+    size_t projected_bytes = queue.queued_bytes;
+    for (auto* waiter = queue.reply_waiters_head; waiter; waiter = waiter->next) {
+        if (waiter->woken) {
+            ++projected_datagrams;
+            projected_bytes = projected_bytes > kMaxQueuedUdpBytes - waiter->needed_bytes
+                ? kMaxQueuedUdpBytes
+                : projected_bytes + waiter->needed_bytes;
+            continue;
+        }
+        if (WouldOverflowUdpQueue(projected_datagrams, projected_bytes, waiter->needed_bytes)) {
+            break;
+        }
+        waiter->woken = true;
+        waiter->session->WakeReplyRoom();
+        ++projected_datagrams;
+        projected_bytes += waiter->needed_bytes;
+    }
+}
+
+net::awaitable<bool> UdpIngress::AwaitReplyRoom(
+    SocketState& socket, ClientSession& session, size_t needed_bytes) {
+    auto& signal = session.EnsureReplyRoomSignal();
+    UdpReplyWaiterNode node{
+        .session = &session,
+        .needed_bytes = std::min(needed_bytes, kMaxQueuedUdpBytes),
+        .prev = socket.reply_waiters_tail,
+        .next = nullptr,
+        .woken = false,
+    };
+    if (socket.reply_waiters_tail) socket.reply_waiters_tail->next = &node;
+    else socket.reply_waiters_head = &node;
+    socket.reply_waiters_tail = &node;
     struct Leave {
         SocketState& socket;
-        ClientSession* session;
-        ~Leave() { std::erase(socket.reply_waiters, session); }
-    } leave{socket, &session};
-    ReplyRoomWait watch(session.reply_room_signal_);
+        UdpReplyWaiterNode& node;
+        bool pass_baton = true;
+        ~Leave() noexcept {
+            if (node.prev) node.prev->next = node.next;
+            else socket.reply_waiters_head = node.next;
+            if (node.next) node.next->prev = node.prev;
+            else socket.reply_waiters_tail = node.prev;
+            node.prev = nullptr;
+            node.next = nullptr;
+            if (pass_baton && node.woken && socket.owner) {
+                UdpIngress::WakeEligibleReplyWaiters(socket);
+            }
+        }
+    } leave{socket, node};
+    ReplyRoomWait watch(signal);
     watch.Resubscribe(session.cancellation_);
     if (!watch.cancelled && !session.Closed()) {
-        auto [error] = co_await session.reply_room_signal_.async_receive(
+        auto [error] = co_await signal.async_receive(
             net::as_tuple(net::use_awaitable));
         if (error) co_return false;
     }
-    co_return !watch.cancelled && !session.Closed() && OwnsSocket(socket);
+    const bool ready = !watch.cancelled && !session.Closed() && OwnsSocket(socket);
+    if (ready) leave.pass_baton = false;
+    co_return ready;
 }
 
 bool UdpIngress::ReplyRoute::Send(proxy::UDPPacketView packet, const udp::endpoint& endpoint) {
@@ -335,7 +221,6 @@ UdpIngress::ClientSession::ClientSession(
     : association_(std::move(association))
     , budget_(&budget)
     , reader_signal_(io_context, 1)
-    , reply_room_signal_(io_context, 1)
     , reply_(std::move(reply))
     , reply_endpoint_(std::move(reply_endpoint))
     , session_owner_(std::move(session_owner))
@@ -352,6 +237,18 @@ UdpIngress::ClientSession::~ClientSession() noexcept {
 
 common::CancellationSource& UdpIngress::ClientSession::Cancellation() noexcept {
     return cancellation_;
+}
+
+void UdpIngress::ClientSession::SetIdleTimeout(std::chrono::seconds timeout) {
+    if (!association_hook_ || !reply_.owner) return;
+    association_hook_->idle_timeout = timeout;
+    reply_.owner->reclaimer_.Rearm(
+        *association_hook_,
+        UdpAssociationExpiry(association_hook_->last_active, timeout));
+}
+
+std::optional<tcp::endpoint> UdpIngress::ClientSession::LocalEndpoint() const {
+    return reply_.socket ? reply_.socket->local_endpoint : std::nullopt;
 }
 
 bool UdpIngress::ClientSession::Closed() const noexcept {
@@ -391,6 +288,10 @@ bool UdpIngress::ClientSession::Push(
     QueuedInput input{std::move(payload), payload_size, std::move(reservation)};
     input_queue_.push_back(std::move(input));
     queued_bytes_ += payload_size;
+    if (association_hook_ && association_hook_->socket) {
+        ++association_hook_->socket->input_datagrams;
+        association_hook_->socket->input_bytes += payload_size;
+    }
     WakeReader();
     return true;
 }
@@ -402,8 +303,13 @@ void UdpIngress::ClientSession::Close() noexcept {
 bool UdpIngress::ClientSession::TryReadMultiBuffer(common::MultiBuffer& out) noexcept {
     if (input_queue_.empty()) return false;
     auto input = std::move(input_queue_.front());
-    queued_bytes_ -= std::min(queued_bytes_, input.bytes);
+    const size_t removed = std::min(queued_bytes_, input.bytes);
+    queued_bytes_ -= removed;
     input_queue_.pop_front();
+    if (association_hook_ && association_hook_->socket) {
+        --association_hook_->socket->input_datagrams;
+        association_hook_->socket->input_bytes -= removed;
+    }
     out = std::move(input.payload);
     return true;
 }
@@ -458,9 +364,9 @@ UdpIngress::ClientSession::WriteMultiBuffer(common::MultiBuffer mb) {
 
     // The socket's reply queue is shared by its sessions: a burst waits for
     // room, holding back this session's outbound, rather than being lost.
-    while (!reply_.owner->HasReplyRoom(
-               *reply_.socket, datagram.payload_size + kReplyEncodingOverhead)) {
-        if (!co_await reply_.owner->AwaitReplyRoom(*reply_.socket, *this)) {
+    const size_t needed = datagram.payload_size + kReplyEncodingOverhead;
+    while (!reply_.owner->HasReplyRoom(*reply_.socket, needed)) {
+        if (!co_await reply_.owner->AwaitReplyRoom(*reply_.socket, *this, needed)) {
             mb.clear();
             throw IoSystemError(io_error::operation_aborted, "UDP client reply path closed");
         }
@@ -492,7 +398,7 @@ std::optional<UdpIngress::PendingUdpReply> UdpIngress::BeginReplySend(
     const size_t payload_size = front.payload_size;
     queue.queued_bytes -= payload_size;
     queue.pending.pop_front();
-    for (auto* waiter : queue.reply_waiters) (void)waiter->reply_room_signal_.try_send(IoErrorCode{});
+    WakeEligibleReplyWaiters(queue);
     queue.active_id = packet->id;
     queue.active_payload_size = payload_size;
     return packet;
@@ -525,11 +431,19 @@ void UdpIngress::SetLocalAssociation(const UdpAssociationHook& hook,
 
 void UdpIngress::Unlink(UdpClientSession& row) noexcept {
     const auto& hook = row.reclaim_hook;
-    if (hook.client_key && hook.client_key->session_id) {
-        if (hook.socket) {
+    if (auto* socket = hook.socket) {
+        if (hook.client_key && hook.client_key->session_id) {
             const auto& key = *hook.client_key;
-            hook.socket->associations.erase(
+            socket->associations.erase(
                 proxy::InboundDatagramAssociationKey{key.owner, *key.session_id, key.configuration});
+        }
+        if (socket->session_count > 0) --socket->session_count;
+        if (!row.link || row.link->Closed()) {
+            if (socket->closed_session_count > 0) --socket->closed_session_count;
+        }
+        if (row.link) {
+            socket->input_datagrams -= row.link->input_queue_.size();
+            socket->input_bytes -= row.link->queued_bytes_;
         }
     }
     reclaimer_.Unregister(row.reclaim_hook);
@@ -543,16 +457,23 @@ void UdpIngress::ClientSession::CloseWithError(common::ErrorCode error) noexcept
     }
     closed_ = true;
     terminal_error_ = error;
+    const size_t dropped_datagrams = input_queue_.size();
+    const size_t dropped_bytes = queued_bytes_;
+    input_queue_.clear();
+    queued_bytes_ = 0;
     if (relay_token_ && reply_.owner) reply_.owner->ReleaseOwnedSession(*this);
-    // Closure is the row's reclaim event. Re-arm before cancellation callbacks
-    // can re-enter the ingress and unlink the row.
+    // Closure is the row's reclaim event. Re-arm and update socket counters
+    // before cancellation callbacks can re-enter the ingress and unlink the row.
     if (auto* hook = association_hook_) {
+        if (auto* socket = hook->socket) {
+            ++socket->closed_session_count;
+            socket->input_datagrams -= dropped_datagrams;
+            socket->input_bytes -= dropped_bytes;
+        }
         hook->owner->SetLocalAssociation(*hook, nullptr);
         hook->owner->reclaimer_.Rearm(*hook, UdpAssociationHook::TimePoint::min());
     }
     cancellation_.Stop(error);
-    input_queue_.clear();
-    queued_bytes_ = 0;
     WakeReader();
 }
 
@@ -581,18 +502,11 @@ UdpIngress::ResourceStats UdpIngress::GetResourceStats() const noexcept {
     ResourceStats stats{};
     for (const auto& [identity, socket] : sockets_) {
         (void)identity;
-        for (const auto& [client_key, session] : socket->sessions) {
-            (void)client_key;
-            ++stats.associations;
-            if (!session.link || session.link->Closed()) {
-                ++stats.closed_associations;
-            }
-            if (session.link) {
-                stats.input_datagrams += session.link->input_queue_.size();
-                stats.input_bytes += session.link->queued_bytes_;
-            }
-        }
         const auto& queue = *socket;
+        stats.associations += queue.session_count;
+        stats.closed_associations += queue.closed_session_count;
+        stats.input_datagrams += queue.input_datagrams;
+        stats.input_bytes += queue.input_bytes;
         stats.reply_datagrams += queue.pending.size();
         stats.reply_bytes += queue.queued_bytes;
         if (queue.active_id != 0) {
@@ -749,7 +663,7 @@ net::awaitable<void> UdpIngress::RunNativeDispatch(ClientSessionPtr client_sessi
         *request.request_load,
         request.timeouts,
         std::move(request.profile),
-        transport::Link{client_session.get(), client_session.get()},
+        transport::Link{client_session.get(), client_session.get(), client_session.get()},
         request.context);
     client_session->Close();
 }
@@ -1382,7 +1296,10 @@ void UdpIngress::ClearReplyQueue(SocketState& socket) noexcept {
     socket.queued_bytes = 0;
     socket.active_id = 0;
     socket.active_payload_size = 0;
-    for (auto* waiter : socket.reply_waiters) common::TrySendNoexcept(waiter->reply_room_signal_);
+    for (auto* waiter = socket.reply_waiters_head; waiter; waiter = waiter->next) {
+        waiter->woken = true;
+        waiter->session->WakeReplyRoom();
+    }
 }
 
 bool UdpIngress::SendReply(const SocketStatePtr& socket, udp::endpoint endpoint,
@@ -1468,11 +1385,21 @@ UdpIngress::ClientSessionPtr UdpIngress::CreateClientSession(
         io_context, std::move(reply), std::move(reply_endpoint), std::move(owner),
         budget_, std::move(association), record);
     reclaimer_.ReserveRow();
-    common::CheckTestAllocationFault();
     auto [row, inserted] = socket->sessions.try_emplace(client_key);
     auto previous = std::move(row->second.link);
-    if (previous) previous->association_hook_ = nullptr;
-    if (!inserted) SetLocalAssociation(row->second.reclaim_hook, nullptr);
+    if (inserted) {
+        ++socket->session_count;
+    } else {
+        if (!previous || previous->Closed()) {
+            if (socket->closed_session_count > 0) --socket->closed_session_count;
+        }
+        if (previous) {
+            socket->input_datagrams -= previous->input_queue_.size();
+            socket->input_bytes -= previous->queued_bytes_;
+            previous->association_hook_ = nullptr;
+        }
+        SetLocalAssociation(row->second.reclaim_hook, nullptr);
+    }
     row->second.link = session;
     row->second.reclaim_hook.last_active = last_active;
     if (inserted) {

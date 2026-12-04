@@ -26,6 +26,9 @@ public:
         ::common::reject_next_process_allocation = false;
         ::common::process_allocation_budget = -1;
     }
+
+private:
+    ::common::ScopedOperatorNewProcessFault fault_guard_;
 };
 
 
@@ -108,6 +111,33 @@ TEST(DnsCache, CapacityEvictsOldestWrite) {
     EXPECT_TRUE(cache.GetResult("two.example"));
     EXPECT_TRUE(cache.GetResult("three.example"));
     EXPECT_EQ(cache.GetStats().entries, 2u);
+}
+
+TEST(DnsCache, ReadHitPromotesEntryInLruOrder) {
+    DnsCache cache(2, 10, 600);
+    const auto answer = Answer("192.0.2.3");
+    cache.Store("hot.example", answer);
+    cache.Store("cold.example", answer);
+    // Touching hot.example makes cold.example the LRU victim.
+    EXPECT_TRUE(cache.GetResult("hot.example"));
+    cache.Store("fresh.example", answer);
+    EXPECT_TRUE(cache.GetResult("hot.example"));
+    EXPECT_FALSE(cache.GetResult("cold.example"));
+    EXPECT_TRUE(cache.GetResult("fresh.example"));
+}
+
+TEST(DnsCache, ExpiredPositiveEntryDoesNotCountAsLiveInvalidation) {
+    DnsCache cache(2, 1, 600);
+    auto short_answer = Answer("192.0.2.9");
+    short_answer.ttl = 1;
+    cache.Store("stale.example", short_answer);
+    EXPECT_EQ(cache.PositiveInvalidations(), 0u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    DnsResult negative;
+    negative.error = ::common::ErrorCode::DNS_NO_RECORD;
+    negative.ttl = 10;
+    cache.Store("stale.example", negative);
+    EXPECT_EQ(cache.PositiveInvalidations(), 0u);
 }
 
 TEST(DnsCache, PositiveAndNegativeReplacementClampTtlAndIgnoreTemporaryFailure) {

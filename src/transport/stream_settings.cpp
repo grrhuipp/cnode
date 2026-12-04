@@ -43,17 +43,17 @@ namespace {
 [[nodiscard]] std::string ConfiguredHttpHost(const StreamSettings& settings) {
     switch (settings.network_mode) {
     case NetworkMode::Ws:
-        return std::string(ResolveConfiguredHttpHost({}, &settings.ws.headers));
+        return std::string(common::ResolveConfiguredHttpHost({}, &settings.ws.headers));
     case NetworkMode::HttpUpgrade:
-        return std::string(ResolveConfiguredHttpHost(
+        return std::string(common::ResolveConfiguredHttpHost(
             settings.http_upgrade.host, &settings.http_upgrade.headers));
     case NetworkMode::Http:
-        return std::string(ResolveConfiguredHttpHost(
+        return std::string(common::ResolveConfiguredHttpHost(
             settings.http.host, &settings.http.headers));
     case NetworkMode::Grpc:
         return settings.grpc.authority;
     case NetworkMode::XHttp:
-        return std::string(ResolveConfiguredHttpHost(
+        return std::string(common::ResolveConfiguredHttpHost(
             settings.xhttp.host, &settings.xhttp.headers));
     default:
         return {};

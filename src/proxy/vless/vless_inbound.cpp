@@ -267,10 +267,11 @@ struct VlessInboundSession {
         if (!parsed_request) co_return tl::unexpected(parsed_request.error());
         auto& request = *parsed_request;
         common::ScopedCleanse cleanse_request_uuid{request.uuid};
-        const auto credential = co_await authentication.VerifyCredential(
-            {app::UserProtocol::Vless, request.uuid});
-        if (credential != common::ErrorCode::OK) co_return tl::unexpected(credential);
-        auto user_info = app::UserStore::FindVlessUser(tag, request.uuid);
+        const app::KeyedInboundCredential keyed{app::UserProtocol::Vless, request.uuid};
+        auto credential = authentication.TryVerifyCredentialSync(keyed);
+        if (!credential) credential.emplace(co_await authentication.VerifyCredential(keyed));
+        if (*credential != common::ErrorCode::OK) co_return tl::unexpected(*credential);
+        const auto* user_info = app::UserStore::FindVlessUserBorrowed(tag, request.uuid);
         if (!user_info) {
             co_return tl::unexpected(co_await authentication.RejectCredential("no matching user"));
         }
@@ -334,6 +335,7 @@ struct VlessInboundSession {
     net::awaitable<InboundPrepared> Prepare(
         std::unique_ptr<transport::AsyncStream>& stream,
         proxy::InboundContext& context) {
+        transport::AsyncStream* const raw_stream = stream.get();
         auto* active_reader = &*protocol_reader;
         if constexpr (Encrypted) {
             active_reader = &encryption.io->plain_reader;
@@ -385,6 +387,13 @@ struct VlessInboundSession {
                 first_datagram = common::InitialPayload(std::move(packet));
             }
             link = transport::Link{&*udp_endpoint, &*udp_endpoint};
+        } else if (!meta.use_vision) {
+            first_datagram = common::InitialPayload(active_reader->TakePendingBuffer());
+            if constexpr (Encrypted) {
+                link.reader = &encryption.io->reader;
+            } else {
+                link.reader = raw_stream;
+            }
         }
         routing::DispatchRequest request{std::move(stream), link, std::move(first_datagram)};
         // VLESS UDP is one Xray link to its request target.

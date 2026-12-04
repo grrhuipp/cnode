@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "common/awaitable_batch.hpp"
+#include "app/worker_batch.hpp"
 #include "common/monitor_loop.hpp"
 
 #include <asio/as_tuple.hpp>
@@ -263,7 +263,7 @@ TEST(MonitorLoop, StopJoinsEveryAcceptedBatchChild) {
             std::vector<net::awaitable<void>> tasks;
             tasks.push_back(WaitLoop(first, first_starts));
             tasks.push_back(WaitLoop(second, second_starts));
-            return ::common::RunAwaitableBatch(io.get_executor(), std::move(tasks));
+            return ::app::RunAwaitableBatch(io.get_executor(), std::move(tasks));
         },
         [&](std::string_view, std::exception_ptr) { ++reports; });
     loop->Start();

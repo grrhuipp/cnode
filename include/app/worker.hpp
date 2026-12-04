@@ -120,6 +120,10 @@ public:
         const std::shared_ptr<const Publication>& publication,
         const WorkerPublication& candidate,
         UserStore::WorkerView users);
+    [[nodiscard]] net::awaitable<PublicationPreparation> AsyncPreparePublication(
+        std::shared_ptr<const Publication> publication,
+        const WorkerPublication& candidate,
+        UserStore::WorkerView users);
     net::awaitable<void> FinishPublication(bool commit);
 
     // ── 数据收集（在所属 Worker 线程执行，无竞争）──
@@ -139,9 +143,14 @@ private:
     struct ListenerState;
     struct RuntimeState;
     class ColdMutation;
-    // 冷路径变更统一前导：停机/排空中拒绝（operation_aborted），并独占冷变更槽位。
+    // 冷路径变更统一前导：停机/排空中拒绝（operation_aborted），经异步串行门排队。
     void ThrowIfStopping() const;
-    [[nodiscard]] ColdMutation BeginColdMutation();
+    [[nodiscard]] ColdMutation TryBeginColdMutation(bool allow_while_stopping = false);
+    [[nodiscard]] net::awaitable<ColdMutation> AcquireColdMutation(bool allow_while_stopping = false);
+    [[nodiscard]] PublicationPreparation PreparePublicationLocked(
+        const std::shared_ptr<const Publication>& publication,
+        const WorkerPublication& candidate,
+        UserStore::WorkerView users);
     void BeginStopOnWorker() noexcept;
     net::awaitable<void> StopRuntimeTask();
     net::awaitable<void> DrainRuntimeTask();

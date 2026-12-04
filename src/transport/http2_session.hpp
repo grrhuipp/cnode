@@ -48,7 +48,7 @@ inline constexpr std::string_view kHttp2ClientPreface =
 // before return.
 // gRPC server: reads the client preface, then serves the connection until it
 // ends. Logical streams are delivered to `stream_handler`.
-[[nodiscard]] net::awaitable<TransportBuildResult> DoGrpcServerHandshake(
+[[nodiscard]] net::awaitable<InboundTransportBuildResult> DoGrpcServerHandshake(
     std::unique_ptr<AsyncStream> stream,
     const GrpcConfig& cfg,
     net::io_context& io_context,
@@ -59,7 +59,7 @@ inline constexpr std::string_view kHttp2ClientPreface =
 // `xhttp_cfg` are borrowed for the whole call; the session never outlives it.
 // Each XHTTP upload must reach its session within `request_handshake_timeout`
 // (zero: unbounded).
-[[nodiscard]] net::awaitable<TransportBuildResult> RunHttp2ServerSession(
+[[nodiscard]] net::awaitable<InboundTransportBuildResult> RunHttp2ServerSession(
     XHttpSessionCoordinator* xhttp_coordinator,
     std::unique_ptr<AsyncStream> stream,
     const HttpConfig* cfg,
@@ -80,7 +80,7 @@ struct HttpClientRequestView {
     std::string_view path;
     std::string_view method;
     std::string_view host;
-    const HttpHeaders* headers = nullptr;
+    const common::HttpHeaders* headers = nullptr;
     std::optional<uint32_t> initial_window_size;
     std::string_view default_content_type;
     std::string_view default_referer;
@@ -104,6 +104,41 @@ struct HttpClientRequestView {
     HttpClientRequestView req,
     std::string_view authority,
     bool tls,
+    uint64_t conn_id);
+
+enum class Http2PacketSendOutcome : uint8_t {
+    Sent,
+    StaleIdleConnection,
+    Failed,
+};
+
+// Persistent sequential HTTP/2 client connection for XHTTP packet-up uploads.
+// Serializes odd stream IDs (1, 3, 5, ...) on one underlying TCP/TLS stream
+// while keeping the connection HPACK decoder and send/receive windows alive.
+class Http2PacketClient {
+public:
+    virtual ~Http2PacketClient() noexcept = default;
+    [[nodiscard]] virtual bool CanStartNextStream() const noexcept = 0;
+    [[nodiscard]] virtual TcpStream* UnderlyingTcpStream() noexcept = 0;
+    virtual void SetWriteTimeout(std::chrono::seconds timeout) = 0;
+    [[nodiscard]] virtual bool ConsumeWriteTimeout() noexcept = 0;
+    virtual void Cancel() noexcept = 0;
+    virtual void Close() = 0;
+    virtual void CloseAbortive() = 0;
+    [[nodiscard]] virtual net::awaitable<Http2PacketSendOutcome> SendNextPacket(
+        HttpClientRequestView req,
+        std::string_view authority,
+        bool tls,
+        std::span<const net::const_buffer> packet_payload) = 0;
+};
+
+[[nodiscard]] net::awaitable<tl::expected<std::unique_ptr<Http2PacketClient>, common::ErrorCode>>
+OpenHttp2PacketClient(
+    std::unique_ptr<AsyncStream> stream,
+    HttpClientRequestView first_req,
+    std::string_view authority,
+    bool tls,
+    std::span<const net::const_buffer> first_payload,
     uint64_t conn_id);
 
 inline constexpr size_t kMaxGrpcHunkMessageSize = 4 * 1024 * 1024;

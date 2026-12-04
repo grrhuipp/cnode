@@ -350,47 +350,34 @@ void VMessCipher::BuildNonce(uint16_t count, uint8_t* nonce) {
 // ShakeMask keeps a small batch of actual SHAKE128 output.
 // ============================================================================
 
-ShakeMask::ShakeMask(const uint8_t* nonce) {
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    if (!ctx) throw std::bad_alloc();
+ShakeMask::ShakeMask(const uint8_t* nonce)
+    : ctx_(EVP_MD_CTX_new()) {
+    if (!ctx_) throw std::bad_alloc();
     const EVP_MD* md = EVP_shake128();
-    if (!md || EVP_DigestInit_ex(ctx, md, nullptr) != 1 ||
-        EVP_DigestUpdate(ctx, nonce, 16) != 1) {
-        EVP_MD_CTX_free(ctx);
+    if (!md || EVP_DigestInit_ex(ctx_.get(), md, nullptr) != 1 ||
+        EVP_DigestUpdate(ctx_.get(), nonce, 16) != 1) {
         throw std::runtime_error("VMess length-mask initialization failed");
-    }
-    ctx_ = ctx;
-}
-
-ShakeMask::~ShakeMask() {
-    if (ctx_) {
-        EVP_MD_CTX_free(ctx_);
     }
 }
 
 ShakeMask::ShakeMask(ShakeMask&& other) noexcept
-    : ctx_(std::exchange(other.ctx_, nullptr))
-    , offset_(other.offset_) {
+    : ctx_(std::move(other.ctx_))
+    , offset_(std::exchange(other.offset_, kBufferSize)) {
     std::memcpy(buffer_, other.buffer_, kBufferSize);
-    other.offset_ = kBufferSize;
 }
 
 ShakeMask& ShakeMask::operator=(ShakeMask&& other) noexcept {
     if (this == &other) {
         return *this;
     }
-    if (ctx_) {
-        EVP_MD_CTX_free(ctx_);
-    }
-    ctx_ = std::exchange(other.ctx_, nullptr);
+    ctx_ = std::move(other.ctx_);
     std::memcpy(buffer_, other.buffer_, kBufferSize);
-    offset_ = other.offset_;
-    other.offset_ = kBufferSize;
+    offset_ = std::exchange(other.offset_, kBufferSize);
     return *this;
 }
 
 void ShakeMask::Refill() {
-    if (!ctx_ || EVP_DigestSqueeze(ctx_, buffer_, kBufferSize) != 1)
+    if (!ctx_ || EVP_DigestSqueeze(ctx_.get(), buffer_, kBufferSize) != 1)
         throw std::runtime_error("VMess length-mask generation failed");
     offset_ = 0;
 }

@@ -86,6 +86,26 @@ has_deploy_options() {
     return 1
 }
 
+validate_deploy_inputs() {
+    if ! printf '%s\n' "$node_id" | grep -Eq '^[1-9][0-9]*(,[1-9][0-9]*)*$'; then
+        echo "错误: -node_id 必须是正整数或逗号分隔的正整数列表（例如 1 或 1,2）: $node_id" >&2
+        return 1
+    fi
+    if ! NODE_ID_JSON=$(printf '%s\n' "$node_id" | tr ',' '\n' | jq -s -e '
+        if length == 0 or any(.[]; type != "number" or . < 1 or . > 2147483647 or floor != .)
+            or (unique | length) != length then
+            error("invalid node_id")
+        else . end
+    ' 2>/dev/null); then
+        echo "错误: -node_id 包含重复或超出 int32 范围的节点 ID: $node_id" >&2
+        return 1
+    fi
+    if [ -n "$dns" ] && ! printf '%s\n' "$dns" | grep -Eq '^[0-9A-Fa-f:.%\[\]]+$'; then
+        echo "错误: 无效的 -dns 参数: $dns" >&2
+        return 1
+    fi
+}
+
 # ============================================================================
 # 依赖安装
 # ============================================================================
@@ -218,27 +238,16 @@ EOF
 }
 
 # ============================================================================
-# 初始化配置（文件已存在则不动）
+# 暂存部署配置（全部写入 CONFIG_STAGE，经事务原子发布与失败回滚）
 # ============================================================================
 
-init_config() {
-    mkdir -p "$CONFIG_DIR"
-    mkdir -p "$LOG_DIR"
-
-    # config.json（cnode 配置；仅新安装创建。已有配置文件不覆盖）
-    if [ ! -f "$CONFIG_JSON" ]; then
-        # 未指定 -dns 时不写 servers，cnode 使用 /etc/resolv.conf 中的系统 DNS。
-        DNS_SERVERS_LINE=""
-        if [ -n "$dns" ]; then
-            if ! printf '%s\n' "$dns" | grep -Eq '^[0-9A-Fa-f:.%\[\]]+$'; then
-                echo "错误: 无效的 -dns 参数: $dns"
-                exit 1
-            fi
-            DNS_SERVERS_LINE="    \"servers\": [\"$dns\"],
+write_default_config_template() {
+    DNS_SERVERS_LINE=""
+    if [ -n "$dns" ]; then
+        DNS_SERVERS_LINE="    \"servers\": [\"$dns\"],
 "
-        fi
-
-        cat > "$CONFIG_JSON" <<EOF
+    fi
+    cat > "$1" <<EOF
 {
   "log": {
     "loglevel": "info",
@@ -262,29 +271,27 @@ ${DNS_SERVERS_LINE}    "timeout": 5,
   "panels": []
 }
 EOF
-        echo "已创建: config.json"
-    fi
-
-    # 远程配置文件（指定了 url 则每次覆盖下载）
-    download_sidecar "$inbound_url" inbounds.json
-    download_sidecar "$outbound_url" outbounds.json
-    download_sidecar "$route_url" routing.json
+    chmod 0600 "$1"
 }
 
-# 下载到临时文件并通过 JSON 校验后再替换；失败时保留旧文件并退出。
-download_sidecar() {
+prepare_sidecar() {
     [ -n "$1" ] || return 0
     echo "下载 $2: $1"
-    SIDECAR_TMP=$(mktemp "$CONFIG_DIR/.$2.XXXXXX") || exit 1
     if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 \
-        "$1" -o "$SIDECAR_TMP" \
-        || ! jq -e . "$SIDECAR_TMP" >/dev/null 2>&1 \
-        || ! chmod 0644 "$SIDECAR_TMP" \
-        || ! mv -f "$SIDECAR_TMP" "$CONFIG_DIR/$2"; then
-        rm -f "$SIDECAR_TMP"
-        echo "错误: $2 下载失败或不是有效 JSON，保留原文件。"
-        exit 1
+        "$1" -o "$CONFIG_STAGE/$2.new" \
+        || ! jq -e . "$CONFIG_STAGE/$2.new" >/dev/null 2>&1 \
+        || ! chmod 0644 "$CONFIG_STAGE/$2.new"; then
+        rm -f "$CONFIG_STAGE/$2.new"
+        echo "错误: $2 下载失败或不是有效 JSON，保留原文件。" >&2
+        return 1
     fi
+}
+
+prepare_sidecars() {
+    [ "$DEPLOY" -eq 1 ] || return 0
+    prepare_sidecar "$inbound_url" inbounds.json &&
+    prepare_sidecar "$outbound_url" outbounds.json &&
+    prepare_sidecar "$route_url" routing.json
 }
 
 # ============================================================================
@@ -347,27 +354,38 @@ inspect_config_json() {
 
 prepare_config() {
     CONFIG_REVISION=$(file_revision "$CONFIG_JSON") || return 1
-    [ "$CONFIG_REVISION" != missing ] || return 0
-    if ! cp -p "$CONFIG_JSON" "$CONFIG_STAGE/config.json.old" \
-        || ! inspect_config_json "$CONFIG_STAGE/config.json.old" true > "$CONFIG_STAGE/config.json.new"; then
-        echo "错误: 无法验证或迁移 config.json，保留现有文件。" >&2
-        return 1
-    fi
-    config_still_current || return 1
-    if [ -s "$CONFIG_STAGE/config.json.new" ]; then
-        cp --attributes-only --preserve=mode,ownership \
-            "$CONFIG_STAGE/config.json.old" "$CONFIG_STAGE/config.json.new"
+    if [ "$CONFIG_REVISION" = missing ]; then
+        if [ "$DEPLOY" -eq 1 ]; then
+            write_default_config_template "$CONFIG_STAGE/config.json.base" || return 1
+        else
+            return 0
+        fi
     else
-        rm -f "$CONFIG_STAGE/config.json.new"
+        if ! cp -p "$CONFIG_JSON" "$CONFIG_STAGE/config.json.old" \
+            || ! inspect_config_json "$CONFIG_STAGE/config.json.old" true > "$CONFIG_STAGE/config.json.new"; then
+            echo "错误: 无法验证或迁移 config.json，保留现有文件。" >&2
+            return 1
+        fi
+        config_still_current || return 1
+        if [ -s "$CONFIG_STAGE/config.json.new" ]; then
+            MIGRATED_CONN_IDLE=1
+            cp --attributes-only --preserve=mode,ownership \
+                "$CONFIG_STAGE/config.json.old" "$CONFIG_STAGE/config.json.new" || return 1
+        else
+            rm -f "$CONFIG_STAGE/config.json.new"
+        fi
+    fi
+
+    if [ "$DEPLOY" -eq 1 ]; then
+        stage_panel_upsert || return 1
     fi
 }
 
 # ============================================================================
-# 添加/覆盖 panel
+# 暂存添加/覆盖 panel
 # ============================================================================
 
-upsert_panel() {
-    NODE_ID_JSON=$(echo "$node_id" | tr ',' '\n' | jq -s '.')
+stage_panel_upsert() {
     PANEL_JSON=$(jq -n \
         --arg name "$name" \
         --arg api_host "$api_host" \
@@ -377,43 +395,53 @@ upsert_panel() {
         '{
             name: $name,
             type: "V2board",
-            apihost: $api_host,
+            apiHost: $api_host,
             key: $api_key,
-            nodeids: $node_ids,
-            nodetype: $node_type,
-            listenip: "auto",
-            sendip: "auto",
-            enabledns: true,
-            tlsenable: false,
-            tlscert: "",
-            tlskey: ""
-        }')
+            nodeIDs: $node_ids,
+            nodeType: $node_type,
+            listenIP: "auto",
+            sendIP: "auto",
+            enableDNS: true,
+            tlsEnable: false,
+            tlsCert: "",
+            tlsKey: ""
+        }') || return 1
 
     if [ "$tls_enable" = "true" ]; then
-        PANEL_JSON=$(echo "$PANEL_JSON" | jq \
+        PANEL_JSON=$(printf '%s\n' "$PANEL_JSON" | jq \
             --arg cert "$tls_cert" \
             --arg key  "$tls_key" \
-            '.tlsenable = true
-             | if $cert != "" then .tlscert = $cert else . end
-             | if $key  != "" then .tlskey = $key else . end')
+            '.tlsEnable = true
+             | if $cert != "" then .tlsCert = $cert else . end
+             | if $key  != "" then .tlsKey = $key else . end') || return 1
     fi
 
-    inspect_config_json "$CONFIG_JSON" false >/dev/null || exit 1
+    if [ -f "$CONFIG_STAGE/config.json.new" ]; then
+        PANEL_SOURCE="$CONFIG_STAGE/config.json.new"
+    elif [ -f "$CONFIG_STAGE/config.json.old" ]; then
+        PANEL_SOURCE="$CONFIG_STAGE/config.json.old"
+    else
+        PANEL_SOURCE="$CONFIG_STAGE/config.json.base"
+    fi
 
-    # Match keys case-insensitively, but preserve names, values and unrelated
-    # configuration spelling. Panel identity itself remains case-sensitive.
-    PANEL_TMP=$(mktemp "$CONFIG_JSON.XXXXXX") || exit 1
+    # Match keys case-insensitively, preserving unrelated spelling; panel name is case-sensitive.
     if ! jq --arg name "$name" --argjson panel "$PANEL_JSON" '
         (keys_unsorted | map(select(ascii_downcase == "panels")) | .[0] // "panels") as $key |
         .[$key] = [(.[$key] // [])[] |
             select((with_entries(.key |= ascii_downcase) | .name) != $name)] + [$panel]
-    ' "$CONFIG_JSON" > "$PANEL_TMP" || ! mv "$PANEL_TMP" "$CONFIG_JSON"; then
-        rm -f "$PANEL_TMP"
-        echo "错误: panel 配置写入失败，保留原文件"
-        exit 1
+    ' "$PANEL_SOURCE" > "$CONFIG_STAGE/config.json.panel" \
+        || ! inspect_config_json "$CONFIG_STAGE/config.json.panel" false >/dev/null; then
+        echo "错误: panel 配置生成或校验失败，保留原文件。" >&2
+        return 1
     fi
 
-    echo "已添加 panel: $name (nodeType=$node_type, NodeIDs=$node_id)"
+    if [ -f "$CONFIG_STAGE/config.json.old" ]; then
+        cp --attributes-only --preserve=mode,ownership \
+            "$CONFIG_STAGE/config.json.old" "$CONFIG_STAGE/config.json.panel" || return 1
+    else
+        chmod 0600 "$CONFIG_STAGE/config.json.panel" || return 1
+    fi
+    mv -f "$CONFIG_STAGE/config.json.panel" "$CONFIG_STAGE/config.json.new" || return 1
 }
 
 # ============================================================================
@@ -465,11 +493,11 @@ config_still_current() {
 }
 
 plan_update() {
-    for FILE in cnode geoip.dat geosite.dat cnode-linux-amd64.debug config.json; do
+    for FILE in cnode geoip.dat geosite.dat cnode-linux-amd64.debug config.json inbounds.json outbounds.json routing.json; do
         update_paths "$FILE"
         [ -f "$STAGED.new" ] || continue
         BEFORE=$(file_revision "$TARGET") || return 1
-        if [ "$FILE" != config.json ] && { [ "$FILE" != cnode ] || [ -x "$TARGET" ]; } &&
+        if { [ "$FILE" != cnode ] || [ -x "$TARGET" ]; } && [ "$BEFORE" != missing ] &&
             cmp -s "$STAGED.new" "$TARGET"; then
             continue
         fi
@@ -503,7 +531,8 @@ publish_update() {
         fi
         config_still_current || return 1
     done
-    if [ -f "$CONFIG_STAGE/config.json.after" ]; then
+    if [ "$MIGRATED_CONN_IDLE" -eq 1 ] && [ -f "$CONFIG_STAGE/config.json.after" ] &&
+        [ -f "$CONFIG_STAGE/config.json.old" ]; then
         MIGRATION_BACKUP=$(mktemp "$CONFIG_JSON.before-connIdle.XXXXXX") || return 1
         cp -p "$CONFIG_STAGE/config.json.old" "$MIGRATION_BACKUP" || return 1
     fi
@@ -540,7 +569,7 @@ abort_update() {
             mv -fT "$STAGED.old" "$TARGET" || ROLLBACK_FAILED=1
         fi
     done
-    if [ "$RESTART_ATTEMPTED" -eq 1 ]; then
+    if [ "$RESTART_ATTEMPTED" -eq 1 ] && [ "$WAS_ACTIVE" -eq 1 ]; then
         if [ "$ROLLBACK_FAILED" -eq 1 ] ||
             ! CURRENT_CONFIG=$(file_revision "$CONFIG_JSON") || [ "$CURRENT_CONFIG" != "$RECOVERY_CONFIG" ] ||
             { [ "$RECOVERY_CONFIG" = "$CONFIG_REVISION" ] && [ -f "$CONFIG_STAGE/config.json.old" ] &&
@@ -551,6 +580,8 @@ abort_update() {
             echo "错误: 旧文件已恢复，但服务恢复失败；请检查 journalctl -u $SERVICE_NAME。" >&2
             ROLLBACK_FAILED=1
         fi
+    elif [ "$RESTART_ATTEMPTED" -eq 1 ]; then
+        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
     fi
     if [ "$ROLLBACK_FAILED" -eq 0 ]; then
         if [ -n "$MIGRATION_BACKUP" ]; then
@@ -577,6 +608,7 @@ update_installation() {
     fi
     CONFIG_REVISION=""
     MIGRATION_BACKUP=""
+    MIGRATED_CONN_IDLE=0
     CHANGED_FILES=""
     ATTEMPTED_FILES=""
     RUNTIME_CHANGED=0
@@ -584,16 +616,23 @@ update_installation() {
     trap 'abort_update' 0
     trap 'exit 1' HUP INT TERM
     mkdir -m 0700 "$INSTALL_STAGE" "$CONFIG_STAGE" || exit 1
-    prepare_config || exit 1
+    if [ "$DEPLOY" -eq 1 ]; then
+        mkdir -p "$LOG_DIR" || exit 1
+    fi
     install_dependency curl curl || exit 1
-    prepare_binary && prepare_geodata && config_still_current && plan_update && publish_update || exit 1
+    prepare_config && prepare_sidecars && prepare_binary && prepare_geodata &&
+        config_still_current && plan_update && publish_update || exit 1
 
-    if [ "$WAS_ACTIVE" -eq 1 ] && [ "$RUNTIME_CHANGED" -eq 1 ] &&
-        systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    if [ "$DEPLOY" -eq 1 ] && [ ! -f "/etc/systemd/system/$SERVICE_NAME.service" ]; then
+        install_service || exit 1
+    fi
+
+    if [ "$DEPLOY" -eq 1 ] || { [ "$WAS_ACTIVE" -eq 1 ] && [ "$RUNTIME_CHANGED" -eq 1 ] &&
+        systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; }; then
         config_still_current || exit 1
         RESTART_ATTEMPTED=1
         if ! restart_service; then
-            echo "错误: 新版本服务未能启动，正在恢复原状态。" >&2
+            echo "错误: 新版本或新配置未能启动服务，正在回滚并恢复原状态。" >&2
             exit 1
         fi
     fi
@@ -606,7 +645,9 @@ update_installation() {
     if [ -n "$MIGRATION_BACKUP" ]; then
         echo "已迁移 timeouts.idle -> timeouts.connIdle；原配置备份: $MIGRATION_BACKUP"
     fi
-    if [ -n "$CHANGED_FILES" ]; then
+    if [ "$DEPLOY" -eq 1 ]; then
+        echo "已添加/更新 panel: $name (nodeType=$node_type, NodeIDs=$node_id)"
+    elif [ -n "$CHANGED_FILES" ]; then
         echo "更新完成:$CHANGED_FILES"
     else
         echo "二进制及 geodata 已是最新版本: $NEW_ID"
@@ -641,40 +682,33 @@ main() {
     fi
 
     install_dependency jq jq && install_dependency flock util-linux && lock_installation || exit 1
-    if [ "$DEPLOY" -eq 0 ] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    if [ "$DEPLOY" -eq 1 ]; then
+        validate_deploy_inputs || exit 1
+    fi
+    if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
         WAS_ACTIVE=1
     fi
     update_installation || exit 1
     [ "$DEPLOY" -eq 1 ] || exit 0
 
-    install_service
-    init_config
-    upsert_panel
-
-    if restart_service; then
-        echo ""
-        echo "========================================="
-        echo " cnode 部署成功"
-        echo "========================================="
-        echo " 安装目录: $INSTALL_DIR"
-        echo " 配置目录: $CONFIG_DIR"
-        echo " 日志目录: $LOG_DIR"
-        echo " 服务状态: $(systemctl is-active $SERVICE_NAME)"
-        echo ""
-        echo " 管理命令:"
-        echo "   systemctl status $SERVICE_NAME"
-        echo "   systemctl restart $SERVICE_NAME"
-        echo "   systemctl stop $SERVICE_NAME"
-        echo "   journalctl -u $SERVICE_NAME -f"
-        echo ""
-        echo " 再次添加 panel（同一 cnode 实例）:"
-        echo "   bash <(curl -sL https://raw.githubusercontent.com/$REPO/main/scripts/cnode.sh) -name xxx -api_host xxx -api_key xxx -node_id 1,2 -node_type vmess"
-        echo "========================================="
-    else
-        echo "cnode 启动失败，请检查日志:"
-        echo "  journalctl -u $SERVICE_NAME --no-pager -n 50"
-        exit 1
-    fi
+    echo ""
+    echo "========================================="
+    echo " cnode 部署成功"
+    echo "========================================="
+    echo " 安装目录: $INSTALL_DIR"
+    echo " 配置目录: $CONFIG_DIR"
+    echo " 日志目录: $LOG_DIR"
+    echo " 服务状态: $(systemctl is-active "$SERVICE_NAME")"
+    echo ""
+    echo " 管理命令:"
+    echo "   systemctl status $SERVICE_NAME"
+    echo "   systemctl restart $SERVICE_NAME"
+    echo "   systemctl stop $SERVICE_NAME"
+    echo "   journalctl -u $SERVICE_NAME -f"
+    echo ""
+    echo " 再次添加 panel（同一 cnode 实例）:"
+    echo "   bash <(curl -sL https://raw.githubusercontent.com/$REPO/main/scripts/cnode.sh) -name xxx -api_host xxx -api_key xxx -node_id 1,2 -node_type vmess"
+    echo "========================================="
 }
 
 main "$@"

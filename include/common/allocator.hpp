@@ -11,59 +11,13 @@
 
 #include <mimalloc.h>
 
+extern "C" void* cnode_buffer_alloc(std::size_t bytes, std::size_t alignment) noexcept;
+extern "C" void cnode_buffer_free(void* block) noexcept;
+
 namespace common {
-
-#ifdef CNODE_TEST_BUFFER_STATS
-inline thread_local uint64_t test_buffers_live = 0;
-inline thread_local uint64_t test_buffers_peak = 0;
-inline void OnBufferNew() noexcept {
-    ++test_buffers_live;
-    if (test_buffers_live > test_buffers_peak)
-        test_buffers_peak = test_buffers_live;
-}
-inline void OnBufferFree() noexcept { --test_buffers_live; }
-#else
-inline void OnBufferNew() noexcept {}
-inline void OnBufferFree() noexcept {}
-#endif
-
-// CNODE_TEST_ALLOCATOR: test-only allocation fault injection. It must be
-// defined consistently for every translation unit of one binary.
-#ifdef CNODE_TEST_ALLOCATOR
-inline thread_local bool reject_next_process_allocation = false;
-inline thread_local size_t rejected_process_allocations = 0;
-inline thread_local std::ptrdiff_t process_allocation_budget = -1;
-#endif
-
-inline void CheckTestAllocationFault() {
-#ifdef CNODE_TEST_ALLOCATOR
-    if (reject_next_process_allocation) {
-        reject_next_process_allocation = false;
-        ++rejected_process_allocations;
-        throw std::bad_alloc();
-    }
-    if (process_allocation_budget == 0) {
-        ++rejected_process_allocations;
-        throw std::bad_alloc();
-    }
-    if (process_allocation_budget > 0) --process_allocation_budget;
-#endif
-}
 
 [[nodiscard]] inline void* TryAllocateProcessRaw(
     std::size_t bytes_value, std::size_t alignment) noexcept {
-#ifdef CNODE_TEST_ALLOCATOR
-    if (reject_next_process_allocation) {
-        reject_next_process_allocation = false;
-        ++rejected_process_allocations;
-        return nullptr;
-    }
-    if (process_allocation_budget == 0) {
-        ++rejected_process_allocations;
-        return nullptr;
-    }
-    if (process_allocation_budget > 0) --process_allocation_budget;
-#endif
     return mi_malloc_aligned(bytes_value, alignment);
 }
 

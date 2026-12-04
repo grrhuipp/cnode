@@ -65,6 +65,8 @@ public:
 
     // Owner-thread synchronous fast path. Only contended callers need to
     // construct an acquisition coroutine; leases retain identical ownership.
+    [[nodiscard]] bool Busy() const noexcept { return busy_; }
+
     [[nodiscard]] Lease TryAcquire() noexcept {
         if (busy_ || cancelled_ || waiters_ != 0) return {};
         busy_ = true;

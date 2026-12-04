@@ -958,6 +958,8 @@ RunVlessEncryptionClientHandshake(
                 config, *zero, nfs->iv, cipher, ticket_rejection);
             if (!runtime) {
                 ticket_cache->Clear();
+            } else if (ticket_cache->remaining_uses > 0) {
+                --ticket_cache->remaining_uses;
             }
             co_return runtime;
         }

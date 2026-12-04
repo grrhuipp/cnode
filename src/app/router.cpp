@@ -245,8 +245,9 @@ Router::Router(const infra::RoutingConfig& routing, const ::geo::GeoDatabase* ge
             auto& source_ip_matcher =
                 compound.source_ip_matcher.emplace();
             for (const auto& value : rc.source) {
-                source_ip_matcher.Insert(NetworkBytes(value), value.Prefix());
+                source_ip_matcher.StageInsert(NetworkBytes(value), value.Prefix());
             }
+            source_ip_matcher.Compact();
             if (source_ip_matcher.Empty()) {
                 compound.source_ip_matcher.reset();
             }
@@ -256,8 +257,9 @@ Router::Router(const infra::RoutingConfig& routing, const ::geo::GeoDatabase* ge
             auto& ip_matcher =
                 compound.ip_matcher.emplace();
             for (const auto& value : rc.ip) {
-                ip_matcher.Insert(NetworkBytes(value), value.Prefix());
+                ip_matcher.StageInsert(NetworkBytes(value), value.Prefix());
             }
+            ip_matcher.Compact();
             if (ip_matcher.Empty()) {
                 compound.ip_matcher.reset();
             }

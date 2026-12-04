@@ -239,7 +239,6 @@ inline void EncryptToMultiBuffer(SsAeadCipher& cipher,
     const size_t payload_len = wire_size - SsAeadCipher::kTagSize;
     auto block = ciphertext.TakeFrontIfLen(wire_size);
     if (!block) return false;
-    if (wire_size > common::Buffer::kSize) common::CheckTestAllocationFault();
     auto bytes = block->Bytes();
     if (!cipher.Decrypt(nonce.data(), bytes.data(), bytes.size(), bytes.data())) return false;
     block->end -= SsAeadCipher::kTagSize;
@@ -279,13 +278,6 @@ ReadAndDecryptStreamPayload(
         block->Produce(count);
         filled += count;
     }
-    if (wire_size > common::Buffer::kSize) {
-        try {
-            common::CheckTestAllocationFault();
-        } catch (const std::bad_alloc&) {
-            co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
-        }
-    }
     if (!cipher.Decrypt(nonce.data(), block->data, wire_size, block->data)) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
@@ -318,6 +310,35 @@ public:
 
     common::CancellationSource& Cancellation() noexcept override { return stream_->Cancellation(); }
     transport::EofAction ReadEofAction() const noexcept override { return stream_->ReadEofAction(); }
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        if (failure_) return false;
+        for (;;) {
+            try {
+                auto record = DecodePending();
+                if (record.byte_size() != 0) {
+                    ciphertext_.ReleaseIfIdle();
+                    out = std::move(record);
+                    return true;
+                }
+            } catch (...) {
+                ciphertext_.clear();
+                failure_ = std::current_exception();
+                return false;
+            }
+            ciphertext_.ReleaseIfIdle();
+            common::MultiBuffer raw;
+            if (!stream_->TryReadMultiBuffer(raw) || raw.byte_size() == 0) {
+                return false;
+            }
+            try {
+                raw.MoveTo(ciphertext_, true);
+            } catch (...) {
+                ciphertext_.clear();
+                failure_ = std::current_exception();
+                return false;
+            }
+        }
+    }
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
         if (failure_) std::rethrow_exception(failure_);
         for (;;) {
@@ -390,9 +411,6 @@ private:
                 length_.reset();
                 ++nonce_;
                 return decoded;
-            }
-            if (wire_size > common::Buffer::kSize) {
-                common::CheckTestAllocationFault();
             }
             common::BufferGuard out{common::Buffer::New(payload_len)};
             if (!out) throw std::bad_alloc();

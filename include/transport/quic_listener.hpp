@@ -77,6 +77,13 @@ public:
                         const QuicCarrierLease& carrier_lease) const = 0;
 };
 
+struct QuicListenerResourceStats {
+    size_t sockets = 0;
+    size_t sessions = 0;
+    size_t connection_ids = 0;
+    size_t queued_packets = 0;
+};
+
 // Cold-path lifecycle boundary. Requests remain owned by the concrete listener.
 class QuicListener {
 public:
@@ -90,6 +97,9 @@ public:
                                 bool after_commit,
                                 std::shared_ptr<const QuicCarrierHost> replacement = nullptr) = 0;
     virtual void FinishAdmission(bool commit) noexcept = 0;
+    [[nodiscard]] virtual QuicListenerResourceStats GetResourceStats() const noexcept {
+        return {};
+    }
     virtual void Start() = 0;
     virtual void RequestStop() noexcept = 0;
     virtual net::awaitable<void> AsyncJoin() = 0;

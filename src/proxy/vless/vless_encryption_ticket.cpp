@@ -11,7 +11,7 @@
 namespace proxy {
 bool VlessEncryptionClientTicketCache::Valid(
     std::chrono::steady_clock::time_point now) const noexcept {
-    return expires_at > now;
+    return remaining_uses > 0 && expires_at > now;
 }
 
 void VlessEncryptionClientTicketCache::Store(
@@ -24,6 +24,7 @@ void VlessEncryptionClientTicketCache::Store(
     pfs_key = open.pfs_key;
     ticket = open.ticket;
     expires_at = now + std::chrono::seconds(open.ticket_seconds);
+    remaining_uses = kMaxTicketUses;
 }
 
 VlessEncryptionServerTicketStore::VlessEncryptionServerTicketStore()
@@ -85,8 +86,7 @@ void VlessEncryptionServerTicketStore::Store(
     if (sessions_.Find(key)) return;
     sessions_.Insert(key, now + std::chrono::seconds(seconds), Session{
         .pfs_key = pfs_key, .identity = std::nullopt,
-        .seen_nfs_keys = decltype(Session::seen_nfs_keys)(
-            0, sessions_.hash_function(), common::TimingSafeEqual{}),
+        .seen_nfs_keys = {},
     }, [this](auto& entry) noexcept {
         seen_nfs_keys_ -= entry.value.seen_nfs_keys.size();
     });

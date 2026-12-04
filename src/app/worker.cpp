@@ -4,7 +4,6 @@
 #include "app/prepared_inbound.hpp"
 #include "app/rate_limiter.hpp"
 #include "app/request_load.hpp"
-#include "app/tcp_probe_listeners.hpp"
 #include "transport/quic_listener.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "app/stats.hpp"
@@ -18,6 +17,7 @@
 #include "udp_ingress.hpp"
 #include "app/dns.hpp"
 #include "transport/datagram_socket.hpp"
+#include "transport/async_write_gate.hpp"
 #include "transport/tcp_stream.hpp"
 #include "transport/async_delay.hpp"
 #include "app/router.hpp"
@@ -55,46 +55,6 @@
 namespace app {
 
 namespace {
-
-struct TcpProbeSocket : std::enable_shared_from_this<TcpProbeSocket> {
-    explicit TcpProbeSocket(net::io_context& io) : acceptor(io), retry(io) {}
-
-    void Accept() noexcept {
-        try {
-            acceptor.async_accept([self = shared_from_this()](IoErrorCode error, tcp::socket socket) {
-                if (!self->acceptor.is_open() || error == net::error::operation_aborted) return;
-                if (!error) {
-                    socket.close(error);
-                    self->Accept();
-                    return;
-                }
-                self->Retry();
-            });
-        } catch (const std::exception&) {
-            Close();
-        }
-    }
-
-    void Retry() noexcept {
-        try {
-            retry.expires_after(std::chrono::milliseconds(100));
-            retry.async_wait([self = shared_from_this()](IoErrorCode error) {
-                if (!error && self->acceptor.is_open()) self->Accept();
-            });
-        } catch (const std::exception&) {
-            Close();
-        }
-    }
-
-    void Close() noexcept {
-        IoErrorCode ignored;
-        acceptor.close(ignored);
-        retry.cancel();
-    }
-
-    tcp::acceptor acceptor;
-    net::steady_timer retry;
-};
 
 // 同一监听 tag 的数据报入口成对持有“活跃 + 退役”两个位置（原生 UDP 与 QUIC 两个调用方）。
 // 退役入口在其全部原生任务实际结束前保持存活，之后才释放。
@@ -137,106 +97,6 @@ struct RetirableIngress {
 };
 
 }  // namespace
-
-struct TcpProbeListeners::State {
-    struct Probe {
-        std::string tag;
-        tcp::endpoint endpoint;
-        std::shared_ptr<TcpProbeSocket> socket;
-    };
-    net::io_context& io;
-    std::vector<Probe> probes;
-    std::vector<PortBinding> reservations;
-    bool stopping = false;
-
-    static bool Overlaps(const tcp::endpoint& endpoint, const PortBinding& binding) noexcept {
-        return endpoint.port() == binding.port &&
-            std::ranges::any_of(binding.listen.Candidates(), [&](const auto& address) {
-                const auto local = endpoint.address();
-                return local.is_v4() == address.is_v4() &&
-                    (local == address || local.is_unspecified() || address.is_unspecified());
-            });
-    }
-
-    void Refresh() {
-        if (stopping) return;
-        for (auto& probe : probes) {
-            if (probe.socket && probe.socket->acceptor.is_open()) continue;
-            if (std::ranges::any_of(reservations, [&](const auto& binding) {
-                    return Overlaps(probe.endpoint, binding);
-                })) continue;
-
-            auto socket = std::make_shared<TcpProbeSocket>(io);
-            IoErrorCode error;
-            socket->acceptor.open(probe.endpoint.protocol(), error);
-            if (!error && probe.endpoint.address().is_v6())
-                socket->acceptor.set_option(net::ip::v6_only(true), error);
-            if (!error)
-                socket->acceptor.set_option(net::socket_base::reuse_address(true), error);
-            // Deliberately no SO_REUSEPORT: bind either acquires the endpoint
-            // exclusively or loses to the existing TCP listener, even at the same UID.
-            if (!error) socket->acceptor.bind(probe.endpoint, error);
-            if (!error) socket->acceptor.listen(net::socket_base::max_listen_connections, error);
-            if (error) {
-                LOG_WARN("TCP probe listener skipped tag={} endpoint={} > {}", probe.tag,
-                    common::FormatEndpointForLog(
-                        common::AddressText(probe.endpoint.address()).View(), probe.endpoint.port()),
-                    error.message());
-                continue;
-            }
-            socket->Accept();
-            probe.socket = std::move(socket);
-        }
-    }
-};
-
-TcpProbeListeners::TcpProbeListeners(net::io_context& io)
-    : state_(new State{.io = io, .probes = {}, .reservations = {}}) {}
-
-TcpProbeListeners::~TcpProbeListeners() { RequestStop(); }
-
-void TcpProbeListeners::ReserveRequired(const PortBinding& binding) {
-    if (state_->stopping || binding.tcp_listener != TcpListenerMode::Required) return;
-    state_->reservations.push_back(binding);
-    for (auto& probe : state_->probes) {
-        if (!probe.socket || !State::Overlaps(probe.endpoint, binding)) continue;
-        std::exchange(probe.socket, {})->Close();
-    }
-}
-
-void TcpProbeListeners::Finish(std::string_view previous_tag, const PortBinding& binding,
-                               uint8_t quic_families, bool commit) noexcept {
-    if (state_->stopping) return;
-    std::erase_if(state_->reservations, [&](const auto& item) { return item.tag == binding.tag; });
-    try {
-        if (commit) {
-            std::erase_if(state_->probes, [&](auto& probe) {
-                if (probe.tag != previous_tag && probe.tag != binding.tag) return false;
-                if (probe.socket) probe.socket->Close();
-                return true;
-            });
-            if (binding.tcp_listener == TcpListenerMode::AcceptClose) {
-                for (const auto& address : binding.listen.Candidates()) {
-                    if (quic_families & (address.is_v4() ? 1 : 2))
-                        state_->probes.push_back({binding.tag, tcp::endpoint(address, binding.port), {}});
-                }
-            }
-        }
-        state_->Refresh();
-    } catch (const std::exception& error) {
-        try { LOG_WARN("TCP probe listener skipped tag={} > {}", binding.tag, error.what()); }
-        catch (const std::bad_alloc&) {} // An optional probe cannot fail an already committed listener.
-    }
-}
-
-void TcpProbeListeners::RequestStop() noexcept {
-    if (std::exchange(state_->stopping, true)) return;
-    for (auto& probe : state_->probes) {
-        if (probe.socket) probe.socket->Close();
-    }
-    state_->probes.clear();
-    state_->reservations.clear();
-}
 
 }  // namespace app
 
@@ -425,28 +285,27 @@ private:
         bool dual_stack);
 };
 
-// 冷路径变更槽位守卫：同一时刻只允许一个冷变更，结束时唤醒等待排空的观察者。
+// 冷路径变更异步串行门租约：同一时刻只允许一个冷变更，释放后唤醒排空等待者。
 class app::Worker::ColdMutation {
 public:
-    ColdMutation(bool& active, ListenerState& listeners)
-        : active_(active), listeners_(listeners) {
-        if (active_) {
-            throw std::system_error(
-                std::make_error_code(std::errc::device_or_resource_busy),
-                "Worker cold mutation busy");
+    ColdMutation(transport::AsyncWriteGate::Lease lease, ListenerState& listeners) noexcept
+        : lease_(std::move(lease)), listeners_(&listeners) {}
+    ColdMutation(ColdMutation&& other) noexcept
+        : lease_(std::move(other.lease_))
+        , listeners_(std::exchange(other.listeners_, nullptr)) {}
+    ~ColdMutation() noexcept {
+        if (listeners_) {
+            lease_.Reset();
+            listeners_->NotifyCompletion();
         }
-        active_ = true;
-    }
-    ~ColdMutation() {
-        active_ = false;
-        listeners_.NotifyCompletion();
     }
     ColdMutation(const ColdMutation&) = delete;
     ColdMutation& operator=(const ColdMutation&) = delete;
+    ColdMutation& operator=(ColdMutation&&) = delete;
 
 private:
-    bool& active_;
-    ListenerState& listeners_;
+    transport::AsyncWriteGate::Lease lease_;
+    ListenerState* listeners_ = nullptr;
 };
 
 // Worker-owned listeners, configuration publication and admission ledgers.
@@ -506,8 +365,8 @@ struct app::Worker::RuntimeState {
     std::unique_ptr<app::SessionTrackingState> session_tracking;
     std::shared_ptr<const app::Router> router;
     std::unique_ptr<common::DetectRulePolicy> detect_rule_policy;
+    transport::AsyncWriteGate cold_mutation_gate;
     bool started = false;
-    bool cold_mutation_active = false;
 };
 
 namespace app {
@@ -583,9 +442,27 @@ void Worker::ThrowIfStopping() const {
         throw IoSystemError(net::error::operation_aborted);
 }
 
-Worker::ColdMutation Worker::BeginColdMutation() {
-    ThrowIfStopping();
-    return ColdMutation(runtime_->cold_mutation_active, *runtime_->listener_state);
+Worker::ColdMutation Worker::TryBeginColdMutation(bool allow_while_stopping) {
+    if (!allow_while_stopping) ThrowIfStopping();
+    else if (!runtime_) throw IoSystemError(net::error::operation_aborted);
+    auto lease = runtime_->cold_mutation_gate.TryAcquire();
+    if (!lease) {
+        throw std::logic_error("synchronous cold mutation requires an uncontended Worker gate");
+    }
+    return ColdMutation(std::move(lease), *runtime_->listener_state);
+}
+
+net::awaitable<Worker::ColdMutation> Worker::AcquireColdMutation(bool allow_while_stopping) {
+    if (!allow_while_stopping) ThrowIfStopping();
+    else if (!runtime_) throw IoSystemError(net::error::operation_aborted);
+    if (auto lease = runtime_->cold_mutation_gate.TryAcquire()) {
+        co_return ColdMutation(std::move(lease), *runtime_->listener_state);
+    }
+    auto lease = co_await runtime_->cold_mutation_gate.Acquire(allow_while_stopping);
+    if (!lease) throw IoSystemError(net::error::operation_aborted);
+    if (!allow_while_stopping) ThrowIfStopping();
+    else if (!runtime_) throw IoSystemError(net::error::operation_aborted);
+    co_return ColdMutation(std::move(lease), *runtime_->listener_state);
 }
 
 void Worker::RunEventLoop() noexcept {
@@ -626,7 +503,7 @@ net::awaitable<void> Worker::DrainRuntimeTask() {
     if (!runtime_) co_return;
     BeginStopOnWorker();
     auto& listeners = *runtime_->listener_state;
-    while (runtime_->cold_mutation_active) {
+    while (runtime_->cold_mutation_gate.Busy()) {
         IoErrorCode ec;
         co_await listeners.changed.async_wait(net::redirect_error(net::use_awaitable, ec));
     }
@@ -751,13 +628,6 @@ void Worker::RuntimeState::Start(Worker& worker) {
     session_tracking = std::make_unique<app::SessionTrackingState>();
     detect_rule_policy = std::make_unique<common::DetectRulePolicy>();
     const auto* config = startup_config.get();
-    if (!connection_limiter) {
-        connection_limiter = ConnectionLimiter::Acquire(RateLimitConfig{
-            .max_connections = config->limits.max_connections,
-            .max_conn_per_ip = config->limits.max_connections_per_ip,
-            .ip_ban = config->limits.ip_ban,
-        }, worker.group_coordinator_);
-    }
     online_users.emplace(*worker.group_coordinator_);
     admission.emplace(*worker.group_coordinator_, *connection_limiter, *online_users, stats);
     inbound_handlers = std::make_unique<InboundHandlerRegistry>(*admission);
@@ -1085,7 +955,6 @@ net::awaitable<void> Worker::ListenerState::ProcessReceivedConnection(
 
 InboundInstallFailure Worker::PrepareInboundPublication(
     const PreparedInbound& inbound, std::string_view previous_tag, const Publication& publication) {
-    auto mutation = BeginColdMutation();
     auto& listeners = *runtime_->listener_state;
     if (listeners.prepared) throw std::logic_error("inbound publication already prepared");
     const auto& binding = inbound.binding;
@@ -1190,7 +1059,6 @@ net::awaitable<void> Worker::FinishInboundPublication(bool commit) {
     co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
     if (!runtime_ || !runtime_->listener_state->prepared) co_return;
     auto& listeners = *runtime_->listener_state;
-    auto mutation = ColdMutation(runtime_->cold_mutation_active, listeners);
     auto& staged = *listeners.prepared;
     const auto& slot = staged.candidate.mapped();
     const auto& previous = staged.previous;
@@ -1222,6 +1090,7 @@ net::awaitable<void> Worker::FinishInboundPublication(bool commit) {
             slot->quic_families = 0;
         }
         listeners.prepared.reset();
+        runtime_->stats.OnColdChange();
         co_return;
     }
 
@@ -1261,6 +1130,7 @@ net::awaitable<void> Worker::FinishInboundPublication(bool commit) {
         listeners.listener_slots.erase(old);
     listeners.listener_slots.insert(std::move(staged.candidate));
     listeners.prepared.reset();
+    runtime_->stats.OnColdChange();
 }
 
 net::awaitable<void> Worker::ListenerState::JoinDatagramRetirement(SlotPtr slot, DatagramRetirement mode) {
@@ -1293,6 +1163,7 @@ void Worker::ListenerState::DrainDatagramSlot(
             [this, &worker, slot, mode](std::exception_ptr error) {
                 if (mode == DatagramRetirement::ReplacedEndpoint) std::erase(retired, slot);
                 --retirement_tasks;
+                if (worker.runtime_) worker.runtime_->stats.OnColdChange();
                 NotifyCompletion();
                 if (error) worker.ReportFailure(error);
             });
@@ -1303,50 +1174,62 @@ void Worker::ListenerState::DrainDatagramSlot(
     }
 }
 
-PublicationPreparation Worker::PreparePublication(
+PublicationPreparation Worker::PreparePublicationLocked(
     const std::shared_ptr<const Publication>& publication,
     const WorkerPublication& candidate,
     UserStore::WorkerView users) {
-    {
-        auto mutation = BeginColdMutation();
-        if (runtime_->publication) {
-            throw std::logic_error("worker publication requires completed finalization");
-        }
-        // Retain the gate before touching any stage; a failed stage is also
-        // finalized, and worker shutdown may outlive the controller operation.
-        runtime_->publication = publication;
-        if (candidate.outbound) {
-            const auto retiring = candidate.previous_tag != candidate.tag
-                ? candidate.previous_tag : std::string_view{};
-            runtime_->outbound_handlers->Prepare(candidate.outbound, retiring);
-        }
-        if (candidate.rules) {
-            runtime_->detect_rule_policy->Prepare(candidate.tag, *candidate.rules);
-        }
-        if (users) {
-            UserStore::StageWorkerView(std::move(users), *publication);
-            runtime_->users_staged = true;
-        }
-        runtime_->dispatcher->SetPublication(publication.get());
+    if (runtime_->publication) {
+        throw std::logic_error("worker publication requires completed finalization");
     }
+    // Retain the gate before touching any stage; a failed stage is also
+    // finalized, and worker shutdown may outlive the controller operation.
+    runtime_->publication = publication;
+    if (candidate.outbound) {
+        const auto retiring = candidate.previous_tag != candidate.tag
+            ? candidate.previous_tag : std::string_view{};
+        runtime_->outbound_handlers->Prepare(candidate.outbound, retiring);
+    }
+    if (candidate.rules) {
+        runtime_->detect_rule_policy->Prepare(candidate.tag, *candidate.rules);
+    }
+    if (users) {
+        UserStore::StageWorkerView(std::move(users), *publication);
+        runtime_->users_staged = true;
+    }
+    runtime_->dispatcher->SetPublication(publication.get());
     if (!candidate.inbound) return {};
     const auto failure = PrepareInboundPublication(
         *candidate.inbound, candidate.previous_tag, *publication);
     return PublicationPreparation{failure, PreparedQuicFamilies()};
 }
 
+PublicationPreparation Worker::PreparePublication(
+    const std::shared_ptr<const Publication>& publication,
+    const WorkerPublication& candidate,
+    UserStore::WorkerView users) {
+    auto mutation = TryBeginColdMutation(false);
+    return PreparePublicationLocked(publication, candidate, std::move(users));
+}
+
+net::awaitable<PublicationPreparation> Worker::AsyncPreparePublication(
+    std::shared_ptr<const Publication> publication,
+    const WorkerPublication& candidate,
+    UserStore::WorkerView users) {
+    auto mutation = co_await AcquireColdMutation(false);
+    co_return PreparePublicationLocked(publication, candidate, std::move(users));
+}
+
 net::awaitable<void> Worker::FinishPublication(bool commit) {
     co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
     if (!runtime_ || !runtime_->publication) co_return;
-    {
-        auto mutation = ColdMutation(runtime_->cold_mutation_active, *runtime_->listener_state);
-        runtime_->outbound_handlers->Finish(commit);
-        runtime_->detect_rule_policy->Finish(commit);
-        if (std::exchange(runtime_->users_staged, false)) {
-            UserStore::FinishWorkerView(commit);
-        }
-        runtime_->dispatcher->SetPublication(nullptr);
+    auto mutation = co_await AcquireColdMutation(true);
+    if (!runtime_ || !runtime_->publication) co_return;
+    runtime_->outbound_handlers->Finish(commit);
+    runtime_->detect_rule_policy->Finish(commit);
+    if (std::exchange(runtime_->users_staged, false)) {
+        UserStore::FinishWorkerView(commit);
     }
+    runtime_->dispatcher->SetPublication(nullptr);
     co_await FinishInboundPublication(commit);
     runtime_->publication.reset();
 }
@@ -1399,6 +1282,14 @@ WorkerRuntimeStatsSnapshot Worker::CollectRuntimeStats(bool include_resources) c
         resources.udp_reply_senders += udp.active_reply_senders;
         resources.udp_native_dispatches += udp.native_dispatches;
     };
+    auto collect_quic = [&](const transport::QuicListener* quic_listener) {
+        if (!quic_listener) return;
+        const auto quic = quic_listener->GetResourceStats();
+        resources.quic_listeners += quic.sockets;
+        resources.quic_connections += quic.sessions;
+        resources.quic_connection_ids += quic.connection_ids;
+        resources.quic_queued_packets += quic.queued_packets;
+    };
     for (const auto& [tag, slot] : runtime_->listener_state->listener_slots) {
         (void)tag;
         if (slot->udp.active) {
@@ -1406,6 +1297,8 @@ WorkerRuntimeStatsSnapshot Worker::CollectRuntimeStats(bool include_resources) c
             collect_udp(slot->udp.active.get());
         }
         collect_udp(slot->udp.retiring.get());
+        collect_quic(slot->quic.active.get());
+        collect_quic(slot->quic.retiring.get());
     }
     const auto timeouts = transport::TimeoutScheduler::ForIoContext(
         runtime_->io_context).GetResourceStats();

@@ -694,5 +694,33 @@ TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
     EXPECT_EQ(batch[1].Download, 15);
 }
 
+TEST(NodeTransaction, EndpointClaimCoexistsAcrossTcpAndQuicAndReleasesPreindexedUsersOnCommit) {
+    Runtime runtime;
+    NodeState state;
+    auto tcp_node = std::make_shared<NodeSnapshot>(*Snapshot(443, 1));
+    tcp_node->config.NodeType = "vless";
+    tcp_node->user_protocol = ::app::UserProtocol::Vmess;
+    tcp_node->preindexed_users = std::make_shared<const ::app::UserStore::PreparedTagUsers>(
+        ::app::UserStore::BuildTagUsers(*tcp_node->inbound->users));
+    auto slim_inbound = std::make_shared<::app::PreparedInbound>(*tcp_node->inbound);
+    slim_inbound->users.reset();
+    tcp_node->inbound = std::move(slim_inbound);
+    tcp_node->has_preindexed_users = true;
+    tcp_node->users_token = 42;
+
+    EXPECT_FALSE(RunNodeRuntimeOperation(ApplyNodeChange(runtime, state, tcp_node)));
+    ASSERT_TRUE(state.committed);
+    EXPECT_EQ(state.committed->preindexed_users, nullptr);
+    EXPECT_EQ(state.committed->inbound->users, nullptr);
+
+    const ::transport::InboundListen wildcard;
+    const auto quic_claim = ::transport::EndpointClaim::ForProtocol(443, wildcard, "hysteria2");
+    const auto tcp_claim = ::transport::EndpointClaim::ForProtocol(443, wildcard, "trojan");
+    const auto ss_claim = ::transport::EndpointClaim::ForProtocol(443, wildcard, "shadowsocks");
+    EXPECT_FALSE(state.ConflictsWithEndpoint(wildcard, quic_claim));
+    EXPECT_TRUE(state.ConflictsWithEndpoint(wildcard, tcp_claim));
+    EXPECT_TRUE(state.ConflictsWithEndpoint(wildcard, ss_claim));
+}
+
 }  // namespace
 

@@ -245,7 +245,8 @@ class BodyDecoder {
 public:
     BodyDecoder(const BodyOptions& options,
                 const BodyKey& request_body,
-                const BodyKey& direction_key);
+                const BodyKey& direction_key,
+                common::MultiBuffer initial_pending = {});
 
     // Empty result: EOF chunk, or transport EOF exactly at a record boundary.
     // Transport EOF inside a record, authentication failure and other real
@@ -254,6 +255,10 @@ public:
     // every non-empty datagram returned.
     net::awaitable<common::MultiBuffer> Read(transport::MultiBufferReader& src,
                                              const common::TargetAddress* udp_target = nullptr);
+
+    [[nodiscard]] bool TryRead(transport::MultiBufferReader& src,
+                               common::MultiBuffer& out,
+                               const common::TargetAddress* udp_target = nullptr) noexcept;
 
     // Exact read through the same buffered input, for the response header
     // that precedes the body. `filled` is caller-owned progress.
@@ -286,6 +291,7 @@ private:
     bool header_decoded_ = false;
     common::ContiguousWriteBuffer read_buffer_;
     State state_ = State::Active;
+    std::exception_ptr failure_;
 };
 
 
@@ -322,6 +328,10 @@ public:
     // udp_target: as for BodyDecoder::Read.
     net::awaitable<common::MultiBuffer> DecodeResponse(
         transport::AsyncStream& stream, const common::TargetAddress* udp_target = nullptr);
+    [[nodiscard]] bool TryDecodeResponse(
+        transport::AsyncStream& stream,
+        common::MultiBuffer& out,
+        const common::TargetAddress* udp_target = nullptr) noexcept;
 
 private:
     struct SessionKeys {
@@ -355,7 +365,9 @@ inline constexpr size_t kResponseHeaderSize =
 
 class RequestBodyReader final : public transport::MultiBufferReader {
 public:
-    RequestBodyReader(const VMessRequest& request, transport::AsyncStream& stream);
+    RequestBodyReader(const VMessRequest& request,
+                      transport::AsyncStream& stream,
+                      common::MultiBuffer initial_pending = {});
 
     RequestBodyReader(const RequestBodyReader&) = delete;
     RequestBodyReader& operator=(const RequestBodyReader&) = delete;
@@ -367,6 +379,10 @@ public:
     }
     transport::EofAction ReadEofAction() const noexcept override {
         return is_udp_ ? transport::EofAction::WaitForPeer : stream_->ReadEofAction();
+    }
+
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        return decoder_.TryRead(*stream_, out, is_udp_ ? &udp_target_ : nullptr);
     }
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
@@ -459,7 +475,8 @@ public:
     // 只能在 SetRequest 之后调用（否则 INTERNAL）；分配失败 → RESOURCE_EXHAUSTED，
     // 其余构造异常属于系统故障，直接上抛。
     tl::expected<RequestBodyReader, common::ErrorCode> DecodeRequestBody(
-        transport::AsyncStream& stream);
+        transport::AsyncStream& stream,
+        common::MultiBuffer initial_pending = {});
 
     tl::expected<ResponseBodyWriter, common::ErrorCode> EncodeResponseBodyWithHeader(
         transport::AsyncStream& stream);

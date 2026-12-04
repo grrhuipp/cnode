@@ -149,7 +149,7 @@ net::awaitable<void> WriteH2FrameBuffers(
     const HttpClientRequestView& req) {
     const std::string_view method = req.method.empty()
         ? std::string_view("PUT") : req.method;
-    const std::string_view req_path = EffectiveHttpPath(req.path);
+    const std::string_view req_path = common::EffectiveHttpPath(req.path);
     const size_t header_count =
         (req.headers ? req.headers->size() : 0) +
         (!req.default_content_type.empty() ? 1 : 0) +
@@ -192,7 +192,7 @@ net::awaitable<void> WriteH2FrameBuffers(
 }
 
 [[nodiscard]] std::vector<uint8_t> EncodeHttpResponseHeaders(
-    const HttpHeaders& headers, std::string_view default_content_type) {
+    const common::HttpHeaders& headers, std::string_view default_content_type) {
     const size_t count = headers.size() + (!default_content_type.empty() ? 1 : 0);
     std::vector<uint8_t> h;
     h.reserve(64 + count * 32);

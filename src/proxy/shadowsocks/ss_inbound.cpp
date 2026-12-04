@@ -394,7 +394,7 @@ struct SsTcpSession {
     SsMatchedUserHint& matched_user;
     std::variant<std::monostate, ReadTCPSessionResult, PreparedSsTcpSession> state;
     std::optional<proxy::UotVersion> uot_version;
-    std::unique_ptr<UotState> uot;
+    std::optional<UotState> uot;
 
     net::awaitable<tl::expected<app::AuthenticatedInbound, common::ErrorCode>>
     Authenticate(transport::AsyncStream& stream,
@@ -481,11 +481,11 @@ net::awaitable<InboundPrepared> SsTcpSession::Prepare(
         app::BindInboundRequestTarget(context.session, app::InboundRequestTarget{
             common::Network::UDP, std::move(request->destination),
             std::move(request->forwarded)});
-        uot = std::make_unique<UotState>(
+        uot.emplace(UotState{
             proxy::UotPacketReader{prepared.request_reader, is_connect,
                 std::move(reader_destination), std::move(request->pending)},
             proxy::UotPacketWriter{
-                prepared.response_writer, is_connect, context.session.outbound.target});
+                prepared.response_writer, is_connect, context.session.outbound.target}});
         routing::DispatchRequest uot_request{
             std::move(stream), transport::Link{&uot->reader, &uot->writer},
             std::move(initial_payload)};
@@ -525,7 +525,8 @@ proxy::SsPacketInboundHandler::Process(
 
     auto decoded = proxy::DecodeUdpPacket(
         request.payload.data(), request.payload.size(), users,
-        cipher_info_.type, cipher_info_.key_size, cipher_info_.salt_size);
+        cipher_info_.type, cipher_info_.key_size, cipher_info_.salt_size,
+        &matched_user_);
     if (!decoded) {
         // UDP datagrams use the socket peer address, never a PROXY protocol source.
         return tl::unexpected(common::ErrorCode::PROTOCOL_AUTH_FAILED);

@@ -2,6 +2,7 @@
 
 #include "common/multi_buffer.hpp"
 #include "transport/async_stream.hpp"
+#include "transport/connection_timeouts.hpp"
 #include "transport/proxy_protocol.hpp"
 #include <asio/cancellation_signal.hpp>
 
@@ -48,6 +49,7 @@ public:
     void Cancel() noexcept override;
     int NativeHandle() const;
     bool IsOpen() const override;
+    [[nodiscard]] bool IsCleanForIdlePool() const noexcept override;
 
     // Return bytes read ahead by a completed handshake before unread socket data.
     // Only for this byte layer; a TLS owner must retain plaintext at its own layer.
@@ -137,8 +139,36 @@ private:
     [[nodiscard]] size_t ConsumePendingData(net::mutable_buffer target) noexcept;
     void ReleasePendingData() noexcept;
 
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    struct Impl {
+        static constexpr uint8_t kReadDrainBudget = 16;
+
+        Impl(tcp::socket sock, TcpStream& owner);
+
+        void OnTimeout(common::ErrorCode reason) noexcept;
+        void MarkCancelled() noexcept;
+        tcp::socket::executor_type GetExecutor() noexcept { return socket.get_executor(); }
+        net::awaitable<IoErrorCode> Wait(
+            tcp::socket::wait_type type, net::cancellation_slot cancellation);
+        [[nodiscard]] bool HasFlag(uint8_t flag) const noexcept { return (flags & flag) != 0; }
+        void SetFlag(uint8_t flag, bool enabled = true) noexcept {
+            if (enabled) {
+                flags |= flag;
+            } else {
+                flags &= static_cast<uint8_t>(~flag);
+            }
+        }
+
+        tcp::socket socket;
+        TcpStream& owner;
+        ConnectionTimeouts<Impl> timeouts;
+        common::MultiBuffer pending_data;
+        IoErrorCode pending_read_error;
+        IoErrorCode pending_write_error;
+        std::uint64_t cancellation_epoch_ = 0;
+        uint8_t read_drain_budget = 0;
+        uint8_t flags = 0;
+    };
+    Impl impl_;
 };
 
 }  // namespace transport

@@ -1,5 +1,7 @@
 #include "xhttp_client.hpp"
 
+#include "http2_session.hpp"
+#include "xhttp_session.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/binary_text_codec.hpp"
 #include "common/ip_address.hpp"
@@ -113,7 +115,9 @@ protected:
                                  const char* missing_settings_error)
         : io_context_(io_context)
         , downlink_(std::move(downlink))
-        , stream_settings_(target.stream_settings)
+        , request_spec_(target.stream_settings
+                            ? XHttpOutboundRequestSpec::FromStreamSettings(*target.stream_settings)
+                            : XHttpOutboundRequestSpec{})
         , security_context_(target.security_context)
         , tls_server_name_(target.tls_server_name)
         , ws_host_(target.HttpHost())
@@ -122,7 +126,7 @@ protected:
         , base_upload_path_size_(upload_path_.size())
         , timeout_(target.timeout)
         , conn_id_(conn_id) {
-        if (!stream_settings_) {
+        if (!target.stream_settings || !request_spec_.valid) {
             throw IoSystemError(io_error::broken_pipe, missing_settings_error);
         }
         upload_path_.reserve(base_upload_path_size_ + 21);
@@ -196,9 +200,7 @@ protected:
 
     void TouchDownlinkActivity() noexcept {
         if (downlink_) {
-            if (auto* tcp = BaseTcpStreamOf(*downlink_)) {
-                tcp->TouchActivity();
-            }
+            downlink_->TouchActivity();
         }
     }
 
@@ -262,11 +264,7 @@ protected:
             }
         }
     }
-    net::awaitable<std::unique_ptr<AsyncStream>> DialAndBuildUploadRequest(
-        std::string_view path,
-        XHttpClientRequestKind kind,
-        std::span<const net::const_buffer> payloads) {
-        const bool stream_up = kind == XHttpClientRequestKind::StreamUp;
+    net::awaitable<std::unique_ptr<AsyncStream>> DialUploadTcp(bool stream_up) {
         auto tcp_result = upload_race_candidates_.empty()
             ? co_await ConnectOutboundCandidate(io_context_, candidate_, timeout_)
             : co_await RaceUploadCandidates();
@@ -287,16 +285,25 @@ protected:
                 stream_up ? "xhttp stream-up closed while dialing"
                           : "xhttp packet-up closed while dialing");
         }
-        tcp_result.stream->SetIdleTimeout(timeout_);
-        tcp_result.stream->SetWriteTimeout(write_timeout_);
-        (void)tcp_result.stream->StartPhaseDeadline(timeout_);
+        co_return std::move(tcp_result.stream);
+    }
+
+    net::awaitable<std::unique_ptr<AsyncStream>> DialAndBuildUploadRequest(
+        std::string_view path,
+        XHttpClientRequestKind kind,
+        std::span<const net::const_buffer> payloads) {
+        const bool stream_up = kind == XHttpClientRequestKind::StreamUp;
+        auto tcp_stream = co_await DialUploadTcp(stream_up);
+        tcp_stream->SetIdleTimeout(timeout_);
+        tcp_stream->SetWriteTimeout(write_timeout_);
+        (void)tcp_stream->StartPhaseDeadline(timeout_);
 
         TransportBuildResult build_result;
         {
-            InFlightUploadScope in_flight_scope(*this, BaseTcpStreamOf(*tcp_result.stream));
+            InFlightUploadScope in_flight_scope(*this, BaseTcpStreamOf(*tcp_stream));
             build_result = co_await BuildOutboundXHttpClientRequest(
-                std::move(tcp_result.stream),
-                *stream_settings_,
+                std::move(tcp_stream),
+                request_spec_,
                 security_context_,
                 tls_server_name_,
                 ws_host_,
@@ -305,7 +312,7 @@ protected:
                 payloads,
                 conn_id_);
         }
-        if (!build_result || (stream_up && !*build_result)) {
+        if (!build_result || !*build_result) {
             if ((!build_result && build_result.error() == common::ErrorCode::TIMEOUT) ||
                 upload_write_expired_) {
                 upload_write_expired_ = true;
@@ -328,7 +335,7 @@ protected:
     // 释放候选副本；失败时保留副本，下一请求重新竞速。上行请求由 upload_gate_
     // 串行，竞速期间副本不变。
     net::awaitable<DialResult> RaceUploadCandidates() {
-        auto raced = co_await RaceOutboundCandidates(
+        auto raced = co_await ConnectOrRaceOutboundCandidates(
             io_context_, conn_id_, upload_race_candidates_, timeout_);
         if (raced.candidate) {
             candidate_ = *raced.candidate;
@@ -340,7 +347,7 @@ protected:
     net::io_context& io_context_;
     std::unique_ptr<AsyncStream> downlink_;
     TcpStream* in_flight_upload_tcp_ = nullptr;
-    const StreamSettings* stream_settings_ = nullptr;
+    XHttpOutboundRequestSpec request_spec_;
     SslContext* security_context_ = nullptr;
     std::string tls_server_name_;
     std::string ws_host_;
@@ -643,19 +650,197 @@ public:
         return SendPacket(buffers);
     }
 
+    void SetWriteTimeout(std::chrono::seconds timeout) override {
+        XHttpSplitOutboundStreamBase::SetWriteTimeout(timeout);
+        if (h1_upload_) {
+            h1_upload_->SetWriteTimeout(timeout);
+        }
+        if (h2_upload_) {
+            h2_upload_->SetWriteTimeout(timeout);
+        }
+    }
+
+    bool ConsumeWriteTimeout() noexcept override {
+        const bool base_expired = XHttpSplitOutboundStreamBase::ConsumeWriteTimeout();
+        const bool h1_expired = h1_upload_ && h1_upload_->ConsumeWriteTimeout();
+        const bool h2_expired = h2_upload_ && h2_upload_->ConsumeWriteTimeout();
+        return base_expired || h1_expired || h2_expired;
+    }
+
     void ShutdownWrite() override {
         write_closed_ = true;
+        CloseUpload(false);
     }
 
     net::awaitable<void> AsyncShutdownWrite() override {
         write_closed_ = true;
+        CloseUpload(false);
         co_return;
+    }
+
+protected:
+    void CloseUpload(bool abortive) override {
+        if (h1_upload_) {
+            if (abortive) h1_upload_->CloseAbortive();
+            else h1_upload_->Close();
+            h1_upload_.reset();
+        }
+        if (h2_upload_) {
+            if (abortive) h2_upload_->CloseAbortive();
+            else h2_upload_->Close();
+            h2_upload_.reset();
+        }
+    }
+
+    void CancelUpload() noexcept override {
+        if (h1_upload_) {
+            h1_upload_->Cancel();
+        }
+        if (h2_upload_) {
+            h2_upload_->Cancel();
+        }
     }
 
 private:
     void CheckWritable() const {
         if (closed_ || write_closed_) {
             throw IoSystemError(io_error::broken_pipe, "xhttp packet-up write after shutdown");
+        }
+    }
+
+    [[noreturn]] void ThrowPacketRequestError(common::ErrorCode error) {
+        if (error == common::ErrorCode::TIMEOUT || upload_write_expired_) {
+            upload_write_expired_ = true;
+            throw IoSystemError(io_error::timed_out, "xhttp packet-up request timed out");
+        }
+        throw IoSystemError(io_error::broken_pipe, "xhttp packet-up request failed");
+    }
+
+    net::awaitable<std::unique_ptr<AsyncStream>> DialSecuredPacketStream() {
+        auto tcp_stream = co_await DialUploadTcp(false);
+        tcp_stream->SetIdleTimeout(timeout_);
+        tcp_stream->SetWriteTimeout(write_timeout_);
+        (void)tcp_stream->StartPhaseDeadline(timeout_);
+        TransportBuildResult secured;
+        {
+            InFlightUploadScope in_flight_scope(*this, BaseTcpStreamOf(*tcp_stream));
+            secured = co_await ConnectOutboundXHttpSecurity(
+                std::move(tcp_stream),
+                request_spec_,
+                security_context_,
+                tls_server_name_,
+                conn_id_);
+        }
+        if (!secured || !*secured) {
+            ThrowPacketRequestError(secured ? common::ErrorCode::SOCKET_EOF : secured.error());
+        }
+        if (closed_ || write_closed_) {
+            (*secured)->CloseAbortive();
+            throw IoSystemError(io_error::broken_pipe, "xhttp packet-up closed while opening");
+        }
+        co_return std::move(*secured);
+    }
+
+    net::awaitable<void> SendPacketHttp1(
+        HttpClientRequestView req,
+        std::string_view authority,
+        std::span<const net::const_buffer> payloads) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (h1_upload_ && !h1_upload_->IsCleanForIdlePool()) {
+                h1_upload_->CloseAbortive();
+                h1_upload_.reset();
+            }
+            const bool reused = h1_upload_ != nullptr;
+            if (!reused) {
+                h1_upload_ = co_await DialSecuredPacketStream();
+            }
+            h1_upload_->SetIdleTimeout(timeout_);
+            h1_upload_->SetWriteTimeout(write_timeout_);
+            (void)h1_upload_->StartPhaseDeadline(timeout_);
+
+            tl::expected<Http1PacketSendStatus, common::ErrorCode> status;
+            {
+                InFlightUploadScope in_flight_scope(*this, BaseTcpStreamOf(*h1_upload_));
+                status = co_await ExecuteXHttp1PacketUpOnStream(
+                    *h1_upload_, req, authority, payloads, reused);
+            }
+            if (status && *status == Http1PacketSendStatus::StaleIdleConnection &&
+                reused && attempt == 0 && !upload_write_expired_ && !closed_ && !write_closed_) {
+                h1_upload_->CloseAbortive();
+                h1_upload_.reset();
+                continue;
+            }
+            if (!status) {
+                if (h1_upload_) {
+                    h1_upload_->CloseAbortive();
+                    h1_upload_.reset();
+                }
+                ThrowPacketRequestError(status.error());
+            }
+            if (*status == Http1PacketSendStatus::SentKeepAlive &&
+                h1_upload_ && !closed_ && !write_closed_) {
+                h1_upload_->ClearPhaseDeadline();
+                h1_upload_->SetIdleTimeout(std::chrono::seconds(0));
+            } else if (h1_upload_) {
+                h1_upload_->Close();
+                h1_upload_.reset();
+            }
+            co_return;
+        }
+    }
+
+    net::awaitable<void> SendPacketHttp2(
+        HttpClientRequestView req,
+        std::string_view authority,
+        std::span<const net::const_buffer> payloads) {
+        if (h2_upload_ && h2_upload_->CanStartNextStream()) {
+            auto* tcp = h2_upload_->UnderlyingTcpStream();
+            if (tcp) {
+                tcp->SetIdleTimeout(timeout_);
+                tcp->SetWriteTimeout(write_timeout_);
+                (void)tcp->StartPhaseDeadline(timeout_);
+            }
+            Http2PacketSendOutcome outcome = Http2PacketSendOutcome::Failed;
+            {
+                InFlightUploadScope in_flight_scope(*this, tcp);
+                outcome = co_await h2_upload_->SendNextPacket(
+                    req, authority, request_spec_.IsTlsLike(), payloads);
+            }
+            if (outcome == Http2PacketSendOutcome::Sent) {
+                if (tcp && !closed_ && !write_closed_) {
+                    tcp->ClearPhaseDeadline();
+                    tcp->SetIdleTimeout(std::chrono::seconds(0));
+                }
+                co_return;
+            }
+            h2_upload_->CloseAbortive();
+            h2_upload_.reset();
+            if (outcome != Http2PacketSendOutcome::StaleIdleConnection ||
+                upload_write_expired_ || closed_ || write_closed_) {
+                ThrowPacketRequestError(common::ErrorCode::SOCKET_WRITE_FAILED);
+            }
+        } else if (h2_upload_) {
+            h2_upload_->CloseAbortive();
+            h2_upload_.reset();
+        }
+
+        auto secured = co_await DialSecuredPacketStream();
+        secured->SetIdleTimeout(timeout_);
+        secured->SetWriteTimeout(write_timeout_);
+        (void)secured->StartPhaseDeadline(timeout_);
+        tl::expected<std::unique_ptr<Http2PacketClient>, common::ErrorCode> opened;
+        {
+            InFlightUploadScope in_flight_scope(*this, BaseTcpStreamOf(*secured));
+            opened = co_await OpenHttp2PacketClient(
+                std::move(secured), req, authority, request_spec_.IsTlsLike(), payloads, conn_id_);
+        }
+        if (!opened || !*opened) {
+            ThrowPacketRequestError(opened ? common::ErrorCode::SOCKET_WRITE_FAILED : opened.error());
+        }
+        h2_upload_ = std::move(*opened);
+        if (auto* tcp = h2_upload_->UnderlyingTcpStream(); tcp && !closed_ && !write_closed_) {
+            tcp->ClearPhaseDeadline();
+            tcp->SetIdleTimeout(std::chrono::seconds(0));
         }
     }
 
@@ -692,11 +877,27 @@ private:
         (void)ec;  // 20 digits always fit a uint64_t.
         upload_path_.append(seq_text.data(), static_cast<size_t>(seq_end - seq_text.data()));
 
-        (void)co_await DialAndBuildUploadRequest(
-            upload_path_, XHttpClientRequestKind::PacketUp, payloads);
+        XHttpRefererScratch referer_scratch;
+        const HttpClientRequestView req = MakeXHttpClientRequestView(
+            request_spec_.xhttp,
+            upload_path_,
+            "POST",
+            request_spec_.IsTlsLike(),
+            XHttpClientRequestKind::PacketUp,
+            referer_scratch);
+        const std::string_view authority = request_spec_.EffectiveAuthority(
+            tls_server_name_, ws_host_, req.host, req.headers);
+
+        if (request_spec_.use_http2) {
+            co_await SendPacketHttp2(req, authority, payloads);
+        } else {
+            co_await SendPacketHttp1(req, authority, payloads);
+        }
         TouchDownlinkActivity();
     }
 
+    std::unique_ptr<AsyncStream> h1_upload_;
+    std::unique_ptr<Http2PacketClient> h2_upload_;
     uint64_t next_seq_ = 0;
 };
 
@@ -708,11 +909,8 @@ net::awaitable<OutboundCandidateConnection> DialAndBuildXHttpDownlink(
     std::string_view path) {
 
     const auto candidates = target.Candidates();
-    auto connection = candidates.size() == 1
-        ? OutboundCandidateConnection{
-              .tcp = co_await ConnectOutboundCandidate(io_context, candidates.front(), target.timeout),
-              .candidate = &candidates.front()}
-        : co_await RaceOutboundCandidates(io_context, ctx.conn_id, candidates, target.timeout);
+    auto connection = co_await ConnectOrRaceOutboundCandidates(
+        io_context, ctx.conn_id, candidates, target.timeout);
     if (!connection.tcp.Ok()) {
         co_return OutboundCandidateConnection{.tcp = std::move(connection.tcp), .candidate = nullptr};
     }
@@ -721,9 +919,10 @@ net::awaitable<OutboundCandidateConnection> DialAndBuildXHttpDownlink(
     tcp->SetIdleTimeout(target.timeout);
     (void)tcp->StartPhaseDeadline(target.timeout);
 
+    const auto downlink_spec = XHttpOutboundRequestSpec::FromStreamSettings(*target.stream_settings);
     auto build_result = co_await BuildOutboundXHttpClientRequest(
         std::move(tcp),
-        *target.stream_settings,
+        downlink_spec,
         target.security_context,
         target.tls_server_name,
         target.HttpHost(),

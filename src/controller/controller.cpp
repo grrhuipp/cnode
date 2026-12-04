@@ -170,9 +170,8 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
 
     [[nodiscard]] std::vector<controller::Controller::NodeStatsInfo> GetNodeStats() const;
 
-    static net::awaitable<void> CleanStrandedPanelRuntime(
-        std::shared_ptr<Impl> self, PanelRuntime& panel);
-    net::awaitable<void> PanelSyncLoop(PanelRuntime& panel);
+    net::awaitable<void> PanelPullLoop(PanelRuntime& panel);
+    net::awaitable<void> PanelPushLoop(PanelRuntime& panel);
     net::awaitable<void> PanelStatusLoop(const PanelRuntime& panel) const;
     net::awaitable<void> NodeInfoMonitor(PanelRuntime& panel);
     void LogPanelStatus(const PanelRuntime& panel) const;
@@ -216,16 +215,17 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
         controller::NodeMutationGate::Participant mutation;
         controller::TrafficLedger traffic_ledger;
         NodeStats stats;
+        net::steady_timer push_timer;
+        std::chrono::steady_clock::time_point next_push =
+            std::chrono::steady_clock::time_point::max();
         // Active loops retain Impl, which owns these address-stable entities.
-        std::weak_ptr<common::MonitorLoop> sync_loop;
+        std::weak_ptr<common::MonitorLoop> pull_loop;
+        std::weak_ptr<common::MonitorLoop> push_loop;
         std::weak_ptr<common::MonitorLoop> status_loop;
     };
     struct StaticEndpoint {
         std::string tag;
-        uint16_t port = 0;
-        transport::InboundListen listen;
-        bool uses_tcp = false;
-        bool uses_udp = false;
+        transport::EndpointClaim claim;
     };
     std::vector<StaticEndpoint> static_endpoints_;
     std::vector<std::unique_ptr<PanelRuntime>> panels_;
@@ -275,9 +275,15 @@ net::awaitable<std::invoke_result_t<Function&>> RunPreparation(
     return std::move(*prepared);
 }
 
-// Builds the candidate snapshot from one pull. Credential derivation, inbound
-// and TLS preparation are CPU-bound (and may read certificate files), so this
-// runs on the preparation thread; every input is owned or immutable.
+[[nodiscard]] uint64_t NextCandidateUsersToken() noexcept {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Builds the candidate snapshot from one pull. Credential derivation, inbound,
+// TLS preparation and UserStore per-tag index construction run on the
+// preparation thread outside NodeMutationGate; temporary PreparedInbound::users
+// credentials are released and cleansed immediately before returning.
 [[nodiscard]] std::shared_ptr<const controller::NodeSnapshot> PrepareNodeCandidate(
     const infra::PanelConfig& panel_config,
     std::string tag,
@@ -302,24 +308,40 @@ net::awaitable<std::invoke_result_t<Function&>> RunPreparation(
     const bool rebuild_settings = !old_state ||
         controller::NodeConfigChanged(old_state->config, candidate->config);
     if (rebuild_settings) {
-        candidate->inbound = std::make_shared<const app::PreparedInbound>(app::PrepareInbound(
-            controller::MapPanelInbound(panel_config, candidate->config, *candidate->users)));
+        auto prepared_inbound = app::PrepareInbound(
+            controller::MapPanelInbound(panel_config, candidate->config, *candidate->users));
+        candidate->user_protocol = app::UserProtocolOf(*prepared_inbound.users);
+        candidate->preindexed_users = std::make_shared<const app::UserStore::PreparedTagUsers>(
+            app::UserStore::BuildTagUsers(*prepared_inbound.users));
+        prepared_inbound.users.reset();
+        candidate->has_preindexed_users = true;
+        candidate->users_token = NextCandidateUsersToken();
+        candidate->inbound = std::make_shared<const app::PreparedInbound>(
+            std::move(prepared_inbound));
         candidate->outbound = old_state && old_state->tag == tag
             ? old_state->outbound
             : std::make_shared<const app::PreparedOutboundConfig>(
                   BuildPanelAutoOutbound(tag, panel_config));
     } else if (users_changed) {
-        // Only the users changed: keep every prepared setting and rebuild the
-        // authentication payload through the same per-protocol builder.
-        auto inbound = std::make_shared<app::PreparedInbound>(*old_state->inbound);
-        inbound->users = app::PrepareInboundUsers(
-            inbound->build_request,
+        // Only the users changed: keep every prepared setting and pre-build the
+        // UserStore per-tag index directly without retaining raw UserSet copies.
+        auto prepared_users = app::PrepareInboundUsers(
+            old_state->inbound->build_request,
             controller::MapPanelUsers(candidate->config, *candidate->users));
-        candidate->inbound = std::move(inbound);
+        candidate->user_protocol = app::UserProtocolOf(*prepared_users);
+        candidate->preindexed_users = std::make_shared<const app::UserStore::PreparedTagUsers>(
+            app::UserStore::BuildTagUsers(*prepared_users));
+        prepared_users.reset();
+        candidate->has_preindexed_users = true;
+        candidate->users_token = NextCandidateUsersToken();
+        candidate->inbound = old_state->inbound;
         candidate->outbound = old_state->outbound;
     } else {
         candidate->inbound = old_state->inbound;
         candidate->outbound = old_state->outbound;
+        candidate->user_protocol = old_state->user_protocol;
+        candidate->users_token = old_state->users_token;
+        candidate->has_preindexed_users = old_state->has_preindexed_users;
     }
     candidate->tag = std::move(tag);
     return candidate;
@@ -368,10 +390,9 @@ public:
                 const std::vector<std::unique_ptr<app::Worker>>& workers,
                 app::TcpProbeListeners& probes,
                 PanelRuntime& panel,
-                const bool& stopping,
-                net::any_io_executor preparation_executor)
+                const bool& stopping)
         : io_context_(io_context), workers_(workers), probes_(probes), panel_(panel),
-          stopping_(stopping), preparation_executor_(std::move(preparation_executor)) {}
+          stopping_(stopping) {}
 
     net::awaitable<app::UserStore::PublishedSnapshot> Prepare(
         controller::PendingNodePublication& pending,
@@ -383,20 +404,26 @@ public:
             .previous_tag = old ? std::string_view(old->tag) : std::string_view{},
             .inbound = changed.inbound ? next.inbound.get() : nullptr,
             .outbound = changed.outbound ? next.outbound.get() : nullptr,
+            .rules = changed.rules
+                ? std::optional<std::shared_ptr<const std::vector<common::DetectRule>>>{next.rules}
+                : std::nullopt,
         };
-        if (changed.rules) plan.rules = next.rules;
 
         app::UserStore::PublishedSnapshot users;
         if (changed.users) {
-            users = co_await RunPreparation(preparation_executor_, [&plan, &next, old] {
+            std::optional<app::UserStore::UserRemoval> removal;
+            if (old && old->tag != plan.tag) {
+                const auto old_proto = old->user_protocol
+                    ? *old->user_protocol
+                    : app::UserProtocolOf(*old->inbound->users);
+                removal.emplace(app::UserStore::UserRemoval{old_proto, old->tag});
+            }
+            if (next.preindexed_users) {
+                users = app::UserStore::StageTagUsers(plan.tag, *next.preindexed_users, removal);
+            } else {
                 const app::UserStore::UserUpdate update{plan.tag, *next.inbound->users};
-                std::optional<app::UserStore::UserRemoval> removal;
-                if (old && old->tag != plan.tag) {
-                    removal.emplace(app::UserStore::UserRemoval{
-                        app::UserProtocolOf(*old->inbound->users), old->tag});
-                }
-                return app::UserStore::PrepareUsers(std::span{&update, size_t{1}}, removal);
-            });
+                users = app::UserStore::PrepareUsers(std::span{&update, size_t{1}}, removal);
+            }
         }
         app::ThrowIfStopping(stopping_);
         if (plan.inbound) probes_.ReserveRequired(plan.inbound->binding);
@@ -430,7 +457,6 @@ private:
     app::TcpProbeListeners& probes_;
     PanelRuntime& panel_;
     const bool& stopping_;
-    net::any_io_executor preparation_executor_;
 };
 namespace controller {
 
@@ -485,7 +511,8 @@ Controller::Impl::PanelRuntime::PanelRuntime(
     , node_id(config.NodeIDs.Front())
     , log_context{config.Name, config.APIHost, node_id, config.NodeType}
     , accounting_key(common::BuildPanelNodeAccountingKey(config.Name, node_id))
-    , mutation(gate, std::move(executor), node) {}
+    , mutation(gate, executor, node)
+    , push_timer(std::move(executor)) {}
 
 void Controller::Impl::AddPanel(std::unique_ptr<api::API> panel,
                                 const infra::PanelConfig& panel_config) {
@@ -500,10 +527,12 @@ void Controller::Impl::AddStaticEndpoint(const app::PortBinding& binding) {
     app::ThrowIfStopping(stopping_);
     static_endpoints_.push_back(StaticEndpoint{
         .tag = binding.tag,
-        .port = binding.port,
-        .listen = binding.listen,
-        .uses_tcp = binding.tcp_listener == app::TcpListenerMode::Required,
-        .uses_udp = app::RegisteredDatagramTransport(binding.protocol) != app::DatagramTransport::None,
+        .claim = transport::EndpointClaim{
+            .port = binding.port,
+            .listen = binding.listen,
+            .uses_tcp = binding.tcp_listener == app::TcpListenerMode::Required,
+            .uses_udp = app::RegisteredDatagramTransport(binding.protocol) != app::DatagramTransport::None,
+        },
     });
 }
 
@@ -516,32 +545,36 @@ void Controller::Impl::Start() {
     if (stopping_) return;
     node_mutations_.Seal();
     if (!preparation_pool_ && !panels_.empty()) preparation_pool_.emplace(1);
-    enum class LoopKind { Sync, Status };
+    enum class LoopKind { Pull, Push, Status };
     for (auto& entry : panels_) {
         auto* panel = entry.get();
-        for (const auto kind : {LoopKind::Sync, LoopKind::Status}) {
-            auto& slot = kind == LoopKind::Sync ? panel->sync_loop : panel->status_loop;
+        for (const auto kind : {LoopKind::Pull, LoopKind::Push, LoopKind::Status}) {
+            auto& slot = kind == LoopKind::Pull
+                ? panel->pull_loop
+                : (kind == LoopKind::Push ? panel->push_loop : panel->status_loop);
             if (!slot.expired()) continue;
+            const std::string_view suffix = kind == LoopKind::Pull
+                ? "pull"
+                : (kind == LoopKind::Push ? "push" : "status");
             const auto name = std::format("{}/{} {}",
-                panel->config.Name, panel->node_id,
-                kind == LoopKind::Sync ? "sync" : "status");
+                panel->config.Name, panel->node_id, suffix);
             auto self = shared_from_this();
             auto loop = std::make_shared<common::MonitorLoop>(
                 io_context_.get_executor(), name,
                 [self, panel, kind] {
-                    return kind == LoopKind::Sync
-                        ? self->PanelSyncLoop(*panel) : self->PanelStatusLoop(*panel);
+                    switch (kind) {
+                        case LoopKind::Pull: return self->PanelPullLoop(*panel);
+                        case LoopKind::Push: return self->PanelPushLoop(*panel);
+                        case LoopKind::Status: return self->PanelStatusLoop(*panel);
+                    }
+                    return self->PanelStatusLoop(*panel);
                 },
                 [self, panel, kind](std::string_view loop_name, std::exception_ptr failure) {
                     if (self->stopping_ && !failure) return;
-                    if (kind == LoopKind::Sync) {
+                    if (kind == LoopKind::Pull) {
                         panel->state = PanelState::Unavailable;
                         if (self->stopping_) {
                             self->node_mutations_.Abandon(panel->mutation);
-                        } else if (panel->node.HasPendingCleanup()) {
-                            net::co_spawn(self->io_context_,
-                                CleanStrandedPanelRuntime(self, *panel),
-                                [](std::exception_ptr) {});
                         }
                     }
                     if (!failure) {
@@ -567,7 +600,9 @@ void Controller::Impl::RequestStop() noexcept {
     stopping_ = true;
     node_mutations_.Close();
     for (const auto& panel : panels_) {
-        if (auto loop = panel->sync_loop.lock()) loop->RequestStop();
+        panel->push_timer.cancel();
+        if (auto loop = panel->pull_loop.lock()) loop->RequestStop();
+        if (auto loop = panel->push_loop.lock()) loop->RequestStop();
         if (auto loop = panel->status_loop.lock()) loop->RequestStop();
     }
 }
@@ -575,8 +610,12 @@ void Controller::Impl::RequestStop() noexcept {
 net::awaitable<void> Controller::Impl::AsyncJoin() {
     co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
     for (const auto& panel : panels_) {
-        if (auto loop = panel->sync_loop.lock()) co_await loop->AsyncJoin();
+        if (auto loop = panel->pull_loop.lock()) co_await loop->AsyncJoin();
+        if (auto loop = panel->push_loop.lock()) co_await loop->AsyncJoin();
         if (auto loop = panel->status_loop.lock()) co_await loop->AsyncJoin();
+    }
+    if (preparation_pool_) {
+        preparation_pool_->join();
     }
 }
 
@@ -603,14 +642,10 @@ std::vector<Controller::NodeStatsInfo> Controller::Impl::GetNodeStats() const {
     return result;
 }
 
-net::awaitable<void> Controller::Impl::PanelSyncLoop(
+net::awaitable<void> Controller::Impl::PanelPullLoop(
     PanelRuntime& panel) {
     using Clock = std::chrono::steady_clock;
     const auto& log_context = panel.log_context;
-    auto next_pull = Clock::now();
-    // Match v2node reporting semantics: the first traffic/online snapshot
-    // needs one complete push interval to accumulate meaningful activity.
-    auto next_push = Clock::time_point::max();
     net::steady_timer timer(io_context_);
 
     const auto interval = [&](bool pull) {
@@ -631,67 +666,102 @@ net::awaitable<void> Controller::Impl::PanelSyncLoop(
     size_t cleanup_retries = 0;
     for (;;) {
         if (stopping_) co_return;
-        auto now = Clock::now();
-        if (now >= next_pull) {
-            try {
-                co_await NodeInfoMonitor(panel);
-            } catch (const std::exception& e) {
-                if (stopping_) throw;
-                panel.state = PanelState::Unavailable;
-                LOG_PANEL_ERROR(log_context, "Panel sync unavailable: operation=pull reason={}", e.what());
-                if (panel.node.HasPendingCleanup()) {
-                    LOG_PANEL_ERROR(log_context, "Panel sync requires recovery: pending runtime cleanup");
-                }
-            } catch (...) {
-                if (stopping_) throw;
-                panel.state = PanelState::Unavailable;
-                LOG_PANEL_ERROR(log_context, "Panel sync unavailable: operation=pull reason=unknown error");
-                if (panel.node.HasPendingCleanup()) {
-                    LOG_PANEL_ERROR(log_context, "Panel sync requires recovery: pending runtime cleanup");
-                }
-            }
-            now = Clock::now();
-            std::chrono::seconds pull_delay = interval(true);
+        const bool had_pending_cleanup = panel.node.HasPendingCleanup();
+        try {
+            co_await NodeInfoMonitor(panel);
+        } catch (const std::exception& e) {
+            if (stopping_) throw;
+            panel.state = PanelState::Unavailable;
+            LOG_PANEL_ERROR(log_context, "Panel sync unavailable: operation=pull reason={}", e.what());
             if (panel.node.HasPendingCleanup()) {
-                pull_delay = cleanup_retries == 0
-                    ? std::chrono::seconds::zero()
-                    : std::min(interval(true), std::chrono::seconds(1));
-                ++cleanup_retries;
-            } else {
-                cleanup_retries = 0;
+                LOG_PANEL_ERROR(log_context, "Panel sync requires recovery: pending runtime cleanup");
             }
-            next_pull = now + pull_delay;
-            if (panel.node.committed) {
-                const auto scheduled_push = now + interval(false);
-                if (next_push == Clock::time_point::max()) {
-                    next_push = scheduled_push;
-                } else {
-                    next_push = std::min(next_push, scheduled_push);
-                }
-            } else {
-                next_push = Clock::time_point::max();
+        } catch (...) {
+            if (stopping_) throw;
+            panel.state = PanelState::Unavailable;
+            LOG_PANEL_ERROR(log_context, "Panel sync unavailable: operation=pull reason=unknown error");
+            if (panel.node.HasPendingCleanup()) {
+                LOG_PANEL_ERROR(log_context, "Panel sync requires recovery: pending runtime cleanup");
             }
         }
 
+        const auto now = Clock::now();
+        std::chrono::seconds pull_delay = interval(true);
+        if (panel.node.HasPendingCleanup()) {
+            pull_delay = cleanup_retries == 0
+                ? std::chrono::seconds::zero()
+                : std::min(interval(true), std::chrono::seconds(1));
+            ++cleanup_retries;
+        } else {
+            cleanup_retries = 0;
+        }
+
+        if (panel.node.committed) {
+            const auto scheduled_push = now + interval(false);
+            const auto previous_push = panel.next_push;
+            if (panel.next_push == Clock::time_point::max()) {
+                panel.next_push = scheduled_push;
+            } else {
+                panel.next_push = std::min(panel.next_push, scheduled_push);
+            }
+            if (panel.next_push < previous_push ||
+                (had_pending_cleanup && !panel.node.HasPendingCleanup())) {
+                panel.push_timer.cancel();
+            }
+        } else if (panel.next_push != Clock::time_point::max()) {
+            panel.next_push = Clock::time_point::max();
+            panel.push_timer.cancel();
+        }
+
+        timer.expires_at(now + pull_delay);
+        auto [wait_ec] = co_await timer.async_wait(net::as_tuple(net::use_awaitable));
+        if (wait_ec && stopping_) co_return;
+    }
+}
+
+net::awaitable<void> Controller::Impl::PanelPushLoop(
+    PanelRuntime& panel) {
+    using Clock = std::chrono::steady_clock;
+    const auto& log_context = panel.log_context;
+    const auto push_interval = [&] {
+        return panel.node.committed
+            ? controller::PanelInterval(
+                  panel.node.committed->config.PushInterval,
+                  common::kPanelPushInterval)
+            : std::chrono::seconds(common::kPanelPushInterval);
+    };
+
+    for (;;) {
         if (stopping_) co_return;
-        now = Clock::now();
-        if (now >= next_push) {
-            if (panel.node.committed) {
-                try {
-                    co_await UserInfoMonitor(panel, panel.node.committed->tag);
-                } catch (const std::exception& e) {
-                    if (stopping_) throw;
-                    LOG_PANEL_WARN(log_context, "Panel report unavailable: operation=push reason={}", e.what());
-                } catch (...) {
-                    if (stopping_) throw;
-                    LOG_PANEL_WARN(log_context, "Panel report unavailable: operation=push reason=unknown error");
-                }
-            }
-            next_push = Clock::now() + interval(false);
+        const auto now = Clock::now();
+        if (!panel.node.committed ||
+            panel.node.HasPendingCleanup() ||
+            panel.next_push == Clock::time_point::max()) {
+            panel.push_timer.expires_at(Clock::time_point::max());
+            auto [wait_ec] = co_await panel.push_timer.async_wait(
+                net::as_tuple(net::use_awaitable));
+            if (wait_ec && stopping_) co_return;
+            continue;
+        }
+        if (now < panel.next_push) {
+            panel.push_timer.expires_at(panel.next_push);
+            auto [wait_ec] = co_await panel.push_timer.async_wait(
+                net::as_tuple(net::use_awaitable));
+            if (wait_ec && stopping_) co_return;
+            continue;
         }
 
-        timer.expires_at(std::min(next_pull, next_push));
-        co_await timer.async_wait(net::use_awaitable);
+        const std::string tag = panel.node.committed->tag;
+        try {
+            co_await UserInfoMonitor(panel, tag);
+        } catch (const std::exception& e) {
+            if (stopping_) throw;
+            LOG_PANEL_WARN(log_context, "Panel report unavailable: operation=push reason={}", e.what());
+        } catch (...) {
+            if (stopping_) throw;
+            LOG_PANEL_WARN(log_context, "Panel report unavailable: operation=push reason=unknown error");
+        }
+        panel.next_push = Clock::now() + push_interval();
     }
 }
 
@@ -721,7 +791,7 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
     const auto& panel_name = panel.config.Name;
     const auto& log_context = panel.log_context;
 
-    NodeRuntime runtime(io_context_, workers_, probes_, panel, stopping_, PreparationExecutor());
+    NodeRuntime runtime(io_context_, workers_, probes_, panel, stopping_);
 
     if (panel.node.HasPendingCleanup()) {
         auto lease = co_await node_mutations_.Acquire(panel.mutation);
@@ -794,23 +864,23 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
     if (panel.node.HasPendingCleanup()) {
         throw std::logic_error("node admission requires completed local cleanup");
     }
-    const bool candidate_uses_tcp =
-        next->inbound->binding.tcp_listener == app::TcpListenerMode::Required;
-    const bool candidate_uses_udp =
-        app::RegisteredDatagramTransport(next->inbound->binding.protocol) != app::DatagramTransport::None;
+    const transport::EndpointClaim candidate_claim{
+        .port = next->inbound->binding.port,
+        .listen = next->inbound->binding.listen,
+        .uses_tcp = next->inbound->binding.tcp_listener == app::TcpListenerMode::Required,
+        .uses_udp = app::RegisteredDatagramTransport(next->inbound->binding.protocol) !=
+                    app::DatagramTransport::None,
+    };
     for (const auto& existing : static_endpoints_) {
-        if (existing.port == next->inbound->binding.port &&
-            existing.listen.Overlaps(next->inbound->binding.listen) &&
-            ((existing.uses_tcp && candidate_uses_tcp) ||
-             (existing.uses_udp && candidate_uses_udp))) {
+        if (existing.claim.ConflictsWith(candidate_claim)) {
             throw std::runtime_error(std::format(
                 "panel listener endpoint conflict tag={} owner={} port={}",
-                next->tag, existing.tag, existing.port));
+                next->tag, existing.tag, existing.claim.port));
         }
     }
     for (const auto& other : panels_) {
-        if (other.get() != &panel && other->node.ReservesPort(next->config.Port) &&
-            other->config.ListenIP.Overlaps(panel.config.ListenIP)) {
+        if (other.get() != &panel &&
+            other->node.ConflictsWithEndpoint(other->config.ListenIP, candidate_claim)) {
             throw std::runtime_error(std::format(
                 "panel listener endpoint conflict owner={}/{} port={}",
                 other->config.Name, other->node_id, next->config.Port));
@@ -874,19 +944,6 @@ net::awaitable<void> TakeWorkerTraffic(
 }
 }  // namespace
 
-net::awaitable<void> Controller::Impl::CleanStrandedPanelRuntime(
-    std::shared_ptr<Impl> self, PanelRuntime& panel) {
-    try {
-        auto lease = co_await self->node_mutations_.Acquire(panel.mutation);
-        if (self->stopping_) co_return;
-        NodeRuntime runtime(self->io_context_, self->workers_, self->probes_,
-                            panel, self->stopping_, self->PreparationExecutor());
-        co_await controller::CleanPendingNodeRuntime(runtime, panel.node);
-    } catch (...) {
-        self->node_mutations_.Abandon(panel.mutation);
-    }
-}
-
 net::awaitable<void>
 Controller::Impl::CollectTraffic(PanelRuntime& panel) {
     // Fan out traffic takes across all Workers in parallel on the control
@@ -902,7 +959,7 @@ Controller::Impl::CollectTraffic(PanelRuntime& panel) {
         for (size_t i = 0; i < workers_.size(); ++i) {
             tasks.push_back(TakeWorkerTraffic(*workers_[i], key, per_worker[i]));
         }
-        co_await common::RunAwaitableBatch(io_context_.get_executor(), std::move(tasks));
+        co_await app::RunAwaitableBatch(io_context_.get_executor(), std::move(tasks));
     } catch (...) {
         failure = std::current_exception();
     }

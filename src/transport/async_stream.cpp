@@ -262,6 +262,16 @@ void AsyncStream::SetWriteTimeout(std::chrono::seconds timeout) {
     }
 }
 
+void AsyncStream::TouchActivity() noexcept {
+    if (auto* deadline = LogicalPhaseDeadline()) {
+        deadline->TouchActivity();
+        return;
+    }
+    if (auto* tcp = BaseTcpStream()) {
+        tcp->TouchActivity();
+    }
+}
+
 
 void AsyncStream::SetAbortiveClose(bool enable) noexcept {
     if (LogicalPhaseDeadline()) return;

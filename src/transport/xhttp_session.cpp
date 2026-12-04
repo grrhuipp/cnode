@@ -4,7 +4,7 @@
 #include "common/awaitable_task_group.hpp"
 #include "common/const_buffer_span.hpp"
 #include "infra/log.hpp"
-#include "transport/http_headers.hpp"
+#include "common/http_headers.hpp"
 #include "transport/tcp_stream.hpp"
 #include "transport/tls_stream.hpp"
 #include <asio/as_tuple.hpp>
@@ -98,9 +98,7 @@ public:
         if (n != 0) {
             deadline_.TouchActivity();
             if (downlink_) {
-                if (auto* tcp = BaseTcpStreamOf(*downlink_)) {
-                    tcp->TouchActivity();
-                }
+                downlink_->TouchActivity();
             }
         }
         co_return n;
@@ -111,9 +109,7 @@ public:
         if (!mb.empty()) {
             deadline_.TouchActivity();
             if (downlink_) {
-                if (auto* tcp = BaseTcpStreamOf(*downlink_)) {
-                    tcp->TouchActivity();
-                }
+                downlink_->TouchActivity();
             }
         }
         co_return mb;
@@ -405,7 +401,7 @@ net::awaitable<bool> SendXHttpResponseHeaders(
     XHttpResponseBody body,
     bool close_connection) {
     const bool add_sse = !xhttp_cfg.no_sse_header &&
-                         !FindHttpHeader(xhttp_cfg.headers, "Content-Type");
+                         !common::FindHttpHeader(xhttp_cfg.headers, "Content-Type");
     HeaderBlockBuffer response;
     response.reserve(192 + (xhttp_cfg.headers.size() + (add_sse ? 1 : 0)) * 32);
     response.append("HTTP/1.1 200 OK\r\n"
@@ -524,15 +520,6 @@ net::awaitable<std::optional<common::MultiBuffer>> ReadXHttpPacketBody(
     co_return payload;
 }
 
-// RFC 9112 9.3: an HTTP/1.1 request leaves its connection open unless it
-// carries the "close" option in any Connection field line (9.6); earlier
-// versions are not kept alive.
-[[nodiscard]] bool RequestKeepsConnection(std::string_view version,
-                                          std::string_view request) {
-    return version == "HTTP/1.1" &&
-           !HeaderListContainsTokenCI(request, "Connection", "close");
-}
-
 [[nodiscard]] bool IsBodyFramingOrHostHeader(std::string_view key) {
     return common::EqualsAsciiCI(key, "Host") ||
            common::EqualsAsciiCI(key, "Content-Length") ||
@@ -545,7 +532,7 @@ void BuildXHttp1ClientRequest(
     std::string_view host,
     std::string_view content_length,
     bool chunked_upload) {
-    const std::string_view req_path = EffectiveHttpPath(req.path);
+    const std::string_view req_path = common::EffectiveHttpPath(req.path);
     const std::string_view method = req.method.empty()
         ? std::string_view("PUT") : req.method;
     const size_t header_count =
@@ -1386,15 +1373,15 @@ XHttpRequestMeta ParseXHttpRequestMeta(std::string_view base_path,
                                        std::string_view request_path,
                                        std::string_view method) {
     XHttpRequestMeta meta;
-    const std::string_view actual = PathWithoutQuery(request_path);
-    const std::string_view expected = EffectiveHttpPath(base_path);
+    const std::string_view actual = common::PathWithoutQuery(request_path);
+    const std::string_view expected = common::EffectiveHttpPath(base_path);
     if (actual == expected) {
         if (common::EqualsAsciiCI(method, "POST")) {
             meta.kind = XHttpRequestMeta::Kind::StreamOne;
         }
         return meta;
     }
-    if (!PathPrefixMatchesSegment(expected, actual)) {
+    if (!common::PathPrefixMatchesSegment(expected, actual)) {
         return meta;
     }
 
@@ -1621,7 +1608,7 @@ std::string_view XHttpRefererScratch::Format(
     bool tls) {
     const std::string_view scheme = tls ? "https://" : "http://";
     const std::string_view host_part = host.empty() ? "example.com" : host;
-    const std::string_view req_path = EffectiveHttpPath(path);
+    const std::string_view req_path = common::EffectiveHttpPath(path);
     constexpr std::string_view kPaddingKey = "x_padding=";
     const char sep = req_path.find('?') == std::string_view::npos ? '?' : '&';
     const size_t total = scheme.size() + host_part.size() + req_path.size() + 1 +
@@ -1665,10 +1652,10 @@ HttpClientRequestView MakeXHttpClientRequestView(
     };
     if (kind == XHttpClientRequestKind::StreamUp &&
         !cfg.no_grpc_header &&
-        !FindHttpHeader(cfg.headers, "Content-Type")) {
+        !common::FindHttpHeader(cfg.headers, "Content-Type")) {
         req.default_content_type = "application/grpc";
     }
-    if (!FindHttpHeader(cfg.headers, "Referer")) {
+    if (!common::FindHttpHeader(cfg.headers, "Referer")) {
         req.default_referer = referer_scratch.Format(cfg.host, path, tls);
     }
     return req;
@@ -1884,7 +1871,7 @@ XHttpSessionAccess XHttpRequestAccess(XHttpRequestMeta::Kind kind) noexcept {
 
 }  // namespace
 
-net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
+net::awaitable<InboundTransportBuildResult> DoXHttp1ServerHandshake(
     XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> stream,
@@ -1910,7 +1897,7 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
                 LOG_CONN_DEBUG(conn_id, "XHTTP server idle H1 connection ended > {}", error.what());
             }
             if (n == 0) {
-                co_return std::unique_ptr<AsyncStream>{};
+                co_return InboundTransportMultiplexed{};
             }
             if (stream_handler) stream_handler->OnInboundTransportRequest(*stream);
             received = request_start;
@@ -1919,7 +1906,6 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
             *stream, "XHTTP server H1", conn_id, received);
         if (!received_request) co_return tl::unexpected(received_request.error());
         auto* head = &received_request->head;
-        const auto request = head->Text();
         const bool http11 = received_request->line.version == "HTTP/1.1";
         const auto streaming_response = http11 ? XHttpResponseBody::Chunked
                                                : XHttpResponseBody::UntilClose;
@@ -1929,7 +1915,7 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
         if (method.empty() || meta.kind == XHttpRequestMeta::Kind::Unknown)
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         if (RejectHostMismatch("XHTTP server", conn_id,
-                ResolveConfiguredHttpHost(xhttp_cfg.host, &xhttp_cfg.headers), received_request->host))
+                common::ResolveConfiguredHttpHost(xhttp_cfg.host, &xhttp_cfg.headers), received_request->host))
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         if (!XHttpKindAllowed(meta.kind, xhttp_cfg))
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
@@ -1950,10 +1936,6 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
             if (!co_await SendXHttpResponseHeaders(*stream, xhttp_cfg, streaming_response, !http11)) {
                 co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
             }
-            // This physical GET becomes the dedicated downlink of a logical
-            // request. End its transport budget before installing the split
-            // stream's separate proxy-handshake deadline through the common
-            // request sink.
             stream_handler->OnInboundTransportReady(*stream);
 
             auto downlink = MakeHttp1BodyStream(
@@ -1969,7 +1951,7 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
             std::string{}.swap(head->extended_storage);
             co_await stream_handler->OnInboundTransportStream(
                 std::move(logical), std::move(metadata));
-            co_return std::unique_ptr<AsyncStream>{};
+            co_return InboundTransportMultiplexed{};
         }
 
         // An upload requires explicit framing; a missing field is valid
@@ -1980,9 +1962,8 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         }
 
-        const bool expect_100_continue = http11 &&
-            HeaderListContainsTokenCI(request, "Expect", "100-continue");
-        const bool keep_alive = RequestKeepsConnection(received_request->line.version, request);
+        const bool expect_100_continue = received_request->expect_100_continue;
+        const bool keep_alive = received_request->keep_alive;
         if (meta.kind == XHttpRequestMeta::Kind::PacketUp ||
             meta.kind == XHttpRequestMeta::Kind::StreamUp) {
             common::MultiBuffer read_ahead = head->TakeReadAheadMultiBuffer();
@@ -2007,7 +1988,7 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
                 co_return tl::unexpected(upload_result.error());
             }
             if (!*upload_result) {
-                co_return std::unique_ptr<AsyncStream>{};
+                co_return InboundTransportMultiplexed{};
             }
             continue;
         }
@@ -2025,7 +2006,7 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
             std::move(stream), *body_framing, http11, head->TakeReadAheadMultiBuffer());
         LOG_CONN_DEBUG(conn_id, "XHTTP server H1 stream-one ready");
         if (!stream_handler) {
-            co_return body;
+            co_return std::move(body);
         }
         stream_handler->OnInboundTransportReady(*body);
         auto metadata = transport_metadata
@@ -2033,8 +2014,70 @@ net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
         head->storage = common::BufferGuard{};
         std::string{}.swap(head->extended_storage);
         co_await stream_handler->OnInboundTransportStream(std::move(body), std::move(metadata));
-        co_return std::unique_ptr<AsyncStream>{};
+        co_return InboundTransportMultiplexed{};
     }
+}
+
+net::awaitable<tl::expected<Http1PacketSendStatus, common::ErrorCode>>
+ExecuteXHttp1PacketUpOnStream(
+    AsyncStream& stream,
+    HttpClientRequestView cfg,
+    std::string_view host,
+    std::span<const net::const_buffer> packet_payload,
+    bool reused_connection) {
+    size_t payload_len = 0;
+    for (const auto& buffer : packet_payload) {
+        payload_len += buffer.size();
+    }
+
+    std::array<char, 32> content_length_buf{};
+    auto [ptr, ec] = std::to_chars(
+        content_length_buf.data(),
+        content_length_buf.data() + content_length_buf.size(),
+        payload_len);
+    if (ec != std::errc{}) {
+        co_return tl::unexpected(common::ErrorCode::PROTOCOL_ENCODE_FAILED);
+    }
+    const std::string_view content_length(
+        content_length_buf.data(),
+        static_cast<size_t>(ptr - content_length_buf.data()));
+
+    if (const auto send_err = co_await SendXHttp1ClientRequest(
+            stream, cfg, host, content_length, XHttpClientRequestKind::PacketUp,
+            packet_payload, payload_len);
+        send_err != common::ErrorCode::OK) {
+        if (reused_connection) {
+            co_return Http1PacketSendStatus::StaleIdleConnection;
+        }
+        co_return tl::unexpected(send_err);
+    }
+
+    Http1ResponseHead response;
+    if (auto read = co_await ReadHttp1ResponseHead(stream, response); !read) {
+        if (reused_connection &&
+            read.error() == common::ErrorCode::SOCKET_EOF &&
+            response.header_bytes == 0) {
+            co_return Http1PacketSendStatus::StaleIdleConnection;
+        }
+        co_return tl::unexpected(read.error());
+    }
+    if (response.status != 200) {
+        co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+    }
+    if (const auto* cl = std::get_if<Http1BodyContentLength>(&response.framing);
+        cl && response.keep_alive) {
+        if (cl->bytes == 0 && response.head.ReadAhead().empty()) {
+            co_return Http1PacketSendStatus::SentKeepAlive;
+        }
+        if (cl->bytes > 0) {
+            MoveReadAhead(stream, response.head);
+            if (!co_await DiscardHttp1Body(stream, cl->bytes)) {
+                co_return Http1PacketSendStatus::SentClose;
+            }
+            co_return Http1PacketSendStatus::SentKeepAlive;
+        }
+    }
+    co_return Http1PacketSendStatus::SentClose;
 }
 
 net::awaitable<TransportBuildResult> DoXHttp1ClientRequest(
@@ -2044,34 +2087,22 @@ net::awaitable<TransportBuildResult> DoXHttp1ClientRequest(
     XHttpClientRequestKind kind,
     std::span<const net::const_buffer> packet_payload,
     uint64_t conn_id) {
+    if (kind == XHttpClientRequestKind::PacketUp) {
+        co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
+    }
     size_t payload_len = 0;
     for (const auto& buffer : packet_payload) {
         payload_len += buffer.size();
     }
 
-    std::array<char, 32> content_length_buf{};
-    std::string_view content_length;
-    if (kind == XHttpClientRequestKind::PacketUp) {
-        auto [ptr, ec] = std::to_chars(
-            content_length_buf.data(),
-            content_length_buf.data() + content_length_buf.size(),
-            payload_len);
-        if (ec != std::errc{}) {
-            co_return tl::unexpected(common::ErrorCode::PROTOCOL_ENCODE_FAILED);
-        }
-        content_length = std::string_view(
-            content_length_buf.data(),
-            static_cast<size_t>(ptr - content_length_buf.data()));
-    }
-
     if (const auto send_err = co_await SendXHttp1ClientRequest(
-            *stream, cfg, host, content_length, kind, packet_payload, payload_len);
+            *stream, cfg, host, {}, kind, packet_payload, payload_len);
         send_err != common::ErrorCode::OK) {
         co_return tl::unexpected(send_err);
     }
     if (kind == XHttpClientRequestKind::StreamUp) {
         LOG_CONN_DEBUG(conn_id, "XHTTP client H1 stream-up ready path={} initial={}B",
-                      PublicHttpTargetForLog(EffectiveHttpPath(cfg.path)),
+                      PublicHttpTargetForLog(common::EffectiveHttpPath(cfg.path)),
                       payload_len);
         const auto executor = co_await net::this_coro::executor;
         auto& services = net::query(executor, net::execution::context);
@@ -2087,13 +2118,9 @@ net::awaitable<TransportBuildResult> DoXHttp1ClientRequest(
     if (response.status != 200) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
     }
-    if (kind == XHttpClientRequestKind::PacketUp) {
-        stream->Close();
-        co_return std::unique_ptr<AsyncStream>{};
-    }
 
     LOG_CONN_DEBUG(conn_id, "XHTTP client H1 downlink ready path={}",
-                  PublicHttpTargetForLog(EffectiveHttpPath(cfg.path)));
+                  PublicHttpTargetForLog(common::EffectiveHttpPath(cfg.path)));
     co_return MakeHttp1BodyStream(
         std::move(stream), response.framing, false, response.head.TakeReadAheadMultiBuffer());
 }

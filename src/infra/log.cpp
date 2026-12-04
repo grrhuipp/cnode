@@ -688,7 +688,7 @@ public:
             producers_.wait(producers, std::memory_order_seq_cst);
             producers = producers_.load(std::memory_order_seq_cst);
         }
-        running_.store(false, std::memory_order_release);
+        running_.store(false, std::memory_order_seq_cst);
         wakeup_.signal();
         if (writer_.joinable()) writer_.join();
         if (stdout_.fd >= 0 || stderr_.fd >= 0) {
@@ -712,7 +712,7 @@ public:
             if (accepting_.load(std::memory_order_seq_cst)) {
                 if (line.size() > kMaxRecordBytes) {
                     dropped_.fetch_add(1, std::memory_order_relaxed);
-                    wakeup_.signal();
+                    RingConsole();
                     return;
                 }
                 const auto previous = pending_.fetch_add(1, std::memory_order_acq_rel);
@@ -720,7 +720,7 @@ public:
                     pending_.fetch_sub(1, std::memory_order_acq_rel);
                     dropped_.fetch_add(1, std::memory_order_relaxed);
                 }
-                wakeup_.signal();
+                RingConsole();
                 return;
             }
         }
@@ -851,13 +851,34 @@ private:
         }
     }
 
+    void RingConsole() noexcept {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (armed_.load(std::memory_order_relaxed) &&
+            armed_.exchange(false, std::memory_order_acq_rel)) {
+            wakeup_.signal();
+        }
+    }
+
     void Run() {
         sigset_t sigpipe_mask;
         sigemptyset(&sigpipe_mask);
         sigaddset(&sigpipe_mask, SIGPIPE);
         const bool sigpipe_blocked = (pthread_sigmask(SIG_BLOCK, &sigpipe_mask, nullptr) == 0);
         auto next_report = std::chrono::steady_clock::time_point{};
+        constexpr auto max_wakeups =
+            std::numeric_limits<moodycamel::LightweightSemaphore::ssize_t>::max();
         while (running_.load(std::memory_order_acquire)) {
+            wakeup_.tryWaitMany(max_wakeups);
+            DrainAvailable(sigpipe_blocked);
+            ReportDrops(next_report, !running_.load(std::memory_order_acquire), sigpipe_blocked);
+            if (!running_.load(std::memory_order_acquire)) break;
+            armed_.store(true, std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!running_.load(std::memory_order_acquire) ||
+                pending_.load(std::memory_order_acquire) != 0) {
+                armed_.store(false, std::memory_order_relaxed);
+                continue;
+            }
             std::int64_t wait_us = -1;
             if (unreported_drops_ > 0 || dropped_.load(std::memory_order_relaxed) > 0) {
                 const auto remaining = next_report - std::chrono::steady_clock::now();
@@ -865,11 +886,7 @@ private:
                     ? 0
                     : std::chrono::ceil<std::chrono::microseconds>(remaining).count();
             }
-            wakeup_.waitMany(
-                std::numeric_limits<moodycamel::LightweightSemaphore::ssize_t>::max(),
-                wait_us);
-            DrainAvailable(sigpipe_blocked);
-            ReportDrops(next_report, !running_.load(std::memory_order_acquire), sigpipe_blocked);
+            wakeup_.waitMany(max_wakeups, wait_us);
         }
         DrainAvailable(sigpipe_blocked);
         ReportDrops(next_report, true, sigpipe_blocked);
@@ -886,6 +903,7 @@ private:
     moodycamel::LightweightSemaphore wakeup_{0, 0};
     std::atomic_bool accepting_{false};
     std::atomic_bool running_{false};
+    std::atomic_bool armed_{true};
     std::atomic<size_t> pending_{0};
     std::atomic<size_t> producers_{0};
     std::atomic<uint64_t> dropped_{0};
@@ -1072,7 +1090,7 @@ public:
             producers_.wait(producers, std::memory_order_seq_cst);
             producers = producers_.load(std::memory_order_seq_cst);
         }
-        if (running_.exchange(false, std::memory_order_acq_rel)) {
+        if (running_.exchange(false, std::memory_order_seq_cst)) {
             writer_wakeup_.signal();
         }
         if (writer_.joinable()) {
@@ -1109,15 +1127,15 @@ public:
             !queue_.enqueue(std::move(record))) {
             pending_.fetch_sub(1, std::memory_order_acq_rel);
             dropped_.fetch_add(1, std::memory_order_relaxed);
-            writer_wakeup_.signal();
+            RingWriter();
             return;
         }
-        writer_wakeup_.signal();
+        RingWriter();
     }
 
     void RequestFlush() {
         flush_requested_.store(true, std::memory_order_release);
-        writer_wakeup_.signal();
+        RingWriter();
     }
 
     const std::filesystem::path& ErrorPath() const noexcept {
@@ -1165,6 +1183,14 @@ private:
         return true;
     }
 
+    void RingWriter() noexcept {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (control_armed_.load(std::memory_order_relaxed) &&
+            control_armed_.exchange(false, std::memory_order_acq_rel)) {
+            writer_wakeup_.signal();
+        }
+    }
+
     void Run() {
         constexpr auto max_wakeups =
             std::numeric_limits<moodycamel::LightweightSemaphore::ssize_t>::max();
@@ -1177,12 +1203,22 @@ private:
             flush |= flush_requested_.exchange(false, std::memory_order_acq_rel);
             MaybeRotate();
             const bool work = DrainBatch(batch);
-            const bool idle = !work && ArmWorkerShards();
+            const bool shards_idle = !work && ArmWorkerShards();
             ReportDrops();
             if (work) continue;
             if (std::exchange(flush, false)) FlushFiles();
-            if (idle && running_.load(std::memory_order_acquire))
+            if (shards_idle && running_.load(std::memory_order_acquire)) {
+                control_armed_.store(true, std::memory_order_seq_cst);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!running_.load(std::memory_order_acquire) ||
+                    pending_.load(std::memory_order_acquire) != 0 ||
+                    flush_requested_.load(std::memory_order_acquire) ||
+                    dropped_.load(std::memory_order_acquire) != 0) {
+                    control_armed_.store(false, std::memory_order_relaxed);
+                    continue;
+                }
                 writer_wakeup_.waitMany(max_wakeups, IdleWaitMicros());
+            }
         }
 
         while (DrainBatch(batch)) {}
@@ -1288,29 +1324,30 @@ private:
     }
 
     void StartMaintenance() {
-        {
-            std::lock_guard lock(maintenance_mutex_);
-            maintenance_stopping_ = false;
-            maintenance_tasks_.clear();
-        }
-        maintenance_thread_ = std::thread([this] { RunMaintenance(); });
+        std::lock_guard lock(maintenance_mutex_);
+        maintenance_stopping_ = false;
+        maintenance_running_ = false;
+        maintenance_tasks_.clear();
     }
 
     void StopMaintenance() {
+        std::thread to_join;
         {
             std::lock_guard lock(maintenance_mutex_);
             maintenance_stopping_ = true;
+            to_join = std::move(maintenance_thread_);
         }
-        maintenance_cv_.notify_one();
-        if (maintenance_thread_.joinable()) {
-            maintenance_thread_.join();
+        if (to_join.joinable()) {
+            to_join.join();
         }
         std::lock_guard lock(maintenance_mutex_);
+        maintenance_running_ = false;
         maintenance_tasks_.clear();
     }
 
     void EnqueueMaintenance(MaintenanceTask task) noexcept {
         try {
+            std::thread finished_previous;
             {
                 std::lock_guard lock(maintenance_mutex_);
                 if (maintenance_stopping_) return;
@@ -1320,8 +1357,15 @@ private:
                 } else {
                     maintenance_tasks_.push_back(std::move(task));
                 }
+                if (!maintenance_running_) {
+                    finished_previous = std::move(maintenance_thread_);
+                    maintenance_thread_ = std::thread([this] { RunMaintenance(); });
+                    maintenance_running_ = true;
+                }
             }
-            maintenance_cv_.notify_one();
+            if (finished_previous.joinable()) {
+                finished_previous.join();
+            }
         } catch (...) {
             WriteStderrFallback(LogLevel::WARN, "log maintenance enqueue failed");
         }
@@ -1346,13 +1390,10 @@ private:
         for (;;) {
             MaintenanceTask task;
             {
-                std::unique_lock lock(maintenance_mutex_);
-                maintenance_cv_.wait(lock, [this] {
-                    return maintenance_stopping_ || !maintenance_tasks_.empty();
-                });
-                if (maintenance_tasks_.empty()) {
-                    if (maintenance_stopping_) return;
-                    continue;
+                std::lock_guard lock(maintenance_mutex_);
+                if (maintenance_stopping_ || maintenance_tasks_.empty()) {
+                    maintenance_running_ = false;
+                    return;
                 }
                 task = std::move(maintenance_tasks_.front());
                 maintenance_tasks_.pop_front();
@@ -1600,6 +1641,7 @@ private:
     moodycamel::LightweightSemaphore writer_wakeup_{0, 0};
     std::atomic_bool accepting_{false};
     std::atomic_bool running_{false};
+    std::atomic_bool control_armed_{true};
     std::atomic_bool flush_requested_{false};
     std::atomic<size_t> pending_{0};
     std::atomic<size_t> producers_{0};
@@ -1608,9 +1650,9 @@ private:
     std::chrono::steady_clock::time_point next_drop_report_{};
     std::thread writer_;
     std::mutex maintenance_mutex_;
-    std::condition_variable maintenance_cv_;
     std::deque<MaintenanceTask> maintenance_tasks_;
     bool maintenance_stopping_{false};
+    bool maintenance_running_{false};
     std::thread maintenance_thread_;
     std::filesystem::path log_dir_;
     uint16_t max_days_{15};
@@ -1690,6 +1732,7 @@ void Log::Shutdown() {
     initialized_.store(false, std::memory_order_release);
     g_async_log_backend.Stop();
     g_console.Stop();
+    min_level_.store(LogLevel::INFO, std::memory_order_release);
 }
 
 Log::WorkerAccessScope::WorkerAccessScope(std::size_t worker_id) noexcept {

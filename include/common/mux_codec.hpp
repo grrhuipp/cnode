@@ -102,7 +102,8 @@ struct FrameHeader {
                                        const TargetAddress& target,
                                        size_t payload_len,
                                        bool has_data,
-                                       ForwardedMetadataView forwarded = {}) noexcept;
+                                       ForwardedMetadataView forwarded = {},
+                                       const std::array<uint8_t, 8>* global_id = nullptr) noexcept;
 
 [[nodiscard]] size_t EncodeEndTo(std::span<uint8_t> out,
                                  uint16_t session_id,

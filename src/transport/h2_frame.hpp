@@ -424,7 +424,7 @@ struct HttpClientRequestView;
 HeaderBlockBuffer EncodeHttpRequestHeaders(
     std::string_view, bool, const HttpClientRequestView&);
 std::vector<uint8_t> EncodeHttpResponseHeaders(
-    const HttpHeaders& headers, std::string_view default_content_type = {});
+    const common::HttpHeaders& headers, std::string_view default_content_type = {});
 [[nodiscard]] tl::expected<std::optional<H2RequestHeaders>, H2Error>
 TryParseSingleH2RequestHeaders(
     HpackDecoder&, const H2Frame&, std::string_view, bool);

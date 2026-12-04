@@ -9,23 +9,18 @@
 #include <tl/expected.hpp>
 
 #include <cstddef>
+#include <optional>
 #include <utility>
 
 namespace common {
 
 // Single-threaded bounded logical stream input queue with reader/writer
-// backpressure. Owned by one Worker executor; zero locks, zero virtuals.
-//
-// Lifecycle semantics:
-// - TryPush / PushSlow coalesce incoming MultiBuffer payloads up to max_bytes.
-// - CloseEof() marks clean EOF while preserving already-queued bytes for reads.
-// - Abort(error) transitions to a terminal error state (first non-OK error
-//   wins), drops unread buffered bytes, and wakes both reader and writer.
+// backpressure. Owned by one Worker executor; zero locks, zero virtuals,
+// and zero SignalChannel heap allocations until a coroutine actually suspends.
 class BoundedStreamInput final {
 public:
-    BoundedStreamInput(net::any_io_executor executor, size_t max_bytes)
-        : read_signal_(executor, 1)
-        , space_signal_(std::move(executor), 1)
+    BoundedStreamInput(net::any_io_executor executor, size_t max_bytes) noexcept
+        : executor_(std::move(executor))
         , max_bytes_(max_bytes) {}
 
     BoundedStreamInput(const BoundedStreamInput&) = delete;
@@ -53,11 +48,25 @@ public:
         return true;
     }
 
+    // Appends unconditionally when budget is tracked externally (e.g. Mux).
+    void PushUnchecked(MultiBuffer& mb) {
+        const size_t bytes = mb.byte_size();
+        if (bytes == 0 || closed_) {
+            mb.clear();
+            return;
+        }
+        mb.MoveTo(queued_, true);
+        WakeReader();
+    }
+
     // Backpressured push: waits until space is available or the pipe closes.
     net::awaitable<void> PushSlow(MultiBuffer mb) {
         const size_t bytes = mb.byte_size();
         while (!closed_ && queued_.byte_size() + bytes > max_bytes_) {
-            auto [ec] = co_await space_signal_.async_receive(
+            if (!space_signal_) {
+                space_signal_.emplace(executor_, 1);
+            }
+            auto [ec] = co_await space_signal_->async_receive(
                 net::as_tuple(net::use_awaitable));
             if (ec) {
                 mb.clear();
@@ -78,7 +87,6 @@ public:
             return false;
         }
         out = std::move(queued_);
-        queued_.ReleaseIfIdle();
         WakeWriter();
         return true;
     }
@@ -86,7 +94,10 @@ public:
     // Awaits the next chunk, clean EOF (empty MultiBuffer), or terminal error.
     [[nodiscard]] net::awaitable<tl::expected<MultiBuffer, ErrorCode>> Read() {
         while (error_ == ErrorCode::OK && queued_.empty() && !closed_) {
-            auto [ec] = co_await read_signal_.async_receive(
+            if (!read_signal_) {
+                read_signal_.emplace(executor_, 1);
+            }
+            auto [ec] = co_await read_signal_->async_receive(
                 net::as_tuple(net::use_awaitable));
             if (ec) {
                 co_return tl::unexpected(ErrorCode::CANCELLED);
@@ -94,23 +105,19 @@ public:
         }
         if (error_ != ErrorCode::OK) {
             queued_.clear();
-            queued_.ReleaseIfIdle();
             co_return tl::unexpected(error_);
         }
         if (!queued_.empty()) {
             auto payload = std::move(queued_);
-            queued_.ReleaseIfIdle();
             WakeWriter();
             co_return payload;
         }
-        queued_.ReleaseIfIdle();
         co_return MultiBuffer{};
     }
 
     // Discards unread bytes and wakes any backpressured writer without setting an error.
     void ClearQueued() noexcept {
         queued_.clear();
-        queued_.ReleaseIfIdle();
         WakeWriter();
     }
 
@@ -134,18 +141,22 @@ public:
         closed_ = true;
         error_ = error;
         queued_.clear();
-        queued_.ReleaseIfIdle();
         WakeReader();
         WakeWriter();
         return true;
     }
 
 private:
-    void WakeReader() noexcept { (void)read_signal_.try_send(IoErrorCode{}); }
-    void WakeWriter() noexcept { (void)space_signal_.try_send(IoErrorCode{}); }
+    void WakeReader() noexcept {
+        if (read_signal_) (void)read_signal_->try_send(IoErrorCode{});
+    }
+    void WakeWriter() noexcept {
+        if (space_signal_) (void)space_signal_->try_send(IoErrorCode{});
+    }
 
-    SignalChannel read_signal_;
-    SignalChannel space_signal_;
+    net::any_io_executor executor_;
+    std::optional<SignalChannel> read_signal_;
+    std::optional<SignalChannel> space_signal_;
     MultiBuffer queued_;
     size_t max_bytes_ = 0;
     ErrorCode error_ = ErrorCode::OK;

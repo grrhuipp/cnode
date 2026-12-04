@@ -5,7 +5,7 @@
 #include "common/domain_name.hpp"
 #include <openssl/mem.h>
 #include "common/constants.hpp"
-#include "transport/http_headers.hpp"
+#include "common/http_headers.hpp"
 #include "transport/outbound_bind.hpp"
 
 #include <algorithm>
@@ -164,7 +164,7 @@ enum class SecurityMode : uint8_t {
 // ============================================================================
 struct WsConfig {
     std::string path = std::string(common::kRootPath);
-    HttpHeaders headers;
+    common::HttpHeaders headers;
 
     // 默认从 X-Forwarded-For 的首个 IP 提取客户端地址（覆盖 TCP 对端）。
     // 只在源站限制为可信代理且代理覆盖客户端自带 header 时可信。
@@ -179,7 +179,7 @@ struct WsConfig {
 struct HttpUpgradeConfig {
     std::string path = std::string(common::kRootPath);
     std::string host;
-    HttpHeaders headers;
+    common::HttpHeaders headers;
 
     // 与 WS 相同，只在明确配置后信任指定 header。
     std::string real_ip_header;
@@ -193,7 +193,7 @@ struct HttpConfig {
     std::string path = std::string(common::kRootPath);
     std::string host;
     std::string method;
-    HttpHeaders headers;
+    common::HttpHeaders headers;
 
     // 明确配置后才信任指定 header 覆盖 TCP 层源地址。
     std::string real_ip_header;
@@ -246,7 +246,7 @@ struct XHttpConfig {
     std::string path = std::string(common::kRootPath);
     std::string host;
     XHttpMode mode = XHttpMode::Auto;
-    HttpHeaders headers;
+    common::HttpHeaders headers;
     std::shared_ptr<const XHttpDownloadSettings> download_settings;
 
     bool no_grpc_header = false;

@@ -435,12 +435,17 @@ void BodyEncoder::EncodeChunk(std::span<const uint8_t> bytes, common::MultiBuffe
 
 BodyDecoder::BodyDecoder(const BodyOptions& options,
                          const BodyKey& request_body,
-                         const BodyKey& direction_key)
-    : cipher_(options, request_body, direction_key) {}
+                         const BodyKey& direction_key,
+                         common::MultiBuffer initial_pending)
+    : cipher_(options, request_body, direction_key)
+    , pending_read_(std::move(initial_pending)) {}
 
 net::awaitable<bool> BodyDecoder::ReadExact(transport::MultiBufferReader& src,
                                             std::span<uint8_t> out,
                                             size_t& filled) {
+    if (failure_) {
+        std::rethrow_exception(std::exchange(failure_, {}));
+    }
     if (state_ == State::Failed) {
         Fail("VMess body reader is failed");
     }
@@ -465,8 +470,235 @@ common::MultiBuffer TargetedPacket(common::MultiBuffer packet,
 
 }  // namespace
 
+bool BodyDecoder::TryRead(transport::MultiBufferReader& src,
+                          common::MultiBuffer& out,
+                          const common::TargetAddress* udp_target) noexcept {
+    if (failure_ || state_ != State::Active) {
+        return false;
+    }
+    const auto pull_pending = [&](size_t required) noexcept {
+        while (pending_read_.byte_size() < required) {
+            common::MultiBuffer incoming;
+            if (!src.TryReadMultiBuffer(incoming) || incoming.byte_size() == 0) {
+                return false;
+            }
+            try {
+                incoming.MoveTo(pending_read_, true);
+            } catch (...) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    try {
+        const bool packet_mode = cipher_.PacketMode();
+        const size_t overhead = cipher_.Overhead();
+        while (packet_mode || pending_output_chunks_ < kStreamReadBatchChunks) {
+            if (!packet_mode && pending_output_.byte_size() != 0 &&
+                !header_decoded_ && header_read_ == 0 &&
+                pending_read_.byte_size() == 0) {
+                break;
+            }
+            if (state_ != State::Active) {
+                break;
+            }
+
+            if (!header_decoded_) {
+                const size_t length_size = cipher_.LengthSize();
+                const auto header_span = std::span<uint8_t>(header_.data(), length_size);
+                if (!transport::BufferedStreamReader::ReadBufferedFrom(
+                        pending_read_, header_span.data(), header_span.size(), header_read_)) {
+                    (void)pull_pending(header_span.size() - header_read_);
+                    if (!transport::BufferedStreamReader::ReadBufferedFrom(
+                            pending_read_, header_span.data(), header_span.size(), header_read_)) {
+                        if (!packet_mode && pending_output_.byte_size() != 0) {
+                            break;
+                        }
+                        return false;
+                    }
+                }
+                padding_len_ = cipher_.NextPaddingSize();
+                const auto chunk_len = cipher_.DecodeLength(header_.data());
+                if (!chunk_len) {
+                    Fail("VMess body length authentication failed");
+                }
+                if (*chunk_len < overhead + padding_len_ ||
+                    *chunk_len > MAX_CHUNK_SIZE + overhead + kMaxPaddingSize) {
+                    LOG_NET_DEBUG("invalid chunk length {} overhead={} padding={}",
+                                  *chunk_len, overhead, padding_len_);
+                    Fail("VMess body chunk length invalid");
+                }
+                chunk_len_ = *chunk_len;
+                header_decoded_ = true;
+            }
+
+            const size_t chunk_len = chunk_len_;
+            if (chunk_len == overhead + padding_len_) {
+                const auto eof_span = std::span<uint8_t>(header_.data(), chunk_len);
+                if (!transport::BufferedStreamReader::ReadBufferedFrom(
+                        pending_read_, eof_span.data(), eof_span.size(), body_read_)) {
+                    (void)pull_pending(eof_span.size() - body_read_);
+                    if (!transport::BufferedStreamReader::ReadBufferedFrom(
+                            pending_read_, eof_span.data(), eof_span.size(), body_read_)) {
+                        if (!packet_mode && pending_output_.byte_size() != 0) {
+                            break;
+                        }
+                        return false;
+                    }
+                }
+                if (overhead > 0 &&
+                    cipher_.Payload().Decrypt(header_.data(), overhead, header_.data()) != 0) {
+                    Fail("VMess body EOF authentication failed");
+                }
+                state_ = State::Finished;
+                FinishRecord();
+                if (packet_mode || pending_output_.byte_size() == 0) {
+                    return false;
+                }
+                break;
+            }
+
+            const size_t data_len = chunk_len - padding_len_;
+            if (body_read_ == 0 && read_buffer_.Empty()) {
+                if (pending_read_.byte_size() < chunk_len && !pull_pending(chunk_len)) {
+                    if (!packet_mode && pending_output_.byte_size() != 0) {
+                        break;
+                    }
+                    return false;
+                }
+                if (pending_output_.empty()) {
+                    if (auto sealed = pending_read_.TakeFrontIfLen(chunk_len)) {
+                        const ssize_t opened = cipher_.Payload().Decrypt(
+                            sealed->Bytes().data(), data_len, sealed->Bytes().data());
+                        if (opened < 0) {
+                            Fail("VMess body authentication failed");
+                        }
+                        sealed->end = sealed->start + static_cast<uint32_t>(opened);
+                        FinishRecord();
+                        if (packet_mode) {
+                            if (sealed->IsEmpty()) {
+                                return false;
+                            }
+                            out = TargetedPacket(common::MultiBuffer{std::move(sealed)}, udp_target);
+                            return true;
+                        }
+                        if (sealed->IsEmpty()) {
+                            break;
+                        }
+                        pending_output_.push_back(std::move(sealed));
+                        ++pending_output_chunks_;
+                        continue;
+                    }
+                }
+                if (const auto cipher_slice = pending_read_.PrefixSpan(chunk_len);
+                    !cipher_slice.empty()) {
+                    const size_t max_plain = data_len - overhead;
+                    if (max_plain == 0) {
+                        uint8_t empty_plain = 0;
+                        if (cipher_.Payload().Decrypt(
+                                cipher_slice.data(), data_len, &empty_plain) < 0) {
+                            Fail("VMess body authentication failed");
+                        }
+                        pending_read_.DropPrefixBytes(chunk_len);
+                        FinishRecord();
+                        if (packet_mode) {
+                            return false;
+                        }
+                        break;
+                    }
+                    if (packet_mode) {
+                        common::BufferGuard out_buf{common::Buffer::New(max_plain)};
+                        if (!out_buf) {
+                            throw std::bad_alloc();
+                        }
+                        const ssize_t opened = cipher_.Payload().Decrypt(
+                            cipher_slice.data(), data_len, out_buf->Tail().data());
+                        if (opened < 0) {
+                            Fail("VMess body authentication failed");
+                        }
+                        out_buf->Produce(static_cast<size_t>(opened));
+                        pending_read_.DropPrefixBytes(chunk_len);
+                        FinishRecord();
+                        out = TargetedPacket(common::MultiBuffer{std::move(out_buf)}, udp_target);
+                        return true;
+                    }
+                    uint8_t* dst = pending_output_.PrepareAppend(max_plain);
+                    const ssize_t opened = cipher_.Payload().Decrypt(
+                        cipher_slice.data(), data_len, dst);
+                    if (opened < 0) {
+                        Fail("VMess body authentication failed");
+                    }
+                    pending_read_.DropPrefixBytes(chunk_len);
+                    FinishRecord();
+                    if (opened == 0) {
+                        break;
+                    }
+                    pending_output_.CommitAppend(static_cast<size_t>(opened));
+                    ++pending_output_chunks_;
+                    continue;
+                }
+                (void)read_buffer_.Prepare(chunk_len);
+            }
+
+            uint8_t* sealed = read_buffer_.Data();
+            const auto body_span = std::span<uint8_t>(sealed, chunk_len);
+            if (!transport::BufferedStreamReader::ReadBufferedFrom(
+                    pending_read_, body_span.data(), body_span.size(), body_read_)) {
+                (void)pull_pending(body_span.size() - body_read_);
+                if (!transport::BufferedStreamReader::ReadBufferedFrom(
+                        pending_read_, body_span.data(), body_span.size(), body_read_)) {
+                    if (!packet_mode && pending_output_.byte_size() != 0) {
+                        break;
+                    }
+                    return false;
+                }
+            }
+            const ssize_t opened = cipher_.Payload().Decrypt(sealed, data_len, sealed);
+            if (opened < 0) {
+                Fail("VMess body authentication failed");
+            }
+            if (packet_mode) {
+                common::MultiBuffer decoded;
+                const bool appended =
+                    read_buffer_.TryAppendTo(static_cast<size_t>(opened), decoded);
+                FinishRecord();
+                if (!appended) {
+                    throw std::bad_alloc();
+                }
+                out = TargetedPacket(std::move(decoded), udp_target);
+                return true;
+            }
+            if (opened == 0) {
+                FinishRecord();
+                break;
+            }
+            const bool appended =
+                read_buffer_.TryAppendTo(static_cast<size_t>(opened), pending_output_);
+            FinishRecord();
+            if (!appended) {
+                throw std::bad_alloc();
+            }
+            ++pending_output_chunks_;
+        }
+        if (pending_output_.byte_size() == 0) {
+            return false;
+        }
+        pending_output_chunks_ = 0;
+        out = std::move(pending_output_);
+        return true;
+    } catch (...) {
+        Abort();
+        failure_ = std::current_exception();
+        return false;
+    }
+}
+
 net::awaitable<common::MultiBuffer> BodyDecoder::Read(transport::MultiBufferReader& src,
                                                       const common::TargetAddress* udp_target) {
+    if (failure_) {
+        std::rethrow_exception(std::exchange(failure_, {}));
+    }
     // A later chunk in a stream batch can suspend after earlier chunks decoded.
     // Keep that output owned by the decoder until this invocation returns it.
     try {
@@ -690,12 +922,6 @@ void BodyDecoder::FinishRecord() noexcept {
 
 namespace {
 
-// Version, body IV/key, response header, options, security, reserved,
-// command, largest address, optional padding and FNV-1a checksum.
-constexpr size_t kRequestHeaderMax =
-    1 + 16 + 16 + 1 + 1 + 1 + 1 + 1 + common::kMaxEncodedAddressSize + 15 + 4;
-// AuthID, sealed length, connection nonce, sealed header.
-constexpr size_t kRequestPacketMax = 16 + 18 + 8 + kRequestHeaderMax + 16;
 constexpr size_t kResponseHeaderMax = 1024;
 [[nodiscard]] constexpr uint8_t ClientOptions(VmessSecurity security) noexcept {
     uint8_t options = VmessOption::CHUNK_STREAM | VmessOption::CHUNK_MASKING;
@@ -714,8 +940,8 @@ tl::expected<size_t, common::ErrorCode> BuildRequestHeaderPacket(
     const BodyKey& request_body,
     uint8_t response_header,
     common::ForwardedMetadataView forwarded,
-    std::array<uint8_t, kRequestPacketMax>& packet) {
-    std::array<uint8_t, kRequestHeaderMax> header{};
+    std::array<uint8_t, kMaxRequestHeaderWireSize>& packet) {
+    std::array<uint8_t, kMaxRequestHeaderPlainSize> header{};
     common::ScopedCleanse cleanse_header{header};
     common::ByteWriter writer(header.data(), header.size());
     writer.WriteU8(kVmessVersion);
@@ -826,7 +1052,7 @@ net::awaitable<VMessHandshakeResult> ClientSession::EncodeRequestHeader(
         net::cancellation_type::none) {
         co_return tl::unexpected(common::ErrorCode::CANCELLED);
     }
-    std::array<uint8_t, kRequestPacketMax> packet{};
+    std::array<uint8_t, kMaxRequestHeaderWireSize> packet{};
     common::ScopedCleanse cleanse_packet{packet};
     auto built = BuildRequestHeaderPacket(
         user, auth_id_key, target, security_, command, keys_.request,
@@ -931,6 +1157,14 @@ net::awaitable<void> ClientSession::DecodeResponseHeader(transport::AsyncStream&
         fail_response();
         throw;
     }
+}
+
+bool ClientSession::TryDecodeResponse(
+    transport::AsyncStream& stream,
+    common::MultiBuffer& out,
+    const common::TargetAddress* udp_target) noexcept {
+    return response_header_received_ &&
+           response_decoder_.TryRead(stream, out, udp_target);
 }
 
 net::awaitable<common::MultiBuffer> ClientSession::DecodeResponse(
@@ -1061,7 +1295,7 @@ bool OpenRequestHeader(const uint8_t* packet,
                        uint64_t trace_conn_id,
                        VMessRequest& request,
                        std::string_view& failure_reason) {
-    std::array<uint8_t, kRequestHeaderMax> plain{};
+    std::array<uint8_t, kMaxRequestHeaderPlainSize> plain{};
     if (header_len > plain.size()) {
         failure_reason = "invalid authenticated request header";
         return false;
@@ -1111,9 +1345,10 @@ bool BuildResponseHeader(const VMessRequest& request,
 }  // namespace
 
 RequestBodyReader::RequestBodyReader(const VMessRequest& request,
-                                     transport::AsyncStream& stream)
+                                     transport::AsyncStream& stream,
+                                     common::MultiBuffer initial_pending)
     : decoder_(RequestBodyOptions(request), RequestBodyKey(request),
-               RequestBodyKey(request))
+               RequestBodyKey(request), std::move(initial_pending))
     , stream_(&stream)
     , is_udp_(request.command == VmessCommand::UDP)
     , udp_target_(is_udp_ ? request.target : common::TargetAddress{}) {}
@@ -1162,7 +1397,7 @@ std::pair<std::optional<VMessRequest>, size_t> ServerSession::DecodeRequestHeade
         pending.header_length = common::LoadU16BE(&plain[0]);
         constexpr size_t kMinRequestHeaderLength = kRequestHeaderFixedSize + kRequestHeaderChecksumSize;
         if (pending.header_length < kMinRequestHeaderLength ||
-            pending.header_length > kRequestHeaderMax) {
+            pending.header_length > kMaxRequestHeaderPlainSize) {
             header_failure_reason_ = "invalid authenticated request header";
             pending.user.reset();
             required_header_bytes_ = 0;
@@ -1194,11 +1429,12 @@ void ServerSession::SetRequest(VMessRequest request) {
 }
 
 tl::expected<RequestBodyReader, common::ErrorCode> ServerSession::DecodeRequestBody(
-    transport::AsyncStream& stream) {
+    transport::AsyncStream& stream,
+    common::MultiBuffer initial_pending) {
     const auto* accepted = std::get_if<Accepted>(&state_);
     if (!accepted) return tl::unexpected(common::ErrorCode::INTERNAL);
     try {
-        return RequestBodyReader(accepted->request, stream);
+        return RequestBodyReader(accepted->request, stream, std::move(initial_pending));
     } catch (const std::bad_alloc&) {
         return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
     }
@@ -1373,9 +1609,8 @@ net::awaitable<bool> RegisterSessionIfNew(
     const SessionKey key = SHA256Hash(material.data(), material.size());
     OPENSSL_cleanse(material.data(), material.size());
     return coordinator.PostCall([&coordinator, key] {
-        const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        return coordinator.ServiceOf<HistoryService>().history.AddIfNew(key, now);
+        return coordinator.ServiceOf<HistoryService>().history.AddIfNew(
+            key, VmessSessionHistory::Clock::now());
     });
 }
 

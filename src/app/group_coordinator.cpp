@@ -44,7 +44,7 @@ GroupCoordinator::~GroupCoordinator() {
 
 void GroupCoordinator::ReleaseServices() noexcept {
     {
-        const std::lock_guard lock(limiter_mutex_);
+        std::scoped_lock lock(limiter_mutex_);
         connection_limiter_.reset();
     }
     services_active_ = false;

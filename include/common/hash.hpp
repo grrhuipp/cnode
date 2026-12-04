@@ -73,6 +73,23 @@ inline constexpr uint32_t kFnv1aPrime32 = 0x01000193U;
         reinterpret_cast<const uint8_t*>(text.data()), text.size()));
 }
 
+struct ProcessSipHash {
+    using is_transparent = void;
+
+    [[nodiscard]] size_t operator()(std::span<const uint8_t> bytes) const noexcept {
+        return static_cast<size_t>(ProcessSipHash24(bytes));
+    }
+
+    template <size_t N>
+    [[nodiscard]] size_t operator()(const std::array<uint8_t, N>& value) const noexcept {
+        return static_cast<size_t>(ProcessSipHash24(std::span<const uint8_t>(value)));
+    }
+
+    [[nodiscard]] size_t operator()(std::string_view text) const noexcept {
+        return static_cast<size_t>(ProcessSipHash24(text));
+    }
+};
+
 
 struct TransparentStringHash {
     using is_transparent = void;

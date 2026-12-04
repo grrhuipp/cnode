@@ -74,12 +74,10 @@ public:
         result.target = script_->target;
         if (!result.payload.AppendSpan(request.payload))
             return tl::unexpected(::common::ErrorCode::RESOURCE_EXHAUSTED);
-#ifdef CNODE_TEST_ALLOCATOR
         if (script_->fail_next_allocation) {
             script_->fail_next_allocation = false;
             ::common::reject_next_process_allocation = true;
         }
-#endif
         return result;
     }
 
@@ -141,21 +139,19 @@ public:
 
 // Fault hooks are thread-local and must not escape an assertion or exception.
 struct AllocationFaultScope {
-#ifdef CNODE_TEST_ALLOCATOR
     const bool new_reject = reject_next_new;
     const bool reject = ::common::reject_next_process_allocation;
     const size_t rejected = ::common::rejected_process_allocations;
     const std::ptrdiff_t budget = ::common::process_allocation_budget;
+    const bool op_new_fault = ::common::reject_operator_new_from_process_fault;
     void Reset() noexcept {
         reject_next_new = new_reject;
         ::common::reject_next_process_allocation = reject;
         ::common::rejected_process_allocations = rejected;
         ::common::process_allocation_budget = budget;
+        ::common::reject_operator_new_from_process_fault = op_new_fault;
     }
     ~AllocationFaultScope() { Reset(); }
-#else
-    void Reset() noexcept {}
-#endif
 };
 
 class UdpSocketOwnerTest : public ::testing::Test {
@@ -425,7 +421,6 @@ TEST(UdpResourceBudget, AssociationAdmissionWaitsForLastSessionOwnerRelease) {
     EXPECT_EQ(budget.GetUsage().associations, 0u);
 }
 
-#ifdef CNODE_TEST_ALLOCATOR
 TEST(UdpResourceBudget, SessionConstructionFailureReleasesAssociationLease) {
     using Ingress = ::app::UdpIngress;
     AllocationFaultScope allocation_fault_scope;
@@ -481,37 +476,39 @@ TEST(UdpResourceBudget, SessionConstructionFailureReleasesAssociationLease) {
     warm.reset();
     bool inserted = false;
     bool index_oom = false;
-    for (int allocation_budget = 0; allocation_budget < 8; ++allocation_budget) {
-        SCOPED_TRACE(allocation_budget);
-        const auto rejected_before = ::common::rejected_process_allocations;
-        ::common::process_allocation_budget = allocation_budget;
-        Ingress::ClientSessionPtr session;
-        bool allocation_failed = false;
-        try {
-            session = create(first, 1);
-        } catch (const std::bad_alloc&) {
-            allocation_failed = true;
-        }
-        ::common::process_allocation_budget = -1;
-        if (allocation_failed) {
-            EXPECT_GT(::common::rejected_process_allocations, rejected_before);
-            EXPECT_EQ(first.GetResourceStats().associations, 0u);
+    {
+        ::common::ScopedOperatorNewProcessFault op_new_guard;
+        for (int allocation_budget = 0; allocation_budget < 8; ++allocation_budget) {
+            SCOPED_TRACE(allocation_budget);
+            const auto rejected_before = ::common::rejected_process_allocations;
+            ::common::process_allocation_budget = allocation_budget;
+            Ingress::ClientSessionPtr session;
+            bool allocation_failed = false;
+            try {
+                session = create(first, 1);
+            } catch (const std::bad_alloc&) {
+                allocation_failed = true;
+            }
+            ::common::process_allocation_budget = -1;
+            if (allocation_failed) {
+                EXPECT_GT(::common::rejected_process_allocations, rejected_before);
+                EXPECT_EQ(first.GetResourceStats().associations, 0u);
+                EXPECT_EQ(budget.GetUsage().associations, 0u);
+                index_oom = true;
+                continue;
+            }
+            ASSERT_TRUE(session);
+            EXPECT_EQ(first.GetResourceStats().associations, 1u);
+            first.CleanupClientSessions(*sockets.Get(first, "socket"));
+            session.reset();
             EXPECT_EQ(budget.GetUsage().associations, 0u);
-            index_oom = true;
-            continue;
+            inserted = true;
+            break;
         }
-        ASSERT_TRUE(session);
-        EXPECT_EQ(first.GetResourceStats().associations, 1u);
-        first.CleanupClientSessions(*sockets.Get(first, "socket"));
-        session.reset();
-        EXPECT_EQ(budget.GetUsage().associations, 0u);
-        inserted = true;
-        break;
     }
     EXPECT_TRUE(index_oom);
     EXPECT_TRUE(inserted);
 }
-#endif
 
 TEST(UdpResourceBudget, SharedPayloadSaturationRetainsInflightOwnershipAndRestoresAdmission) {
     using Ingress = ::app::UdpIngress;
@@ -573,15 +570,11 @@ TEST(UdpResourceBudget, SharedPayloadSaturationRetainsInflightOwnershipAndRestor
     EXPECT_TRUE(two->Push(target, payload())) << "association release failed to restore admission or existing request";
 
     EXPECT_EQ(first.EnqueueReply(sockets.Get(first, "reply"), endpoint, payload()), Result::StartSend) << "failed to reserve a shared reply payload";
-#ifdef CNODE_TEST_ALLOCATOR
     ::common::reject_next_process_allocation = true;
-#endif
     auto active = first.BeginReplySend(*sockets.Get(first, "reply"));
-#ifdef CNODE_TEST_ALLOCATOR
     const bool allocated = !::common::reject_next_process_allocation;
     ::common::reject_next_process_allocation = false;
     EXPECT_FALSE(allocated) << "ordinary UDP send handoff allocated a packet node";
-#endif
     ASSERT_TRUE(active) << "payload capacity did not include in-flight reply buffers";
     EXPECT_EQ(budget.GetUsage().datagrams, 2) << "payload capacity did not include in-flight reply buffers";
     EXPECT_EQ(budget.GetUsage().payload_capacity, 2 * ::common::Buffer::kSize) << "payload capacity did not include in-flight reply buffers";
@@ -1207,7 +1200,6 @@ TEST_P(UdpHandlerReplacementTest, ReplacementResultDoesNotDisturbSocketSessionOr
 }
 INSTANTIATE_TEST_SUITE_P(ValidOrNullHandler, UdpHandlerReplacementTest, ::testing::Bool());
 
-#ifdef CNODE_TEST_ALLOCATOR
 TEST_F(UdpSocketOwnerTest, ReplyAllocationFailurePreservesActiveAndPendingDatagrams) {
         const auto budget_before = udp_budget.GetUsage();
         auto enqueue_one = [&]() {
@@ -1349,7 +1341,6 @@ TEST_F(UdpSocketOwnerTest, InputAllocationFailureRestoresAdmissionWithoutLosingQ
     EXPECT_EQ(udp_budget.GetUsage().payload_capacity, input_budget_baseline.payload_capacity) << "input OOM cleanup did not return its shared resource budget";
     EXPECT_EQ(udp_budget.GetUsage().associations, input_budget_baseline.associations) << "input OOM cleanup did not return its shared resource budget";
 }
-#endif
 
 class UdpRetirementTest : public UdpSocketOwnerTest,
     public ::testing::WithParamInterface<std::tuple<int, bool, bool>> {};

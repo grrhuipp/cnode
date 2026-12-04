@@ -42,6 +42,12 @@ struct OutboundCandidateConnection {
     std::span<const OutboundDialCandidate> candidates,
     std::chrono::seconds timeout);
 
+[[nodiscard]] net::awaitable<OutboundCandidateConnection> ConnectOrRaceOutboundCandidates(
+    net::io_context& io_context,
+    uint64_t conn_id,
+    std::span<const OutboundDialCandidate> candidates,
+    std::chrono::seconds timeout);
+
 // 下行按候选竞速建连后返回组合流，上行请求在写入时才拨号：与下行同一目标时
 // 沿用下行胜出的候选；downloadSettings 指定独立下行时，首个上行请求竞速上行
 // 目标的候选，胜者此后在本会话内复用。|target| 的 XHTTP 模式必须解析为

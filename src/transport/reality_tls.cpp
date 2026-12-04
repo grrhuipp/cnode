@@ -406,7 +406,7 @@ BuildRealityClientAuthPlain(
     }
     auto state = std::make_unique<RealityClientState>();
     state->short_id = config.short_id;
-    state->spider_x.assign(config.spider_x.data(), config.spider_x.size());
+    state->spider_x = config.spider_x;
     state->mldsa65_verify_key = mldsa65_verify_key;
     return state;
 }

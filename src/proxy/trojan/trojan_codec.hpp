@@ -117,7 +117,7 @@ private:
 };
 
 net::awaitable<common::MultiBuffer> ReadUdpDatagram(
-    transport::AsyncStream& stream,
+    transport::MultiBufferReader& src,
     TrojanUdpFramer& framer);
 
 net::awaitable<void> WriteTrojanUdpDatagram(
@@ -136,11 +136,22 @@ public:
         common::TargetAddress fallback_target = {},
         transport::EofAction read_eof_action = transport::EofAction::ShutdownPeerWrite) noexcept
         : OutboundStreamEndpointBase(stream)
+        , reader_(stream)
+        , fallback_target_(std::move(fallback_target))
+        , read_eof_action_(read_eof_action) {}
+
+    TrojanUdpStreamEndpoint(
+        transport::AsyncStream& stream,
+        transport::MultiBufferReader& reader,
+        common::TargetAddress fallback_target = {},
+        transport::EofAction read_eof_action = transport::EofAction::ShutdownPeerWrite) noexcept
+        : OutboundStreamEndpointBase(stream)
+        , reader_(reader)
         , fallback_target_(std::move(fallback_target))
         , read_eof_action_(read_eof_action) {}
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-        return ReadUdpDatagram(stream_, framer_);
+        return ReadUdpDatagram(reader_, framer_);
     }
 
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer mb) override {
@@ -161,6 +172,7 @@ public:
     }
 
 private:
+    transport::MultiBufferReader& reader_;
     common::TargetAddress fallback_target_{};
     TrojanUdpFramer framer_;
     transport::EofAction read_eof_action_;

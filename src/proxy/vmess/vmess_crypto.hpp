@@ -196,7 +196,7 @@ private:
 class ShakeMask {
 public:
     explicit ShakeMask(const uint8_t* nonce);
-    ~ShakeMask();
+    ~ShakeMask() = default;
 
     ShakeMask(const ShakeMask&)            = delete;
     ShakeMask& operator=(const ShakeMask&) = delete;
@@ -209,9 +209,9 @@ public:
 private:
     static constexpr size_t kBufferSize = 168;  // SHAKE128 rate；偶数保证 mask 不跨缓冲
 
-    EVP_MD_CTX* ctx_ = nullptr;
-    uint8_t buffer_[kBufferSize];
-    size_t                         offset_      = kBufferSize;  // 初始为满，触发首次 Refill
+    bssl::UniquePtr<EVP_MD_CTX> ctx_;
+    uint8_t buffer_[kBufferSize]{};
+    size_t offset_ = kBufferSize;  // 初始为满，触发首次 Refill
 
     void Refill();
 };

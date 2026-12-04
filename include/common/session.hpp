@@ -55,6 +55,10 @@ struct Inbound {
     // arrived on. Set by the inbound handler; substreams inherit it and take
     // their logical admission against it.
     std::shared_ptr<app::ConnectionFamily> connection_family;
+    // Shared across split destination flows of one PerPacket UDP association
+    // so Full-Cone XUDP GlobalID stays stable within one association without
+    // colliding across distinct associations on the same multiplexed tunnel.
+    ID udp_association_id = 0;
 
     void ApplyForwardedMetadata(const ForwardedMetadata& metadata) {
         if (!metadata.inbound_tag.empty()) {

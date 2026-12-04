@@ -56,6 +56,10 @@ struct WorkerResourceStats {
     size_t udp_reply_bytes = 0;
     size_t udp_reply_senders = 0;
     size_t udp_native_dispatches = 0;
+    size_t quic_listeners = 0;
+    size_t quic_connections = 0;
+    size_t quic_connection_ids = 0;
+    size_t quic_queued_packets = 0;
     size_t timeout_events = 0;
     size_t timeout_heap_capacity = 0;
     size_t timeout_waiters = 0;
@@ -86,6 +90,7 @@ struct alignas(64) StatsShard {
     std::atomic<uint64_t> errors{0};
     std::atomic<uint64_t> active_load_connections{0};
     std::atomic<uint64_t> udp_sockets{0};
+    std::atomic<uint64_t> cold_generation{0};
 
     static void AddRelaxed(std::atomic<uint64_t>& counter, uint64_t delta) noexcept {
         counter.store(counter.load(std::memory_order_relaxed) + delta,
@@ -104,6 +109,7 @@ struct alignas(64) StatsShard {
     }
     void OnConnectionClosed() noexcept { SubRelaxed(connections_active, 1); }
     void OnError() noexcept { AddRelaxed(errors, 1); }
+    void OnColdChange() noexcept { AddRelaxed(cold_generation, 1); }
 
     [[nodiscard]] StatsSnapshot Snapshot() const noexcept {
         StatsSnapshot snapshot;

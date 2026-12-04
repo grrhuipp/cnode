@@ -182,8 +182,13 @@ struct Peer {
             if (group.back().plain) ++plain_queries;
             // A serial resolver cannot satisfy this barrier. It must submit all
             // three A samples and AAAA before any response is made available.
-            if (group.size() == batch_size && !hold && name != "timeout.example") Flush(name);
+            const bool flushed = group.size() == batch_size && !hold && name != "timeout.example";
+            if (flushed) Flush(name);
             Receive();
+            if (flushed && cache_write_budget >= 0) {
+                ::common::process_allocation_budget = cache_write_budget;
+                ::common::reject_operator_new_from_process_fault = true;
+            }
         });
     }
     void Flush(const std::string& name) {
@@ -223,9 +228,6 @@ struct Peer {
             }
             socket.send_to(net::buffer(packet), it->sender);
         }
-        // The resolver's next process-layer allocation after the full answer
-        // set arrives is its cache write.
-        if (fault_cache_write) ::common::reject_next_process_allocation = true;
     }
     net::awaitable<void> AcceptStreams() {
         for (;;) {
@@ -271,7 +273,8 @@ struct Peer {
     bool hold = false, refuse = false, negative = false, nodata = false;
     bool reject_edns = false, reject_without_question = false;
     bool omit_soa = false, unrelated_soa = false, ignore_udp_limit = false;
-    bool noise = false, duplicate_id = false, fault_cache_write = false, stall_stream = false;
+    bool noise = false, duplicate_id = false, stall_stream = false;
+    std::ptrdiff_t cache_write_budget = -1;
     uint32_t soa_ttl = 900, soa_minimum = 120;
     std::function<std::vector<uint8_t>(const Query&)> answer_override;
     int malformed_type = 0;
@@ -818,18 +821,29 @@ TEST(DnsDatagram, CacheWriteFailurePreservesAnswerAndLaterWriteRecovers) {
     std::exception_ptr error;
     bool done = false;
     auto run = [&]() -> net::awaitable<void> {
-        peer.fault_cache_write = true;
-        auto result = co_await worker.Resolve("cache-fault.example");
-        peer.fault_cache_write = false;
-        const bool fault_consumed = !::common::reject_next_process_allocation;
-        ::common::reject_next_process_allocation = false;
-        const auto failed_stats = co_await worker.GetCacheStats();
-        EXPECT_TRUE(result.Ok());
-        EXPECT_EQ(result.addresses.size(), 2u);
-        EXPECT_TRUE(fault_consumed);
+        bool observed_cache_fault = false;
+        for (std::ptrdiff_t budget = 0; budget < 24; ++budget) {
+            const auto before = ::common::rejected_process_allocations;
+            peer.cache_write_budget = budget;
+            auto result = co_await worker.Resolve("cache-fault.example");
+            peer.cache_write_budget = -1;
+            ::common::process_allocation_budget = -1;
+            ::common::reject_operator_new_from_process_fault = false;
+            const auto stats = co_await worker.GetCacheStats();
+            if (!result.Ok()) {
+                EXPECT_GT(::common::rejected_process_allocations, before);
+                EXPECT_EQ(stats.entries, 0u);
+                continue;
+            }
+            EXPECT_EQ(result.addresses.size(), 2u);
+            EXPECT_GT(::common::rejected_process_allocations, before);
+            EXPECT_EQ(stats.entries, 0u);
+            observed_cache_fault = true;
+            break;
+        }
+        EXPECT_TRUE(observed_cache_fault);
         EXPECT_GT(::common::rejected_process_allocations, rejected);
-        EXPECT_EQ(failed_stats.entries, 0u);
-        result = co_await worker.Resolve("cache-fault.example");
+        auto result = co_await worker.Resolve("cache-fault.example");
         const auto recovered_stats = co_await worker.GetCacheStats();
         EXPECT_TRUE(result.Ok());
         EXPECT_EQ(result.addresses.size(), 2u);
@@ -837,6 +851,8 @@ TEST(DnsDatagram, CacheWriteFailurePreservesAnswerAndLaterWriteRecovers) {
     };
     net::co_spawn(io, run(), [&](std::exception_ptr e) { error = e; done = true; peer.Stop(); });
     io.run_for(3s);
+    ::common::process_allocation_budget = -1;
+    ::common::reject_operator_new_from_process_fault = false;
     ::common::reject_next_process_allocation = false;
     const bool completed_before_cleanup = done;
     peer.Stop();
@@ -982,14 +998,16 @@ TEST(DnsDatagram, AllocationFailureUnwindsBeforeStopAndJoin) {
     bool failed = false, joined = false;
     std::exception_ptr failure;
     auto run = [&]() -> net::awaitable<void> {
-        // Opening the per-query socket is the exchange's first process-layer allocation.
-        ::common::reject_next_process_allocation = true;
-        try {
-            (void)co_await transport->Exchange<::udp::socket>(query, 30s);
-        } catch (const std::bad_alloc&) {
-            failed = true;
+        {
+            ::common::ScopedOperatorNewProcessFault op_new_guard;
+            ::common::reject_next_process_allocation = true;
+            try {
+                (void)co_await transport->Exchange<::udp::socket>(query, 30s);
+            } catch (const std::bad_alloc&) {
+                failed = true;
+            }
+            ::common::reject_next_process_allocation = false;
         }
-        ::common::reject_next_process_allocation = false;
         transport->RequestStop();
         co_await transport->AsyncJoin();
         transport.reset();

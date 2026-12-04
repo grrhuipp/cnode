@@ -132,7 +132,7 @@ struct ExecutionServiceCache {
         auto& service = net::use_service<Service>(context);
         slot.context = &context;
         slot.service = &service;
-        slot.epoch = Epoch().load(std::memory_order_acquire);
+        slot.epoch = current;
         return service;
     }
 
@@ -147,7 +147,7 @@ struct ExecutionServiceCache {
             : nullptr;
         slot.context = &context;
         slot.service = service;
-        slot.epoch = Epoch().load(std::memory_order_acquire);
+        slot.epoch = current;
         return service;
     }
 };

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "common/ascii.hpp"
+#include "common/constants.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -22,6 +25,27 @@ struct SsCipherInfo {
 };
 
 // 根据方法名获取密码参数（不区分大小写），含 AEAD 与 2022-blake3 方法。
-[[nodiscard]] std::optional<SsCipherInfo> ParseCipherMethod(std::string_view method);
+[[nodiscard]] inline std::optional<SsCipherInfo> ParseCipherMethod(std::string_view method) noexcept {
+    if (common::EqualsAsciiCI(method, common::kAes128Gcm)) {
+        return SsCipherInfo{SsCipherType::AES_128_GCM, 16, 16};
+    }
+    if (common::EqualsAsciiCI(method, common::kAes256Gcm)) {
+        return SsCipherInfo{SsCipherType::AES_256_GCM, 32, 32};
+    }
+    if (common::EqualsAsciiCI(method, common::kChacha20IetfPoly1305) ||
+        common::EqualsAsciiCI(method, "chacha20-poly1305")) {
+        return SsCipherInfo{SsCipherType::CHACHA20_POLY1305, 32, 32};
+    }
+    if (common::EqualsAsciiCI(method, common::kSs2022Blake3Aes128Gcm)) {
+        return SsCipherInfo{SsCipherType::AES_128_GCM_2022, 16, 16};
+    }
+    if (common::EqualsAsciiCI(method, common::kSs2022Blake3Aes256Gcm)) {
+        return SsCipherInfo{SsCipherType::AES_256_GCM_2022, 32, 32};
+    }
+    if (common::EqualsAsciiCI(method, common::kSs2022Blake3Chacha20Poly1305)) {
+        return SsCipherInfo{SsCipherType::CHACHA20_POLY1305_2022, 32, 32};
+    }
+    return std::nullopt;
+}
 
 }  // namespace proxy

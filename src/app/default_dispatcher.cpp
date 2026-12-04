@@ -112,10 +112,21 @@ struct SniffStageState {
 // the initial packet completes TLS/HTTP/BitTorrent/QUIC sniffing immediately.
 [[nodiscard]] bool TryFinishFirstPacketSniff(
     const routing::SniffConfig& sniffing,
+    transport::MultiBufferReader* inbound_reader,
+    const net::cancellation_state& sniff_cancellation,
+    common::ErrorCode cancellation_reason,
     common::InitialPayload& first_packet,
     SniffStageState& stage,
     common::Context& ctx,
     common::MultiBufferBatch& outbound_first_payload) {
+    if (first_packet.empty() && inbound_reader &&
+        sniff_cancellation.cancelled() == net::cancellation_type::none &&
+        cancellation_reason == common::ErrorCode::OK) {
+        common::MultiBuffer sync_first;
+        if (inbound_reader->TryReadMultiBuffer(sync_first) && !sync_first.empty()) {
+            first_packet = common::InitialPayload(std::move(sync_first));
+        }
+    }
     if (first_packet.empty()) {
         return false;
     }
@@ -446,7 +457,7 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
     co_return result;
 }
 
-net::awaitable<void> DefaultDispatcher::DispatchFlow(
+    net::awaitable<void> DefaultDispatcher::DispatchFlow(
     net::io_context& io_context,
     const routing::DispatchPolicy& policy,
     routing::DispatchRequest request,
@@ -455,7 +466,8 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     const infra::TimeoutsConfig& timeouts,
     uint32_t pressure_idle_timeout,
     common::RelayResult& result,
-    common::ErrorCode& cancellation_reason) {
+    common::ErrorCode& cancellation_reason,
+    SharedRelayRateBuckets* shared_rate_buckets) {
     const transport::Link inbound_link = request.Endpoints();
     if (!inbound_link.Valid()) {
         stats.OnError();
@@ -479,7 +491,9 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     if (policy.sniffing.enabled && !policy.sniffing.metadata_only) {
         SniffStageState sniff_stage;
         if (!TryFinishFirstPacketSniff(
-                policy.sniffing, first_packet, sniff_stage, ctx, outbound_first_payload) &&
+                policy.sniffing, inbound_reader, sniff_cancellation,
+                cancellation_reason, first_packet, sniff_stage, ctx,
+                outbound_first_payload) &&
             !co_await SniffRemainingPayload(
                 io_context, policy.sniffing, inbound_reader, inbound_link.control,
                 std::move(sniff_stage), ctx, stats, outbound_first_payload,
@@ -558,6 +572,7 @@ net::awaitable<void> DefaultDispatcher::DispatchFlow(
     relay_cfg.uplink_only   = timeouts.UplinkOnlyTimeout();
     relay_cfg.downlink_only = timeouts.DownlinkOnlyTimeout();
     relay_cfg.speed_limit   = ctx.content.speed_limit;
+    relay_cfg.shared_rate_buckets = shared_rate_buckets;
     PrepareOutboundLinkControl(inbound_link.control, relay_cfg);
 
     if (outbound_first_payload.empty() && !first_packet.empty()) {

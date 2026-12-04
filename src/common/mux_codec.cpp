@@ -189,8 +189,10 @@ size_t EncodeNewHeaderTo(std::span<uint8_t> out,
                          const TargetAddress& target,
                          size_t payload_len,
                          bool has_data,
-                         ForwardedMetadataView forwarded) noexcept {
+                         ForwardedMetadataView forwarded,
+                         const std::array<uint8_t, 8>* global_id) noexcept {
     if ((network != NetworkType::TCP && network != NetworkType::UDP) ||
+        (global_id && network != NetworkType::UDP) ||
         payload_len > std::numeric_limits<uint16_t>::max() ||
         (!has_data && payload_len != 0) ||
         !target.IsValid()) {
@@ -215,6 +217,13 @@ size_t EncodeNewHeaderTo(std::span<uint8_t> out,
         return 0;
     }
     pos += addr_len;
+    if (global_id && *global_id != std::array<uint8_t, 8>{}) {
+        if (out.size() < pos + global_id->size()) {
+            return 0;
+        }
+        std::copy(global_id->begin(), global_id->end(), out.data() + pos);
+        pos += global_id->size();
+    }
     return FinalizeFrameHeaderSpan(out, pos, payload_len, has_data);
 }
 

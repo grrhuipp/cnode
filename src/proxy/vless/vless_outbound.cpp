@@ -1,5 +1,7 @@
 #include "../outbound_endpoint_base.hpp"
 #include <openssl/mem.h>
+#include <openssl/rand.h>
+#include "common/blake3.hpp"
 #include "proxy/outbound.hpp"
 #include "vless_codec.hpp"
 #include "vless_encryption.hpp"
@@ -104,9 +106,11 @@ public:
 
 private:
     net::awaitable<common::MultiBuffer> ReadInitialMultiBuffer() {
-        if (!co_await src_.ReadExact(fixed_.data(), fixed_.size(), &fixed_read_) ||
-            fixed_[0] != proxy::kVlessVersion) {
+        if (!co_await src_.ReadExact(fixed_.data(), fixed_.size(), &fixed_read_)) {
             throw IoSystemError(io_error::connection_reset, "VLESS response header read failed");
+        }
+        if (fixed_[0] != proxy::kVlessVersion) {
+            throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         }
         if (fixed_[1] != 0 &&
             !co_await src_.DiscardExact(fixed_[1], &addons_read_)) {
@@ -129,12 +133,14 @@ public:
                         transport::MultiBufferReader& body_reader,
                         transport::MultiBufferWriter& writer,
                         const common::TargetAddress& udp_target,
-                        common::ForwardedMetadataView forwarded) noexcept
+                        common::ForwardedMetadataView forwarded,
+                        std::optional<std::array<uint8_t, 8>> global_id) noexcept
         : OutboundStreamEndpointBase(control)
         , body_reader_(body_reader)
         , writer_(writer)
         , udp_target_(udp_target)
-        , forwarded_(forwarded) {}
+        , forwarded_(forwarded)
+        , global_id_(global_id) {}
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
         return proxy::ReadFramedUdpDatagram(
@@ -168,7 +174,7 @@ public:
         co_await proxy::WriteFramedUdpDatagram<common::kMaxFrameHeaderBytes>(
             writer_,
             std::move(mb),
-            &udp_target_,
+            global_id_ ? nullptr : &udp_target_,
             [this](const common::TargetAddress& target, size_t payload_size, auto& frame) {
                 return EncodeDatagramHeader(target, payload_size, frame);
             });
@@ -215,14 +221,10 @@ private:
                 continue;
             }
             if (header->session_id != session_id_) {
-                throw IoSystemError(
-                    io_error::connection_reset,
-                    "VLESS mux response session id mismatch");
+                throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
             }
             if ((header->option & common::kOptionError) != 0) {
-                throw IoSystemError(
-                    io_error::connection_reset,
-                    "VLESS mux response error frame");
+                throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
             }
             if (header->has_target && header->network != common::NetworkType::UDP) {
                 throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
@@ -264,13 +266,12 @@ private:
         const size_t header_len = !session_started_
             ? common::EncodeNewHeaderTo(
                   write_frame, session_id_, common::NetworkType::UDP,
-                  target, payload_size, true, forwarded_)
+                  target, payload_size, true, forwarded_,
+                  global_id_ ? &*global_id_ : nullptr)
             : common::EncodeKeepUDPHeaderTo(
                   write_frame, session_id_, target, payload_size);
         if (header_len == 0) {
-            throw IoSystemError(
-                io_error::connection_reset,
-                "VLESS mux request encode failed");
+            throw transport::LinkError(common::ErrorCode::PROTOCOL_INVALID_ADDRESS);
         }
         return header_len;
     }
@@ -279,6 +280,7 @@ private:
     transport::MultiBufferWriter& writer_;
     const common::TargetAddress& udp_target_;
     common::ForwardedMetadataView forwarded_;
+    std::optional<std::array<uint8_t, 8>> global_id_;
     bool session_started_ = false;
     bool end_sent_ = false;
     bool peer_ended_ = false;
@@ -303,6 +305,9 @@ struct VlessClientTicketLease {
         if (!cache) return;
         local = *cache;
         identity = local.ticket;
+        if (cache->remaining_uses > 0) {
+            --cache->remaining_uses;
+        }
     }
 
     void Publish(
@@ -311,7 +316,8 @@ struct VlessClientTicketLease {
         if (!cache ||
             (CRYPTO_memcmp(local.ticket.data(), identity.data(), identity.size()) == 0 &&
              local.expires_at == original_expiry)) return;
-        if (CRYPTO_memcmp(cache->ticket.data(), identity.data(), identity.size()) == 0) {
+        if (cache->remaining_uses == 0 ||
+            CRYPTO_memcmp(cache->ticket.data(), identity.data(), identity.size()) == 0) {
             *cache = local;
         }
         identity = local.ticket;
@@ -368,7 +374,7 @@ SendVlessHandshake(
     std::chrono::seconds handshake_timeout,
     transport::BufferedStreamReader& protocol_reader,
     transport::MultiBufferWriter& protocol_writer,
-    std::unique_ptr<::proxy::VlessEncryptedIo>& encrypted_io,
+    std::optional<::proxy::VlessEncryptedIo>& encrypted_io,
     const transport::OutboundDialer& dialer,
     const common::Context& ctx) {
     auto* active_reader = &protocol_reader;
@@ -398,7 +404,7 @@ SendVlessHandshake(
                 }
                 co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
             }
-            encrypted_io = std::make_unique<::proxy::VlessEncryptedIo>(
+            encrypted_io.emplace(
                 protocol_reader, protocol_writer, std::move(*runtime));
             active_reader = &encrypted_io->plain_reader;
             active_writer = &encrypted_io->writer;
@@ -446,7 +452,7 @@ struct VlessOutboundHandler::Session final : OutboundSession {
     std::unique_ptr<transport::AsyncStream> stream;
     VlessClientTicketLease tickets;
     std::optional<transport::BufferedStreamReader> protocol_reader;
-    std::unique_ptr<proxy::VlessEncryptedIo> encrypted_io;
+    std::optional<proxy::VlessEncryptedIo> encrypted_io;
     std::optional<VlessResponseReader> response_reader;
     proxy::VisionTrafficState traffic;
     std::optional<proxy::VisionReader> vision_reader;
@@ -501,9 +507,33 @@ struct VlessOutboundHandler::Session final : OutboundSession {
             transport::MultiBufferWriter& mux_writer = use_vision
                 ? static_cast<transport::MultiBufferWriter&>(*vision_writer)
                 : writer;
+            static const std::array<uint8_t, 32> kXudpBaseKey = [] {
+                std::array<uint8_t, 32> key{};
+                if (RAND_bytes(key.data(), static_cast<int>(key.size())) != 1) {
+                    common::FailRuntime("vless-xudp", "CSPRNG unavailable");
+                }
+                return key;
+            }();
+            std::array<uint8_t, 8> gid{};
+            const common::ID assoc_id = ctx.inbound.udp_association_id != 0
+                ? ctx.inbound.udp_association_id
+                : ctx.conn_id;
+            if (assoc_id != 0) {
+                std::array<uint8_t, 8> assoc_bytes{};
+                for (size_t i = 0; i < assoc_bytes.size(); ++i) {
+                    assoc_bytes[i] = static_cast<uint8_t>((assoc_id >> ((7 - i) * 8)) & 0xFFu);
+                }
+                common::Blake3DeriveKey(
+                    "cnode vless xudp global id",
+                    {kXudpBaseKey, assoc_bytes},
+                    gid);
+            } else {
+                (void)RAND_bytes(gid.data(), static_cast<int>(gid.size()));
+            }
+            if (gid == std::array<uint8_t, 8>{}) gid[0] = 1;
             co_return endpoint.emplace<VlessMuxUdpEndpoint>(
                 *stream, mux_reader, mux_writer, target,
-                dialer.ForwardedMetadata(ctx)).AsLink();
+                dialer.ForwardedMetadata(ctx), gid).AsLink();
         }
         if (is_udp) {
             co_return endpoint.emplace<proxy::VlessUdpStreamEndpoint>(

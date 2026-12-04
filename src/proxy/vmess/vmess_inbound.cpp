@@ -33,7 +33,8 @@ struct DecodedVMessHeader {
 };
 
 net::awaitable<tl::expected<DecodedVMessHeader, common::ErrorCode>>
-ReadVMessHandshakeHeader(transport::AsyncStream& stream,
+ReadVMessHandshakeHeader(transport::BufferedStreamReader& reader,
+                         transport::AsyncStream& stream,
                          ::proxy::ServerSession& vmess_session,
                          uint64_t conn_id) {
     std::array<uint8_t, ::proxy::kMaxRequestHeaderWireSize> header_buf{};
@@ -45,8 +46,10 @@ ReadVMessHandshakeHeader(transport::AsyncStream& stream,
         if (required > header_buf.size()) {
             co_return tl::unexpected(common::ErrorCode::PROTOCOL_DECODE_FAILED);
         }
-        auto read = co_await proxy::ReadHandshakeExact(
-            stream, {header_buf.data() + total_read, required - total_read},
+        auto read = co_await proxy::ReadBufferedHandshakeExact(
+            reader,
+            stream,
+            {header_buf.data() + total_read, required - total_read},
             total_read == 0 ? proxy::HandshakeProgress::NotStarted
                             : proxy::HandshakeProgress::Started);
         if (!read) co_return tl::unexpected(read.error());
@@ -76,6 +79,7 @@ struct VmessSession {
     VmessSession(VmessSession&&) = delete;
 
     ::proxy::VmessHotUserCache* hot_cache = nullptr;
+    std::optional<transport::BufferedStreamReader> protocol_reader;
     std::variant<std::monostate, ::proxy::ServerSession, PreparedVmessInboundSession> state;
     std::optional<MuxSessionDriver> mux_driver;
 
@@ -84,8 +88,10 @@ struct VmessSession {
                  app::InboundAuthentication authentication,
                  proxy::InboundContext& context) {
         auto& ctx = context.session;
+        protocol_reader.emplace(stream);
         auto& vmess_session = state.emplace<::proxy::ServerSession>(ctx.inbound.tag, hot_cache);
-        auto header = co_await ReadVMessHandshakeHeader(stream, vmess_session, ctx.conn_id);
+        auto header = co_await ReadVMessHandshakeHeader(
+            *protocol_reader, stream, vmess_session, ctx.conn_id);
         if (!header) {
             co_return tl::unexpected(header.error());
         }
@@ -132,7 +138,8 @@ struct VmessSession {
     InboundPrepared Prepare(std::unique_ptr<transport::AsyncStream>& stream,
                             InboundContext& context) {
         auto& vmess_session = std::get<::proxy::ServerSession>(state);
-        auto reader = vmess_session.DecodeRequestBody(*stream);
+        auto reader = vmess_session.DecodeRequestBody(
+            *stream, protocol_reader->TakePendingBuffer());
         if (!reader) return tl::unexpected(reader.error());
         auto writer = vmess_session.EncodeResponseBodyWithHeader(*stream);
         if (!writer) return tl::unexpected(writer.error());

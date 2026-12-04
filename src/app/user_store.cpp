@@ -147,7 +147,6 @@ struct UserStore::Snapshot {
 
 struct UserStore::WorkerLease {
     PublishedSnapshot snapshot;
-    uint64_t revision;
 };
 
 namespace {
@@ -288,6 +287,19 @@ uint64_t NextCredentialRevision() {
 }
 
 template <typename Credential, typename Users, typename Key>
+const Credential*
+FindKeyedUserBorrowed(const TagIndex<Users> UserStore::Snapshot::* member,
+                      std::string_view tag,
+                      const Key& key) noexcept {
+    const auto& view = LocalView();
+    if (!view || !view->snapshot) return nullptr;
+    const auto* entry = ((*view->snapshot).*member).Find(tag);
+    if (!entry) return nullptr;
+    auto user_it = entry->users->find(key);
+    return user_it == entry->users->end() ? nullptr : &user_it->second;
+}
+
+template <typename Credential, typename Users, typename Key>
 std::shared_ptr<const Credential>
 FindKeyedUser(const TagIndex<Users> UserStore::Snapshot::* member,
               std::string_view tag,
@@ -332,9 +344,7 @@ UserStore::PublishedSnapshot UserStore::CaptureSnapshot() {
 }
 
 UserStore::WorkerView UserStore::PrepareWorkerView(PublishedSnapshot snapshot) {
-    static std::atomic<uint64_t> next_revision{1};
-    return std::make_shared<const WorkerLease>(WorkerLease{
-        std::move(snapshot), next_revision.fetch_add(1, std::memory_order_relaxed)});
+    return std::make_shared<const WorkerLease>(WorkerLease{std::move(snapshot)});
 }
 
 void UserStore::InstallWorkerView(WorkerView view) noexcept {
@@ -377,6 +387,80 @@ void UserStore::CommitSnapshot(PublishedSnapshot snapshot) noexcept {
     GlobalSnapshot().store(std::move(snapshot), std::memory_order_release);
 }
 
+UserStore::PreparedTagUsers UserStore::BuildTagUsers(const UserSet& users) {
+    PreparedTagUsers out{
+        .protocol = UserProtocolOf(users),
+        .initialized = true,
+        .payload = std::monostate{},
+    };
+    if (UserSetEmpty(users)) {
+        return out;
+    }
+    if (const auto* vmess = std::get_if<PreparedVmessUsers>(&users)) {
+        out.payload = BuildVmessUsers(*vmess);
+    } else if (const auto* vless = std::get_if<PreparedVlessUsers>(&users)) {
+        out.payload = BuildKeyedUsers<VlessUserMap, &PreparedVlessUser::uuid_bytes>(
+            *vless, "VLESS", ProjectVless);
+    } else if (const auto* trojan = std::get_if<PreparedTrojanUsers>(&users)) {
+        out.payload = BuildKeyedUsers<TrojanUserMap, &PreparedTrojanUser::password_hash>(
+            *trojan, "Trojan", ProjectProfile<PreparedTrojanUser>);
+    } else if (const auto* shadowsocks = std::get_if<PreparedShadowsocksUsers>(&users)) {
+        out.payload = BuildShadowsocksUsers(*shadowsocks);
+    } else if (const auto* anytls = std::get_if<PreparedAnyTlsUsers>(&users)) {
+        out.payload = BuildKeyedUsers<AnyTlsUserMap, &PreparedAnyTlsUser::password_hash>(
+            *anytls, "AnyTLS", ProjectProfile<PreparedAnyTlsUser>);
+    } else if (const auto* hysteria = std::get_if<PreparedHysteriaUsers>(&users)) {
+        out.payload = BuildKeyedUsers<HysteriaUserMap, &PreparedHysteriaUser::credential_hash>(
+            *hysteria, "Hysteria", ProjectProfile<PreparedHysteriaUser>);
+    }
+    return out;
+}
+
+namespace {
+
+template <typename Editor>
+void ApplyPreparedTagUsers(
+    Editor& editor,
+    std::string_view tag,
+    const UserStore::PreparedTagUsers& prepared) {
+    if (!prepared) return;
+    if (std::holds_alternative<std::monostate>(prepared.payload)) {
+        VisitProtocol(editor, prepared.protocol, [tag](auto& index) { index.Set(tag, {}); });
+    } else if (const auto* vmess = std::get_if<std::shared_ptr<const UserStore::VmessUserMap>>(&prepared.payload)) {
+        editor.vmess.Set(tag, *vmess, NextCredentialRevision());
+    } else if (const auto* vless = std::get_if<std::shared_ptr<const UserStore::VlessUserMap>>(&prepared.payload)) {
+        editor.vless.Set(tag, *vless, NextCredentialRevision());
+    } else if (const auto* trojan = std::get_if<std::shared_ptr<const UserStore::TrojanUserMap>>(&prepared.payload)) {
+        editor.trojan.Set(tag, *trojan, NextCredentialRevision());
+    } else if (const auto* shadowsocks = std::get_if<std::shared_ptr<const UserStore::ShadowsocksUserList>>(&prepared.payload)) {
+        editor.shadowsocks.Set(tag, *shadowsocks);
+    } else if (const auto* keyed32 = std::get_if<std::shared_ptr<const UserStore::AnyTlsUserMap>>(&prepared.payload)) {
+        if (prepared.protocol == UserProtocol::AnyTls) {
+            editor.anytls.Set(tag, *keyed32, NextCredentialRevision());
+        } else {
+            editor.hysteria.Set(tag, *keyed32, NextCredentialRevision());
+        }
+    }
+}
+
+}  // namespace
+
+UserStore::PublishedSnapshot UserStore::StageTagUsers(
+    std::string_view tag,
+    const PreparedTagUsers& prepared,
+    std::optional<UserRemoval> removal) {
+    auto current = CaptureSnapshot();
+    if (!prepared && !removal) return current;
+    auto next = std::make_shared<Snapshot>(*current);
+    SnapshotEditor editor(*next);
+    if (removal) {
+        VisitProtocol(editor, removal->protocol,
+                      [&removal](auto& index) { index.Set(removal->tag, {}); });
+    }
+    ApplyPreparedTagUsers(editor, tag, prepared);
+    return next;
+}
+
 UserStore::PublishedSnapshot UserStore::PrepareUsers(
     std::string_view tag, const UserSet& users) {
     const UserUpdate update{tag, users};
@@ -394,26 +478,7 @@ UserStore::PublishedSnapshot UserStore::PrepareUsers(
                       [&removal](auto& index) { index.Set(removal->tag, {}); });
     }
     for (const auto& [tag, borrowed_users] : updates) {
-        const auto& users = borrowed_users.get();
-        if (std::visit([](const auto& entries) { return entries.empty(); }, users)) {
-            VisitProtocol(editor, UserProtocolOf(users), [tag](auto& index) { index.Set(tag, {}); });
-        } else if (const auto* vmess = std::get_if<PreparedVmessUsers>(&users)) {
-            editor.vmess.Set(tag, BuildVmessUsers(*vmess), NextCredentialRevision());
-        } else if (const auto* vless = std::get_if<PreparedVlessUsers>(&users)) {
-            editor.vless.Set(tag, BuildKeyedUsers<VlessUserMap, &PreparedVlessUser::uuid_bytes>(
-                *vless, "VLESS", ProjectVless), NextCredentialRevision());
-        } else if (const auto* trojan = std::get_if<PreparedTrojanUsers>(&users)) {
-            editor.trojan.Set(tag, BuildKeyedUsers<TrojanUserMap, &PreparedTrojanUser::password_hash>(
-                *trojan, "Trojan", ProjectProfile<PreparedTrojanUser>), NextCredentialRevision());
-        } else if (const auto* shadowsocks = std::get_if<PreparedShadowsocksUsers>(&users)) {
-            editor.shadowsocks.Set(tag, BuildShadowsocksUsers(*shadowsocks));
-        } else if (const auto* anytls = std::get_if<PreparedAnyTlsUsers>(&users)) {
-            editor.anytls.Set(tag, BuildKeyedUsers<AnyTlsUserMap, &PreparedAnyTlsUser::password_hash>(
-                *anytls, "AnyTLS", ProjectProfile<PreparedAnyTlsUser>), NextCredentialRevision());
-        } else if (const auto* hysteria = std::get_if<PreparedHysteriaUsers>(&users)) {
-            editor.hysteria.Set(tag, BuildKeyedUsers<HysteriaUserMap, &PreparedHysteriaUser::credential_hash>(
-                *hysteria, "Hysteria", ProjectProfile<PreparedHysteriaUser>), NextCredentialRevision());
-        }
+        ApplyPreparedTagUsers(editor, tag, BuildTagUsers(borrowed_users.get()));
     }
     return next;
 }
@@ -437,9 +502,21 @@ UserStore::FindVlessUser(std::string_view tag,
     return FindKeyedUser<VlessCredential>(&Snapshot::vless, tag, uuid_bytes);
 }
 
+const UserStore::VlessCredential*
+UserStore::FindVlessUserBorrowed(std::string_view tag,
+                                 const std::array<uint8_t, 16>& uuid_bytes) noexcept {
+    return FindKeyedUserBorrowed<VlessCredential>(&Snapshot::vless, tag, uuid_bytes);
+}
+
 std::shared_ptr<const UserStore::TrojanCredential>
 UserStore::FindTrojanUser(std::string_view tag, std::string_view password_hash) {
     return FindKeyedUser<TrojanCredential>(&Snapshot::trojan, tag, password_hash);
+}
+
+const UserStore::TrojanCredential*
+UserStore::FindTrojanUserBorrowed(std::string_view tag,
+                                  std::string_view password_hash) noexcept {
+    return FindKeyedUserBorrowed<TrojanCredential>(&Snapshot::trojan, tag, password_hash);
 }
 
 UserStore::ShadowsocksUsersView UserStore::ShadowsocksUsers(
@@ -477,11 +554,24 @@ UserStore::FindAnyTlsUser(std::string_view tag,
     return FindKeyedUser<AnyTlsCredential>(&Snapshot::anytls, tag, password_hash);
 }
 
+const UserStore::AnyTlsCredential*
+UserStore::FindAnyTlsUserBorrowed(std::string_view tag,
+                                  const std::array<uint8_t, 32>& password_hash) noexcept {
+    return FindKeyedUserBorrowed<AnyTlsCredential>(&Snapshot::anytls, tag, password_hash);
+}
+
 std::shared_ptr<const UserStore::HysteriaCredential>
 UserStore::FindHysteriaUser(
     std::string_view tag,
     const std::array<uint8_t, 32>& credential_hash) {
     return FindKeyedUser<HysteriaCredential>(&Snapshot::hysteria, tag, credential_hash);
+}
+
+const UserStore::HysteriaCredential*
+UserStore::FindHysteriaUserBorrowed(
+    std::string_view tag,
+    const std::array<uint8_t, 32>& credential_hash) noexcept {
+    return FindKeyedUserBorrowed<HysteriaCredential>(&Snapshot::hysteria, tag, credential_hash);
 }
 
 size_t UserStore::TotalUsers() {

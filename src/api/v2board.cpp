@@ -9,16 +9,15 @@
 #include "panel_wire.hpp"
 #include "request_task.hpp"
 #include "transport/http1_handshake.hpp"
+#include "transport/tcp_stream.hpp"
+#include "transport/tls_stream.hpp"
 
 #include <asio/co_spawn.hpp>
 #include <asio/ip/tcp.hpp>
-#include <asio/ssl.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/cancel_after.hpp>
-#include <asio/write.hpp>
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <format>
@@ -29,18 +28,14 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include <openssl/x509_vfy.h>
 #include <zlib.h>
 
 namespace api {
-
-namespace ssl = net::ssl;
 
 namespace {
 
@@ -142,104 +137,16 @@ std::string_view MethodName(HttpMethod method) noexcept {
     return "GET";
 }
 
-class PanelConnection : public transport::AsyncStream {
-public:
-    [[nodiscard]] virtual int NativeFd() noexcept = 0;
-    [[nodiscard]] virtual bool IsCleanForIdlePool() noexcept = 0;
-};
-
-// Adapts the existing Asio owner to byte I/O; HTTP parsing stays in transport.
-template <typename Stream>
-class PanelStream final : public PanelConnection {
-public:
-    template <typename... Args>
-    explicit PanelStream(Args&&... args) : stream(std::forward<Args>(args)...) {}
-    ~PanelStream() override { Close(); }
-
-    int NativeFd() noexcept override { return Socket().native_handle(); }
-
-    bool IsCleanForIdlePool() noexcept override {
-        if (!IsOpen()) return false;
-        if constexpr (!std::is_same_v<Stream, tcp::socket>) {
-            if (SSL_pending(stream.native_handle()) != 0) return false;
-        }
-        const int fd = Socket().native_handle();
-        if (fd < 0) return false;
-        uint8_t probe = 0;
-        ssize_t rc = 0;
-        do {
-            rc = ::recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
-        } while (rc < 0 && errno == EINTR);
-        return rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
-    }
-
-    net::awaitable<size_t> AsyncRead(net::mutable_buffer buffer) override {
-        IoErrorCode ec;
-        const auto n = co_await stream.async_read_some(
-            buffer, net::redirect_error(net::use_awaitable, ec));
-        if (ec && ec != net::error::eof) throw IoSystemError(ec);
-        co_return n;
-    }
-    net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
-        common::BufferGuard buffer{common::Buffer::New()};
-        if (!buffer) throw std::bad_alloc();
-        const auto n = co_await AsyncRead(
-            net::buffer(buffer->Tail().data(), buffer->Available()));
-        if (n == 0) co_return common::MultiBuffer{};
-        buffer->Produce(static_cast<uint32_t>(n));
-        co_return common::MultiBuffer{std::move(buffer)};
-    }
-    net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
-        if (net::buffer_size(buffers) == 0) co_return;
-        co_await net::async_write(stream, buffers, net::use_awaitable);
-    }
-    void ShutdownRead() override {
-        IoErrorCode ec;
-        Socket().shutdown(tcp::socket::shutdown_receive, ec);
-    }
-    void ShutdownWrite() override {
-        IoErrorCode ec;
-        Socket().shutdown(tcp::socket::shutdown_send, ec);
-    }
-    net::awaitable<void> AsyncShutdownWrite() override {
-        if constexpr (!std::is_same_v<Stream, tcp::socket>) {
-            IoErrorCode ec;
-            co_await stream.async_shutdown(net::cancel_after(std::chrono::seconds(1),
-                net::redirect_error(net::use_awaitable, ec)));
-        } else {
-            ShutdownWrite();
-        }
-    }
-    void Close() override {
-        NotifyClosed();
-        IoErrorCode ec;
-        stream.lowest_layer().close(ec);
-    }
-    void Cancel() noexcept override {
-        NotifyCancellation();
-        IoErrorCode ec;
-        stream.lowest_layer().cancel(ec);
-    }
-    bool IsOpen() const override { return stream.lowest_layer().is_open(); }
-
-    Stream stream;
-private:
-    tcp::socket& Socket() noexcept {
-        if constexpr (std::is_same_v<Stream, tcp::socket>) return stream;
-        else return stream.next_layer();
-    }
-};
-
-// Guards a PanelConnection during HTTP/1.1 body reading. Any exception, early
+// Guards an AsyncStream during HTTP/1.1 body reading. Any exception, early
 // return, cancellation, or explicit close tears down the connection; only
 // `ReleaseIfHealthy()` after a complete keep-alive response detaches it.
 class PanelBodyLease final : public transport::AsyncStream {
 public:
-    explicit PanelBodyLease(std::unique_ptr<PanelConnection> conn) noexcept
+    explicit PanelBodyLease(std::unique_ptr<transport::AsyncStream> conn) noexcept
         : conn_(std::move(conn)) {}
     ~PanelBodyLease() noexcept override { Close(); }
 
-    [[nodiscard]] std::unique_ptr<PanelConnection> ReleaseIfHealthy() noexcept {
+    [[nodiscard]] std::unique_ptr<transport::AsyncStream> ReleaseIfHealthy() noexcept {
         if (!conn_ || failed_ || !conn_->IsOpen()) return nullptr;
         return std::move(conn_);
     }
@@ -249,6 +156,9 @@ public:
     }
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
         return conn_->ReadMultiBuffer();
+    }
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        return conn_ && conn_->TryReadMultiBuffer(out);
     }
     net::awaitable<void> WriteBuffers(std::span<const net::const_buffer> buffers) override {
         return conn_->WriteBuffers(buffers);
@@ -263,7 +173,16 @@ public:
     }
     net::awaitable<void> AsyncShutdownWrite() override {
         failed_ = true;
-        if (conn_) co_await conn_->AsyncShutdownWrite();
+        if (conn_) {
+            (void)conn_->StartPhaseDeadline(std::chrono::seconds(1));
+            try {
+                co_await conn_->AsyncShutdownWrite();
+            } catch (...) {
+                conn_->ClearPhaseDeadline();
+                throw;
+            }
+            conn_->ClearPhaseDeadline();
+        }
     }
     void Close() override {
         NotifyClosed();
@@ -288,7 +207,7 @@ public:
     bool IsOpen() const override { return conn_ && conn_->IsOpen(); }
 
 private:
-    std::unique_ptr<PanelConnection> conn_;
+    std::unique_ptr<transport::AsyncStream> conn_;
     bool failed_ = false;
 };
 
@@ -296,7 +215,7 @@ struct PanelOriginKey {
     std::string lower_host;
     uint16_t port = 0;
     bool use_ssl = false;
-    const ssl::context* tls_context = nullptr;
+    const transport::SslContext* tls_context = nullptr;
 
     bool operator==(const PanelOriginKey&) const noexcept = default;
 };
@@ -324,7 +243,7 @@ public:
     PanelOriginPool(const PanelOriginPool&) = delete;
     PanelOriginPool& operator=(const PanelOriginPool&) = delete;
 
-    [[nodiscard]] std::unique_ptr<PanelConnection> TakeIdle() noexcept {
+    [[nodiscard]] std::unique_ptr<transport::AsyncStream> TakeIdle() noexcept {
         if (shutting_down_) return nullptr;
         const auto now = std::chrono::steady_clock::now();
         PruneExpired(now);
@@ -339,7 +258,7 @@ public:
         return nullptr;
     }
 
-    void PutIdle(std::unique_ptr<PanelConnection> conn) noexcept {
+    void PutIdle(std::unique_ptr<transport::AsyncStream> conn) noexcept {
         if (!conn) return;
         if (shutting_down_ || !conn->IsCleanForIdlePool()) {
             conn->Close();
@@ -368,7 +287,7 @@ public:
 
 private:
     struct IdleEntry {
-        std::unique_ptr<PanelConnection> conn;
+        std::unique_ptr<transport::AsyncStream> conn;
         std::chrono::steady_clock::time_point idle_since{};
     };
 
@@ -539,7 +458,7 @@ private:
 };
 
 net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
-    std::unique_ptr<PanelConnection> conn, std::string request, PanelOriginPool* pool) {
+    std::unique_ptr<transport::AsyncStream> conn, std::string request, PanelOriginPool* pool) {
     constexpr size_t kMaxBodySize = 64 * 1024 * 1024;
     constexpr size_t kMaxLineSize = 64 * 1024;
     constexpr size_t kMaxHeaderSize = 256 * 1024;
@@ -657,20 +576,18 @@ net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
     co_return result;
 }
 
-// 同进程的 HTTPS 面板客户端共享一份只读客户端 SSL_CTX（一份系统 CA store）。
+// 同进程的 HTTPS 面板客户端共享一份只读客户端 SslContext（一份系统 CA store）。
 // SNI、主机名/IP 校验都设置在逐连接的 SSL 对象上；客户端会话不缓存在 ctx 中。
 // 仅在控制线程构造 APIClient 时调用；全部客户端释放后由下一次构造重建。
-std::shared_ptr<ssl::context> AcquireHttpsClientContext() {
-    static std::weak_ptr<ssl::context> shared;
+std::shared_ptr<transport::SslContext> AcquireHttpsClientContext() {
+    static std::weak_ptr<transport::SslContext> shared;
     if (auto context = shared.lock()) return context;
-    // Negotiate TLS 1.3 when the panel offers it; TLS 1.2 stays the floor
-    // (RFC 8996 deprecates TLS 1.0/1.1).
-    auto context = std::make_shared<ssl::context>(ssl::context::tls_client);
-    if (SSL_CTX_set_min_proto_version(context->native_handle(), TLS1_2_VERSION) != 1) {
-        throw std::runtime_error("V2Board: failed to set the HTTPS minimum TLS version");
+    transport::TlsStream::InitializeIo();
+    auto created = transport::SslContext::CreateClient(transport::TlsConfig{});
+    if (!created) {
+        throw std::runtime_error("V2Board: failed to initialize HTTPS client TLS context");
     }
-    context->set_default_verify_paths();
-    context->set_verify_mode(ssl::verify_peer);
+    std::shared_ptr<transport::SslContext> context(std::move(created));
     shared = context;
     return context;
 }
@@ -721,7 +638,6 @@ private:
 
     // 依次尝试候选地址。回退只发生在连接与 TLS 握手阶段：一旦开始发送，
     // 失败也无法证明面板未处理请求（流量上报是累加的），因此不换地址重发。
-    template <typename Stream>
     net::awaitable<PanelHttpResponse>
     ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
                        std::string request);
@@ -746,7 +662,7 @@ private:
     std::string host_header_;
     transport::DnsResolver& dns_service_;
 
-    std::shared_ptr<ssl::context> https_context_;
+    std::shared_ptr<transport::SslContext> https_context_;
     std::shared_ptr<PanelOriginPool> origin_pool_;
 };
 
@@ -875,49 +791,72 @@ APIClient::HttpExchange(HttpMethod method,
         }
     }
 
-    if (url_parts_.use_ssl) {
-        co_return co_await ConnectAndExchange<ssl::stream<tcp::socket>>(
-            std::move(endpoints), std::move(request));
-    }
-    co_return co_await ConnectAndExchange<tcp::socket>(
+    co_return co_await ConnectAndExchange(
         std::move(endpoints), std::move(request));
 }
 
-template <typename Stream>
 net::awaitable<PanelHttpResponse>
 APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
                               std::string request) {
-    constexpr bool kTls = !std::is_same_v<Stream, tcp::socket>;
-    constexpr std::string_view kScheme = kTls ? "HTTPS" : "HTTP";
+    const std::string_view scheme = url_parts_.use_ssl ? "HTTPS" : "HTTP";
     const auto cancellation = co_await net::this_coro::cancellation_state;
+    const auto per_candidate_timeout = endpoints.size() <= 1
+        ? config_.RequestTimeout
+        : std::max(std::chrono::seconds(1),
+                   std::min(std::chrono::seconds(5),
+                            config_.RequestTimeout / static_cast<int64_t>(endpoints.size())));
     std::string last_error;
     for (const auto& endpoint : endpoints) {
-        auto stream = [this] {
-            if constexpr (kTls)
-                return std::make_unique<PanelStream<Stream>>(io_context_, *https_context_);
-            else
-                return std::make_unique<PanelStream<Stream>>(io_context_);
-        }();
+        std::unique_ptr<transport::AsyncStream> stream;
         try {
-            if constexpr (kTls) {
-                if (literal_address_) {
-                    auto* verify_param = SSL_get0_param(stream->stream.native_handle());
-                    if (!verify_param ||
-                        X509_VERIFY_PARAM_set1_ip_asc(verify_param, url_parts_.host.c_str()) != 1) {
-                        co_return PanelHttpResponse{.status = -1, .body = "SSL IP verify param error",
-                                               .etag = {}, .not_modified = false};
-                    }
-                } else {
-                    stream->stream.set_verify_callback(ssl::host_name_verification(url_parts_.host));
-                    if (!SSL_set_tlsext_host_name(stream->stream.native_handle(), url_parts_.host.c_str())) {
-                        co_return PanelHttpResponse{.status = -1, .body = "SSL SNI error",
-                                               .etag = {}, .not_modified = false};
-                    }
+            auto dial = co_await transport::TcpStream::Connect(
+                io_context_, endpoint, nullptr, per_candidate_timeout);
+            if (!dial.Ok()) {
+                if (cancellation.cancelled() != net::cancellation_type::none) {
+                    throw IoSystemError(net::error::operation_aborted);
                 }
+                last_error = common::ErrorMessage(dial.error, dial.error_msg);
+                LOG_PANEL_DEBUG(log_context_, "{} endpoint connection failed: endpoint={} reason={}",
+                          scheme,
+                          common::FormatEndpointForLog(common::AddressText(endpoint.address()).View(), endpoint.port()),
+                          last_error);
+                continue;
             }
-            co_await stream->stream.lowest_layer().async_connect(endpoint, net::use_awaitable);
-            if constexpr (kTls) {
-                co_await stream->stream.async_handshake(ssl::stream_base::client, net::use_awaitable);
+            if (url_parts_.use_ssl) {
+                auto tcp_inner = std::unique_ptr<transport::TcpStream>(
+                    dial.stream.release()->AsDirectTcpStream());
+                auto tls = std::make_unique<transport::TlsStream>(
+                    std::move(tcp_inner), *https_context_, false);
+                if (!tls->SetServerIdentity(url_parts_.host)) {
+                    tls->Close();
+                    co_return PanelHttpResponse{
+                        .status = -1,
+                        .body = literal_address_ ? "SSL IP verify param error" : "SSL SNI error",
+                        .etag = {},
+                        .not_modified = false,
+                    };
+                }
+                (void)tls->StartPhaseDeadline(per_candidate_timeout);
+                bool shook = false;
+                try {
+                    shook = co_await tls->Handshake();
+                } catch (...) {
+                    tls->ClearPhaseDeadline();
+                    throw;
+                }
+                tls->ClearPhaseDeadline();
+                if (!shook) {
+                    tls->Close();
+                    last_error = "TLS handshake failed";
+                    LOG_PANEL_DEBUG(log_context_, "{} endpoint connection failed: endpoint={} reason={}",
+                              scheme,
+                              common::FormatEndpointForLog(common::AddressText(endpoint.address()).View(), endpoint.port()),
+                              last_error);
+                    continue;
+                }
+                stream = std::move(tls);
+            } else {
+                stream = std::move(dial.stream);
             }
         } catch (const std::exception& e) {
             if (cancellation.cancelled() != net::cancellation_type::none) {
@@ -925,7 +864,7 @@ APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
             }
             last_error = e.what();
             LOG_PANEL_DEBUG(log_context_, "{} endpoint connection failed: endpoint={} reason={}",
-                      kScheme,
+                      scheme,
                       common::FormatEndpointForLog(common::AddressText(endpoint.address()).View(), endpoint.port()),
                       last_error);
             continue;
@@ -938,7 +877,7 @@ APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
     }
     co_return PanelHttpResponse{
         .status = -1,
-        .body = last_error.empty() ? std::format("{} connect failed", kScheme) : last_error,
+        .body = last_error.empty() ? std::format("{} connect failed", scheme) : last_error,
         .etag = {},
         .not_modified = false,
     };
@@ -1139,11 +1078,49 @@ APIClient::ReportNodeOnlineUsers(const std::vector<OnlineUser>& online_users) {
     co_return true;
 }
 
-std::unique_ptr<API> CreatePanelClient(
+namespace {
+
+std::unique_ptr<API> CreateV2BoardClient(
     net::io_context& io_context,
     Config config,
     transport::DnsResolver& dns_service) {
     return std::make_unique<APIClient>(io_context, std::move(config), dns_service);
+}
+
+std::unordered_map<std::string, PanelClientFactory>& PanelClientRegistry() {
+    static std::unordered_map<std::string, PanelClientFactory> registry{
+        {common::LowerAscii(common::kV2Board), &CreateV2BoardClient},
+    };
+    return registry;
+}
+
+}  // namespace
+
+void RegisterPanelClient(std::string_view type, PanelClientFactory factory) {
+    if (!factory) {
+        throw std::invalid_argument("Panel client factory must not be null");
+    }
+    auto normalized = common::LowerAscii(type);
+    if (normalized.empty()) {
+        throw std::invalid_argument("Panel client type must not be empty");
+    }
+    PanelClientRegistry()[std::move(normalized)] = factory;
+}
+
+std::unique_ptr<API> CreatePanelClient(
+    net::io_context& io_context,
+    Config config,
+    transport::DnsResolver& dns_service) {
+    const std::string normalized = config.Type.empty()
+        ? common::LowerAscii(common::kV2Board)
+        : common::LowerAscii(config.Type);
+    const auto& registry = PanelClientRegistry();
+    const auto it = registry.find(normalized);
+    if (it == registry.end()) {
+        throw std::invalid_argument(
+            std::format("Unsupported panel client type '{}'", config.Type));
+    }
+    return it->second(io_context, std::move(config), dns_service);
 }
 
 namespace {

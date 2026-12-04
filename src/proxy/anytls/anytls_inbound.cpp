@@ -38,8 +38,7 @@ namespace proxy {
 namespace {
 
 constexpr size_t kMaxSubStreamQueuedPayloadBytes = proxy::kMaxFramePayload;
-// Includes both pending headers and dispatched requests. At the per-stream
-// queue limit this bounds queued application data to less than 8 MiB/session.
+// Includes both pending headers and dispatched requests.
 constexpr size_t kMaxConcurrentSubstreams = 128;
 
 }  // namespace
@@ -870,7 +869,23 @@ net::awaitable<common::RelayResult> AnyTLSDemuxSession::ReadFrames(common::Await
         }
 
         if (!sub->TryPushInput(*payload)) {
-            co_await sub->PushInputSlow(std::move(*payload));
+            const auto write_timeout = timeouts_.WriteTimeout();
+            if (write_timeout > std::chrono::seconds::zero()) {
+                ScopedHandshakeDeadline slow_guard(
+                    *sub, std::chrono::steady_clock::now() + write_timeout);
+                if (slow_guard.Arm(io_context_) == common::ErrorCode::OK) {
+                    co_await sub->PushInputSlow(std::move(*payload));
+                }
+                if (slow_guard.Finish(common::ErrorCode::OK) == common::ErrorCode::TIMEOUT) {
+                    sub->Cancel();
+                    if (auto ok = co_await WriteFrameSerialized(kCmdFIN, sid, {}); !ok) {
+                        result.error = ok.error();
+                        break;
+                    }
+                }
+            } else {
+                co_await sub->PushInputSlow(std::move(*payload));
+            }
         }
     }
 
@@ -929,21 +944,23 @@ struct AnyTlsInboundSession final : InboundSessionDriver {
         if (auto ok = co_await ReadAuth(stream, auth_hash); !ok) {
             co_return tl::unexpected(ok.error());
         }
-        const auto credential = co_await authentication.VerifyCredential(
-            {app::UserProtocol::AnyTls, auth_hash});
-        if (credential != common::ErrorCode::OK) co_return tl::unexpected(credential);
-        auto user = app::UserStore::FindAnyTlsUser(ctx.inbound.tag, auth_hash);
+        const app::KeyedInboundCredential keyed{app::UserProtocol::AnyTls, auth_hash};
+        auto credential = authentication.TryVerifyCredentialSync(keyed);
+        if (!credential) credential.emplace(co_await authentication.VerifyCredential(keyed));
+        if (*credential != common::ErrorCode::OK) co_return tl::unexpected(*credential);
+        const auto* user = app::UserStore::FindAnyTlsUserBorrowed(ctx.inbound.tag, auth_hash);
         OPENSSL_cleanse(auth_hash.data(), auth_hash.size());
         if (!user) {
             co_return tl::unexpected(co_await authentication.RejectCredential("no matching credential"));
         }
+        const common::UserProfile profile = user->profile;
         stream.SetWriteTimeout(
             std::min(context.timeouts.WriteTimeout(), control_idle_timeout));
 
         // One physical authentication and device lease; children reserve only
         // their logical-stream admission once a target becomes available.
         ctx.content.network = common::Network::MUX;
-        co_return std::move(authentication).Bind(user->profile, std::nullopt);
+        co_return std::move(authentication).Bind(profile, std::nullopt);
     }
 
     InboundPrepared Prepare(

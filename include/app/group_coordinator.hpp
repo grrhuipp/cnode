@@ -93,7 +93,7 @@ public:
     // ConnectionLimiter attached to this coordinator.
     template <typename Factory>
     [[nodiscard]] std::shared_ptr<ConnectionLimiter> AcquireConnectionLimiter(Factory&& create) {
-        const std::lock_guard lock(limiter_mutex_);
+        std::scoped_lock lock(limiter_mutex_);
         if (auto existing = connection_limiter_.lock()) return existing;
         auto limiter = std::invoke(std::forward<Factory>(create));
         connection_limiter_ = limiter;

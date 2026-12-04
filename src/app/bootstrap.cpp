@@ -299,12 +299,8 @@ std::unique_ptr<geo::GeoDatabase> LoadGeoDatabase(const infra::Config& config) {
             "routing geosite tags require '{}'", geosite_path.string()));
     }
 
-    auto geo_database = std::make_unique<geo::GeoDatabase>(
+    return std::make_unique<geo::GeoDatabase>(
         geoip_path, geoip_tags, geosite_path, geosite_tags);
-    const auto gs = geo_database->GetStats();
-    LOG_CONSOLE("Geodata ready: geoip_tags={} geosite_tags={}",
-                gs.geoip_tags_loaded, gs.geosite_tags_loaded);
-    return geo_database;
 }
 
 uint32_t ComputePressureThreshold(const WorkerRuntimeConfig& config) {
@@ -381,6 +377,7 @@ void SetupPanels(net::io_context& main_ctx,
 
             auto panel = api::CreatePanelClient(main_ctx, {
                 .Name = panel_config.Name,
+                .Type = panel_config.Type,
                 .APIHost = panel_config.APIHost,
                 .Key = panel_config.Key,
                 .RequestTimeout = panel_config.RequestTimeout,
@@ -426,27 +423,51 @@ void SetupPanels(net::io_context& main_ctx,
     return pool;
 }
 
-// Takes the loaded configuration by value: every runtime owner copies or moves
-// what it keeps, so the source is released once startup preparation returns.
-[[nodiscard]] BootstrapEnvironment CreateBootstrapEnvironment(
-    infra::Config config,
+struct PreparedStartupInputs {
+    std::vector<PreparedOutboundConfig> outbounds;
+    std::vector<PreparedInbound> inbounds;
+    std::unique_ptr<geo::GeoDatabase> geo_database;
+    bool enable_test_mode = false;
+};
+
+[[nodiscard]] PreparedStartupInputs PrepareStartupInputs(
+    infra::Config& config,
     bool test_mode) {
     proxy::EnsureBuiltinProtocolsRegistered();
     transport::TlsStream::InitializeIo();
     infra::PreparePanelTlsMaterials(config);
-    BootstrapEnvironment env;
-    const bool enable_test_mode =
+
+    PreparedStartupInputs prepared;
+    prepared.enable_test_mode =
         test_mode || (config.panels.empty() && config.static_inbounds.empty());
-    auto outbounds = PrepareStartupOutbounds(config.outbounds);
-    auto inbounds = PrepareStartupInbounds(std::move(config.static_inbounds), enable_test_mode);
+    prepared.outbounds = PrepareStartupOutbounds(config.outbounds);
+    prepared.inbounds = PrepareStartupInbounds(
+        std::move(config.static_inbounds), prepared.enable_test_mode);
+    prepared.geo_database = LoadGeoDatabase(config);
+    return prepared;
+}
+
+// Takes the loaded configuration by value: every runtime owner copies or moves
+// what it keeps, so the source is released once startup preparation returns.
+[[nodiscard]] BootstrapEnvironment CreateBootstrapEnvironment(
+    infra::Config config,
+    PreparedStartupInputs prepared) {
+    BootstrapEnvironment env;
+    const bool enable_test_mode = prepared.enable_test_mode;
+    auto outbounds = std::move(prepared.outbounds);
+    auto inbounds = std::move(prepared.inbounds);
     constexpr int kMainIoConcurrencyHint =
         static_cast<int>(ASIO_CONCURRENCY_HINT_ID | ASIO_CONCURRENCY_HINT_LOCKING_SCHEDULER);
     env.main_ctx = std::make_unique<net::io_context>(kMainIoConcurrencyHint);
     env.auto_sign_renewal = std::make_unique<transport::AutoSignRenewalHost>(*env.main_ctx);
     env.dns_worker = std::make_unique<app::DNSWorker>(
         *env.main_ctx, MakeDnsServiceConfig(config), common::kWorkerMailboxCapacity);
-    // Geo tags are read from the routing rules before they move to the Workers.
-    env.geo_database = LoadGeoDatabase(config);
+    env.geo_database = std::move(prepared.geo_database);
+    if (env.geo_database) {
+        const auto gs = env.geo_database->GetStats();
+        LOG_CONSOLE("Geodata ready: geoip_tags={} geosite_tags={}",
+                    gs.geoip_tags_loaded, gs.geosite_tags_loaded);
+    }
     env.stats = std::make_unique<ShardedStats>(config.workers);
     const WorkerRuntimeConfig worker_runtime_config =
         MakeWorkerRuntimeConfig(config, config.routing, std::move(outbounds),
@@ -546,7 +567,13 @@ net::awaitable<void> StartStaticInbound(
     BootstrapEnvironment& env, const PreparedInbound& inbound, const bool& stopping) {
     auto users = std::move(env.startup_users);
     auto publication = std::make_shared<Publication>();
-    const WorkerPublication candidate{.tag = inbound.binding.tag, .inbound = &inbound};
+    const WorkerPublication candidate{
+        .tag = inbound.binding.tag,
+        .previous_tag = {},
+        .inbound = &inbound,
+        .outbound = nullptr,
+        .rules = std::nullopt,
+    };
     const auto& workers = env.worker_pool.workers;
     env.tcp_probes->ReserveRequired(inbound.binding);
     PublicationPreparation prepared{};
@@ -767,8 +794,82 @@ public:
 
     net::awaitable<void> RuntimeStatsOutputLoop() {
         net::steady_timer timer(*env.main_ctx);
+        struct CachedIdleSnapshot {
+            uint64_t connections_total = 0;
+            uint64_t bytes_in = 0;
+            uint64_t bytes_out = 0;
+            uint64_t errors = 0;
+            uint64_t cold_generation = 0;
+            std::optional<WorkerRuntimeStatsSnapshot> snapshot;
+        };
+        std::vector<CachedIdleSnapshot> cached_idle(env.worker_pool.workers.size());
+        std::vector<Worker*> workers_to_sample;
+        workers_to_sample.reserve(env.worker_pool.workers.size());
         while (true) {
-            auto worker_snapshots = co_await CollectWorkerRuntimeStats(true);
+            if (!infra::Log::ShouldLog(infra::LogLevel::INFO) &&
+                !infra::Log::ShouldLog(infra::LogLevel::DEBUG)) {
+                timer.expires_after(std::chrono::seconds(common::kStatsOutputInterval));
+                auto [ec] = co_await timer.async_wait(net::as_tuple(net::use_awaitable));
+                if (ec) break;
+                continue;
+            }
+            std::vector<WorkerRuntimeStatsSnapshot> worker_snapshots(env.worker_pool.workers.size());
+            workers_to_sample.clear();
+            for (size_t index = 0; index < worker_snapshots.size(); ++index) {
+                const auto& shard = env.stats->GetShard(static_cast<uint32_t>(index));
+                const auto fast = shard.RuntimeSnapshot(static_cast<uint32_t>(index));
+                const uint64_t cold_gen = shard.cold_generation.load(std::memory_order_relaxed);
+                const auto& entry = cached_idle[index];
+                if (entry.snapshot &&
+                    fast.active_connections == 0 &&
+                    fast.stats.connections_active == 0 &&
+                    fast.udp_sockets == 0 &&
+                    entry.connections_total == fast.stats.connections_total &&
+                    entry.bytes_in == fast.stats.bytes_in &&
+                    entry.bytes_out == fast.stats.bytes_out &&
+                    entry.errors == fast.stats.errors &&
+                    entry.cold_generation == cold_gen) {
+                    worker_snapshots[index] = *entry.snapshot;
+                } else {
+                    workers_to_sample.push_back(env.worker_pool.workers[index].get());
+                }
+            }
+            if (!workers_to_sample.empty()) {
+                auto sampled = co_await PostToEachWorker(env.main_ctx->get_executor(),
+                    workers_to_sample, stopping,
+                    [](Worker& worker, size_t) {
+                        return worker.PostCall([&worker] {
+                            return worker.CollectRuntimeStats(true);
+                        });
+                    });
+                ThrowIfStopping(stopping);
+                for (auto& snap : sampled) {
+                    const size_t idx = snap.worker_id;
+                    const uint64_t cold_gen =
+                        env.stats->GetShard(snap.worker_id).cold_generation.load(std::memory_order_relaxed);
+                    const auto& res = *snap.resources;
+                    if (snap.active_connections == 0 &&
+                        snap.stats.connections_active == 0 &&
+                        snap.udp_sockets == 0 &&
+                        res.udp_associations == 0 &&
+                        res.udp_reply_senders == 0 &&
+                        res.udp_native_dispatches == 0 &&
+                        res.quic_connections == 0 &&
+                        res.quic_queued_packets == 0) {
+                        cached_idle[idx] = CachedIdleSnapshot{
+                            .connections_total = snap.stats.connections_total,
+                            .bytes_in = snap.stats.bytes_in,
+                            .bytes_out = snap.stats.bytes_out,
+                            .errors = snap.stats.errors,
+                            .cold_generation = cold_gen,
+                            .snapshot = snap,
+                        };
+                    } else {
+                        cached_idle[idx].snapshot.reset();
+                    }
+                    worker_snapshots[idx] = std::move(snap);
+                }
+            }
             auto snapshot = env.stats->WithCurrentRate(AggregateWorkerStats(worker_snapshots));
 
             const auto dns_stats = co_await env.dns_worker->GetCacheStats();
@@ -1075,12 +1176,14 @@ int RunFromCommandLine(int argc, char* argv[]) {
         return 1;
     }
 
+    const size_t configured_static_inbounds = config.static_inbounds.size();
+    PreparedStartupInputs prepared_startup;
     try {
-        infra::PreparePanelTlsMaterials(*config_opt);
+        prepared_startup = PrepareStartupInputs(*config_opt, cli.test_mode);
     } catch (const std::exception& e) {
         infra::Log::WriteConsole(
             infra::LogLevel::ERROR,
-            std::format("Failed to prepare TLS materials: {}", e.what()));
+            std::format("Failed to prepare startup configuration: {}", e.what()));
         return 1;
     }
 
@@ -1090,7 +1193,7 @@ int RunFromCommandLine(int argc, char* argv[]) {
     }
     LOG_CONSOLE("Configuration loaded: workers={} inbounds={} outbounds={} rules={} panels={}",
                 config.workers,
-                config.static_inbounds.size(),
+                configured_static_inbounds,
                 config.outbounds.size(),
                 config.routing.rules.size(),
                 config.panels.size());
@@ -1108,7 +1211,8 @@ int RunFromCommandLine(int argc, char* argv[]) {
     int result = 1;
     try {
         // The environment owns every runtime copy; nothing reads the Config again.
-        auto env = CreateBootstrapEnvironment(std::move(*config_opt), cli.test_mode);
+        auto env = CreateBootstrapEnvironment(
+            std::move(*config_opt), std::move(prepared_startup));
         config_opt.reset();
         result = RunApplicationRuntime(env);
     } catch (const std::exception& e) {

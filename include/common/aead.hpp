@@ -30,8 +30,10 @@ public:
 
     bool Configure(const EVP_AEAD* cipher, std::span<const uint8_t> key) {
         ready_ = false;
-        if (!cipher || key.size() != EVP_AEAD_key_length(cipher) ||
-            EVP_AEAD_nonce_length(cipher) != kNonceSize) return false;
+        nonce_size_ = 0;
+        if (!cipher || key.size() != EVP_AEAD_key_length(cipher)) return false;
+        const size_t nonce_len = EVP_AEAD_nonce_length(cipher);
+        if (nonce_len == 0) return false;
         if (!ctx_) {
             ctx_.reset(EVP_AEAD_CTX_new(cipher, key.data(), key.size(), kTagSize));
             if (!ctx_) throw std::bad_alloc();
@@ -42,15 +44,17 @@ public:
             if (EVP_AEAD_CTX_init(ctx_.get(), cipher, key.data(), key.size(),
                                   kTagSize, nullptr) != 1) return false;
         }
+        nonce_size_ = nonce_len;
         ready_ = true;
         return true;
     }
 
-    std::optional<size_t> Seal(std::span<const uint8_t, kNonceSize> nonce,
+    std::optional<size_t> Seal(std::span<const uint8_t> nonce,
                                std::span<const uint8_t> plaintext,
                                std::span<const uint8_t> aad,
                                std::span<uint8_t> output) noexcept {
-        if (!ready_ || !ctx_ || plaintext.size() > INT_MAX || aad.size() > INT_MAX ||
+        if (!ready_ || !ctx_ || nonce.size() != nonce_size_ ||
+            plaintext.size() > INT_MAX || aad.size() > INT_MAX ||
             output.size() < kTagSize || output.size() - kTagSize < plaintext.size())
             return std::nullopt;
         size_t written = 0;
@@ -61,11 +65,12 @@ public:
         return written;
     }
 
-    std::optional<size_t> Open(std::span<const uint8_t, kNonceSize> nonce,
+    std::optional<size_t> Open(std::span<const uint8_t> nonce,
                                std::span<const uint8_t> ciphertext,
                                std::span<const uint8_t> aad,
                                std::span<uint8_t> output) noexcept {
-        if (!ready_ || !ctx_ || ciphertext.size() > INT_MAX || aad.size() > INT_MAX ||
+        if (!ready_ || !ctx_ || nonce.size() != nonce_size_ ||
+            ciphertext.size() > INT_MAX || aad.size() > INT_MAX ||
             ciphertext.size() < kTagSize || output.size() < ciphertext.size() - kTagSize)
             return std::nullopt;
         size_t written = 0;
@@ -78,6 +83,7 @@ public:
 
 private:
     bssl::UniquePtr<EVP_AEAD_CTX> ctx_;
+    size_t nonce_size_ = 0;
     bool ready_ = false;
 };
 
@@ -101,6 +107,11 @@ struct ScopedAeadCtx {
         return cipher != nullptr &&
                EVP_AEAD_CTX_init(&ctx, cipher, key.data(), key.size(),
                                  tag_size, nullptr) == 1;
+    }
+
+    void Reset() noexcept {
+        EVP_AEAD_CTX_cleanup(&ctx);
+        EVP_AEAD_CTX_zero(&ctx);
     }
 
     [[nodiscard]] bool Open(std::span<const uint8_t> nonce,

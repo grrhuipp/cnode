@@ -122,6 +122,9 @@ public:
     };
     [[nodiscard]] std::optional<net::awaitable<Admission>> TryReserve(ReservationRequest request);
     [[nodiscard]] bool TracksAuthBan() const noexcept { return config_.ip_ban.enabled; }
+    [[nodiscard]] bool HasActiveCredentialBan() const noexcept;
+    [[nodiscard]] bool HasActiveIpBan() const noexcept;
+    [[nodiscard]] bool AdmissionClosed() const noexcept;
     // 任意 Worker 线程可调用：只读取构造后不变的指纹上下文。
     [[nodiscard]] AuthCredentialKey FingerprintCredential(
         std::string_view tag, std::span<const uint8_t> credential,

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -682,10 +683,7 @@ bool LinearRegex::Search(std::string_view text) const noexcept {
     std::array<uint32_t, kStackStateLimit> stack_next{};
     std::array<uint32_t, kStackStateLimit> stack_eps{};
 
-    std::vector<uint32_t> heap_visited;
-    std::vector<uint32_t> heap_curr;
-    std::vector<uint32_t> heap_next;
-    std::vector<uint32_t> heap_eps;
+    std::unique_ptr<uint32_t[]> heap_scratch;
 
     uint32_t* visited = stack_visited.data();
     uint32_t* curr = stack_curr.data();
@@ -694,17 +692,15 @@ bool LinearRegex::Search(std::string_view text) const noexcept {
 
     if (n_insts > kStackStateLimit) {
         try {
-            heap_visited.assign(n_insts, 0);
-            heap_curr.resize(n_insts);
-            heap_next.resize(n_insts);
-            heap_eps.resize(n_insts);
+            heap_scratch = std::make_unique_for_overwrite<uint32_t[]>(n_insts * 4);
         } catch (...) {
             return false;
         }
-        visited = heap_visited.data();
-        curr = heap_curr.data();
-        next = heap_next.data();
-        eps = heap_eps.data();
+        visited = heap_scratch.get();
+        std::fill_n(visited, n_insts, uint32_t{0});
+        curr = visited + n_insts;
+        next = curr + n_insts;
+        eps = next + n_insts;
     }
 
     uint32_t generation = 0;

@@ -24,6 +24,7 @@ void Context::InitSubstreamFrom(const Context& parent, uint16_t sub_source_port)
     if (&parent != this) {
         inbound = parent.inbound;
     }
+    inbound.udp_association_id = 0;
     if (sub_source_port != 0) {
         inbound.source_port = sub_source_port;
     }

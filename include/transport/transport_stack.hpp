@@ -126,15 +126,46 @@ enum class XHttpClientRequestKind {
     PacketUp,
 };
 
+// Owned narrow XHTTP outbound settings captured at dial time so split-HTTP
+// client streams never borrow a raw StreamSettings pointer across async I/O.
+struct XHttpOutboundRequestSpec {
+    SecurityMode security_mode = SecurityMode::None;
+    bool use_http2 = false;
+    bool valid = false;
+    XHttpConfig xhttp;
+    std::optional<RealityConfig> reality;
+
+    [[nodiscard]] static XHttpOutboundRequestSpec FromStreamSettings(const StreamSettings& s);
+    [[nodiscard]] bool IsTlsLike() const noexcept {
+        return security_mode == SecurityMode::Tls || security_mode == SecurityMode::Reality;
+    }
+    [[nodiscard]] bool IsReality() const noexcept {
+        return security_mode == SecurityMode::Reality && reality.has_value();
+    }
+    [[nodiscard]] std::string_view EffectiveSni(std::string_view tls_server_name) const noexcept;
+    [[nodiscard]] std::string_view EffectiveAuthority(
+        std::string_view tls_server_name,
+        std::string_view host,
+        std::string_view configured_request_host,
+        const common::HttpHeaders* request_headers) const noexcept;
+};
+
+net::awaitable<TransportBuildResult> ConnectOutboundXHttpSecurity(
+    std::unique_ptr<AsyncStream> raw,
+    const XHttpOutboundRequestSpec& spec,
+    SslContext* security_context,
+    std::string_view tls_server_name,
+    uint64_t trace_conn_id = 0);
+
 net::awaitable<TransportBuildResult> BuildOutboundXHttpClientRequest(
     std::unique_ptr<AsyncStream> raw,
-    const StreamSettings& s,
+    const XHttpOutboundRequestSpec& spec,
     SslContext* security_context,
     std::string_view tls_server_name,
     std::string_view host,
     std::string_view path,
     XHttpClientRequestKind kind,
-    std::span<const net::const_buffer> packet_payload = {},
+    std::span<const net::const_buffer> initial_payload = {},
     uint64_t trace_conn_id = 0);
 
 // Explicit cross-Worker XHTTP lifecycle hooks mounted by app::WorkerExtension.

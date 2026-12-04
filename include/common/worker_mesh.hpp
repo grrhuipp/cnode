@@ -67,7 +67,15 @@ private:
     }
 
     [[nodiscard]] size_t PairCount() const noexcept {
-        return contexts.size() * (contexts.size() - 1) / 2;
+        return contexts.size() > 1 ? contexts.size() * (contexts.size() - 1) / 2 : 0;
+    }
+
+    [[nodiscard]] size_t LaneCount() const noexcept {
+        return contexts.size() > 1 ? contexts.size() * (contexts.size() - 1) : 0;
+    }
+
+    [[nodiscard]] size_t OffDiagonalIndex(size_t from, size_t to) const noexcept {
+        return from * (contexts.size() - 1) + (to > from ? to - 1 : to);
     }
 
     [[nodiscard]] std::atomic<Pair*>& PairFor(size_t from, size_t to) noexcept {
@@ -84,7 +92,7 @@ public:
         if constexpr (LazyPairs) {
             pairs_ = std::make_unique<std::atomic<Pair*>[]>(PairCount());
         } else {
-            lanes_ = std::make_unique_for_overwrite<Lane[]>(workers.size() * workers.size());
+            lanes_ = std::make_unique_for_overwrite<Lane[]>(LaneCount());
         }
         for (size_t i = 0; i < contexts.size(); ++i) {
             doors[i].fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -107,7 +115,7 @@ public:
                 }
             }
         } else {
-            for (size_t i = 0; i < contexts.size() * contexts.size(); ++i) Discard(lanes_[i]);
+            for (size_t i = 0; i < LaneCount(); ++i) Discard(lanes_[i]);
         }
         CloseDoors();
     }
@@ -140,13 +148,14 @@ public:
     }
 
     [[nodiscard]] Lane* Between(size_t from, size_t to) noexcept {
+        if (from == to) return nullptr;
         if constexpr (LazyPairs) {
             if (auto* pair = PairFor(from, to).load(std::memory_order_acquire)) {
                 return from < to ? &pair->low_to_high : &pair->high_to_low;
             }
             return nullptr;
         } else {
-            return &lanes_[from * contexts.size() + to];
+            return &lanes_[OffDiagonalIndex(from, to)];
         }
     }
 

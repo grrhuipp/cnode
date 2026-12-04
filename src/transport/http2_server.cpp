@@ -496,7 +496,7 @@ Http2ServerSession::Http2ServerSession(
         if (xhttp_config_) {
             const std::string_view default_ct =
                 (!xhttp_config_->no_sse_header &&
-                 !FindHttpHeader(xhttp_config_->headers, "Content-Type"))
+                 !common::FindHttpHeader(xhttp_config_->headers, "Content-Type"))
                     ? std::string_view("text/event-stream")
                     : std::string_view{};
             response_header_block_ =
@@ -1211,13 +1211,13 @@ net::awaitable<bool> Http2ServerSession::ReceiveHeaders(H2Frame frame) {
         co_return co_await ResetStream(stream_id, H2Error::RefusedStream);
     }
     if (payload_codec_ == H2PayloadCodec::RawData && !xhttp_config_ && http_config_) {
-        if (!PathPrefixMatchesSegment(http_config_->path, request->path) ||
+        if (!common::PathPrefixMatchesSegment(http_config_->path, request->path) ||
             (!http_config_->method.empty() &&
              !common::EqualsAsciiCI(request->method, http_config_->method))) {
             co_return co_await ResetStream(stream_id, H2Error::Protocol);
         }
         if (const std::string_view expected_host =
-                ResolveConfiguredHttpHost(http_config_->host, &http_config_->headers);
+                common::ResolveConfiguredHttpHost(http_config_->host, &http_config_->headers);
             !expected_host.empty() &&
             !AuthorityMatchesHost(request->authority, expected_host)) {
             co_return co_await ResetStream(stream_id, H2Error::Protocol);
@@ -1225,7 +1225,7 @@ net::awaitable<bool> Http2ServerSession::ReceiveHeaders(H2Frame frame) {
     }
     if (payload_codec_ == H2PayloadCodec::GrpcHunk && grpc_config_) {
         if (!common::EqualsAsciiCI(request->method, "POST") ||
-            !PathMatchesExactly(grpc_config_->request_path, request->path)) {
+            !common::PathMatchesExactly(grpc_config_->request_path, request->path)) {
             co_return co_await ResetStream(stream_id, H2Error::Protocol);
         }
         if (const std::string_view expected_authority = common::TrimAscii(grpc_config_->authority);
@@ -1263,7 +1263,7 @@ net::awaitable<bool> Http2ServerSession::RouteXHttpRequest(
     H2RequestHeaders request,
     std::shared_ptr<Http2ServerSubStreamState> sub) {
     if (const std::string_view expected_host =
-            ResolveConfiguredHttpHost(xhttp_config_->host, &xhttp_config_->headers);
+            common::ResolveConfiguredHttpHost(xhttp_config_->host, &xhttp_config_->headers);
         !expected_host.empty() &&
         !AuthorityMatchesHost(request.authority, expected_host)) {
         LOG_CONN_DEBUG(conn_id_,
@@ -1418,7 +1418,7 @@ net::awaitable<void> WriteHttp2ServerPreface(AsyncStream& stream, uint32_t initi
     }
 }
 
-net::awaitable<TransportBuildResult> StartHttp2ServerSession(
+net::awaitable<InboundTransportBuildResult> StartHttp2ServerSession(
     XHttpSessionCoordinator* xhttp_coordinator,
     std::unique_ptr<AsyncStream> stream,
     uint32_t initial_window,
@@ -1458,12 +1458,12 @@ net::awaitable<TransportBuildResult> StartHttp2ServerSession(
         conn_id, http_config, xhttp_config, grpc_config, initial_window,
         request_handshake_timeout);
     co_await session->Run();
-    co_return std::unique_ptr<AsyncStream>{};
+    co_return InboundTransportMultiplexed{};
 }
 
 }  // namespace
 
-net::awaitable<TransportBuildResult> DoGrpcServerHandshake(
+net::awaitable<InboundTransportBuildResult> DoGrpcServerHandshake(
     std::unique_ptr<AsyncStream> stream,
     const GrpcConfig& cfg,
     net::io_context& io_context,
@@ -1483,7 +1483,7 @@ net::awaitable<TransportBuildResult> DoGrpcServerHandshake(
         std::chrono::seconds{0});
 }
 
-net::awaitable<TransportBuildResult> RunHttp2ServerSession(
+net::awaitable<InboundTransportBuildResult> RunHttp2ServerSession(
     XHttpSessionCoordinator* xhttp_coordinator,
     std::unique_ptr<AsyncStream> stream,
     const HttpConfig* cfg,

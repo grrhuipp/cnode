@@ -127,6 +127,7 @@ TEST(BufferSpanBuilder, ManySingleAppendsAfterSpillPreserveOrder) {
 }
 
 TEST(BufferSpanBuilder, FailedSpillPreservesBorrowedDescriptorsAndCanRetry) {
+    ::common::ScopedOperatorNewProcessFault fault_guard;
     const std::string text = "abc";
     for (const bool already_spilled : {false, true}) {
         SCOPED_TRACE(already_spilled);
@@ -150,6 +151,7 @@ TEST(BufferSpanBuilder, FailedSpillPreservesBorrowedDescriptorsAndCanRetry) {
 }
 
 TEST(BufferSpanBuilder, SelfAppendWithinCapacityKeepsBorrowedStorage) {
+    ::common::ScopedOperatorNewProcessFault fault_guard;
     const std::string text = "abc";
     ::common::ConstBufferSpanBuilder<4> builder;
     builder.Append(::net::buffer(text.data(), 1));

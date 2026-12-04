@@ -533,7 +533,7 @@ struct XHttpRefererScratch {
     bool tls,
     XHttpClientRequestKind kind,
     XHttpRefererScratch& referer_scratch);
-[[nodiscard]] net::awaitable<TransportBuildResult> DoXHttp1ServerHandshake(
+[[nodiscard]] net::awaitable<InboundTransportBuildResult> DoXHttp1ServerHandshake(
     XHttpSessionCoordinator& coordinator,
     net::io_context& io_context,
     std::unique_ptr<AsyncStream> stream,
@@ -542,6 +542,20 @@ struct XHttpRefererScratch {
     InboundTransportMetadata* transport_metadata,
     std::span<const uint8_t> initial,
     const std::shared_ptr<InboundTransportStreamHandler>& stream_handler);
+
+enum class Http1PacketSendStatus : uint8_t {
+    SentKeepAlive,
+    SentClose,
+    StaleIdleConnection,
+};
+
+[[nodiscard]] net::awaitable<tl::expected<Http1PacketSendStatus, common::ErrorCode>>
+ExecuteXHttp1PacketUpOnStream(
+    AsyncStream& stream,
+    HttpClientRequestView req,
+    std::string_view host,
+    std::span<const net::const_buffer> packet_payload,
+    bool reused_connection);
 
 [[nodiscard]] net::awaitable<TransportBuildResult> DoXHttp1ClientRequest(
     std::unique_ptr<AsyncStream> stream,

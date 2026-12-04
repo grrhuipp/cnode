@@ -3,6 +3,7 @@
 #include "transport/quic_listener.hpp"
 #include "common/allocator.hpp"
 #include "common/asio_types.hpp"
+#include "common/awaitable_task_group.hpp"
 #include "common/hash.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/session.hpp"
@@ -271,6 +272,7 @@ public:
                         bool after_commit,
                         std::shared_ptr<const QuicCarrierHost> replacement) override;
     void FinishAdmission(bool commit) noexcept override;
+    [[nodiscard]] QuicListenerResourceStats GetResourceStats() const noexcept override;
 
     void Start() override;
     void RequestStop() noexcept override;
@@ -328,9 +330,7 @@ private:
     size_t pending_flush_count_ = 0;
     common::SignalChannel flush_signal;
     bool flush_scheduled_ = false;
-    // AsyncJoin 的唤醒信号：每个已启动任务结束时取消一次等待。
-    net::steady_timer changed;
-    size_t tasks = 0;
+    common::ResidentTaskGroup task_group_;
     bool stopping = false;
     bool started = false;
 };

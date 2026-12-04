@@ -65,6 +65,9 @@ public:
     }
 
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
+        if (read_failure_) {
+            std::rethrow_exception(std::exchange(read_failure_, {}));
+        }
         // Keep one absolute read budget across unauthenticated or wrong-source
         // packets. Only an authenticated payload is valid receive activity.
         auto read = socket_.StartRead();
@@ -86,10 +89,39 @@ public:
         }
     }
 
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        if (read_failure_ || !server_endpoint_) {
+            return false;
+        }
+        try {
+            while (auto received = socket_.TryReceiveDirect()) {
+                if (received->source != *server_endpoint_) continue;
+                const auto bytes = received->payload.FrontSpan();
+                auto decoded = ss2022_state_
+                    ? proxy::Decode2022UdpResponsePacket(bytes.data(), bytes.size(), *ss2022_state_)
+                    : proxy::DecodeUdpPacketWithKey(bytes.data(), bytes.size(), master_key_.span(),
+                        cipher_info_.type, cipher_info_.key_size, cipher_info_.salt_size);
+                if (!decoded || !decoded->target.IsValid()) continue;
+                socket_.TouchActivity();
+                out = std::move(decoded->payload);
+                return true;
+            }
+        } catch (...) {
+            read_failure_ = std::current_exception();
+        }
+        return false;
+    }
+
     net::awaitable<void> WriteMultiBuffer(common::MultiBuffer payload) override {
         const auto datagram = proxy::RequireUdpDatagram(payload, nullptr);
-        if (!datagram) co_return;
-        if (write_closed_) throw transport::WriteClosed{};
+        if (!datagram) {
+            pending_encoded_.reset();
+            co_return;
+        }
+        if (write_closed_) {
+            pending_encoded_.reset();
+            throw transport::WriteClosed{};
+        }
         auto write = socket_.StartWrite();
         if (!server_endpoint_) {
             auto server = co_await transport::OutboundDialer::ResolveUdpEndpoint(
@@ -97,34 +129,96 @@ public:
             if (!server) throw transport::LinkError(server.error());
             server_endpoint_ = *server;
         }
-        if (write.Cancelled()) throw transport::LinkError(write.CancellationReason());
-        const auto bytes = payload.FrontSpan();
-        const size_t encoded_len = EncodedPacketSize(*datagram->target, bytes);
-        const size_t maximum = server_endpoint_->address().is_v6() ? 65527 : 65507;
-        if (encoded_len == 0 || encoded_len > maximum)
-            throw transport::LinkError(common::ErrorCode::INVALID_ARGUMENT);
-        common::BufferGuard encoded{common::Buffer::New(encoded_len)};
-        if (!encoded) throw std::bad_alloc();
-        if (EncodePacketTo(*datagram->target, bytes, encoded->Tail().data(), encoded_len) != encoded_len)
-            throw transport::LinkError(common::ErrorCode::INTERNAL);
-        encoded->Produce(encoded_len);
-        payload.clear();
-        common::MultiBuffer packet{std::move(encoded)};
+        if (write.Cancelled()) {
+            pending_encoded_.reset();
+            throw transport::LinkError(write.CancellationReason());
+        }
+        common::MultiBuffer packet;
+        if (pending_encoded_) {
+            packet = std::move(*pending_encoded_);
+            pending_encoded_.reset();
+            payload.clear();
+        } else {
+            const auto bytes = payload.FrontSpan();
+            const size_t addr_size = EncodedAddrSize(*datagram->target);
+            const size_t encoded_len = EncodedPacketSize(addr_size, bytes);
+            const size_t maximum = server_endpoint_->address().is_v6() ? 65527 : 65507;
+            if (encoded_len == 0 || encoded_len > maximum)
+                throw transport::LinkError(common::ErrorCode::INVALID_ARGUMENT);
+            common::BufferGuard encoded{common::Buffer::New(encoded_len)};
+            if (!encoded) throw std::bad_alloc();
+            if (EncodePacketWithAddrSize(
+                    *datagram->target, addr_size, bytes, encoded->Tail().data(), encoded_len) != encoded_len) {
+                throw transport::LinkError(common::ErrorCode::INTERNAL);
+            }
+            encoded->Produce(encoded_len);
+            payload.clear();
+            packet = common::MultiBuffer{std::move(encoded)};
+        }
         if (!write.TrySendTo(*server_endpoint_, packet, co_await net::this_coro::cancellation_state))
             co_await write.SendTo(*server_endpoint_, std::move(packet));
     }
-private:
-    size_t EncodedPacketSize(const common::TargetAddress& target, std::span<const uint8_t> payload) {
-        return EncodePacketTo(target, payload, nullptr, 0);
+
+    [[nodiscard]] bool TryWriteMultiBuffer(common::MultiBuffer& payload) noexcept override {
+        if (write_closed_ || !server_endpoint_ || pending_encoded_) {
+            return false;
+        }
+        const auto datagram = common::InspectUdpDatagram(payload);
+        if (datagram.status == common::UdpDatagramStatus::Empty) {
+            payload.clear();
+            return true;
+        }
+        if (!datagram.Valid() || !datagram.target || !datagram.target->IsValid() ||
+            datagram.payload_size > kMaxFramedDatagramPayload) {
+            return false;
+        }
+        try {
+            const auto bytes = payload.FrontSpan();
+            const size_t addr_size = EncodedAddrSize(*datagram.target);
+            const size_t encoded_len = EncodedPacketSize(addr_size, bytes);
+            const size_t maximum = server_endpoint_->address().is_v6() ? 65527 : 65507;
+            if (encoded_len == 0 || encoded_len > maximum) {
+                return false;
+            }
+            common::BufferGuard encoded{common::Buffer::New(encoded_len)};
+            if (!encoded) {
+                return false;
+            }
+            if (EncodePacketWithAddrSize(
+                    *datagram.target, addr_size, bytes, encoded->Tail().data(), encoded_len) != encoded_len) {
+                return false;
+            }
+            encoded->Produce(encoded_len);
+            common::MultiBuffer packet{std::move(encoded)};
+            if (socket_.TrySendDirect(*server_endpoint_, packet)) {
+                payload.clear();
+                return true;
+            }
+            pending_encoded_ = std::move(packet);
+        } catch (...) {
+        }
+        return false;
     }
-    size_t EncodePacketTo(const common::TargetAddress& target, std::span<const uint8_t> payload,
-                          uint8_t* output, size_t output_size) {
+private:
+    size_t EncodedAddrSize(const common::TargetAddress& target) const noexcept {
+        const common::ForwardedMetadataView forwarded =
+            forwarded_ ? forwarded_->View() : common::ForwardedMetadataView{};
+        return common::AddressEncodedSize(target, forwarded);
+    }
+    size_t EncodedPacketSize(size_t addr_size, std::span<const uint8_t> payload) {
+        return EncodePacketWithAddrSize(common::TargetAddress{}, addr_size, payload, nullptr, 0);
+    }
+    size_t EncodePacketWithAddrSize(const common::TargetAddress& target, size_t addr_size,
+                                    std::span<const uint8_t> payload,
+                                    uint8_t* output, size_t output_size) {
         const common::ForwardedMetadataView forwarded =
             forwarded_ ? forwarded_->View() : common::ForwardedMetadataView{};
         if (ss2022_state_)
-            return proxy::Encode2022UdpRequestPacketTo(target, payload.data(), payload.size(),
+            return proxy::Encode2022UdpRequestPacketWithAddrSize(
+                target, addr_size, payload.data(), payload.size(),
                 *ss2022_state_, psk_chain_, output, output_size, forwarded);
-        return proxy::EncodeUdpPacketTo(target, payload.data(), payload.size(), master_key_.span(),
+        return proxy::EncodeUdpPacketWithAddrSize(
+            target, addr_size, payload.data(), payload.size(), master_key_.span(),
             cipher_info_.type, cipher_info_.key_size, cipher_info_.salt_size,
             output, output_size, forwarded);
     }
@@ -137,6 +231,8 @@ private:
     const std::span<const proxy::KeyBytes> psk_chain_;
     std::optional<common::ForwardedMetadata> forwarded_;
     std::optional<proxy::Ss2022UdpSessionState> ss2022_state_;
+    std::optional<common::MultiBuffer> pending_encoded_;
+    std::exception_ptr read_failure_;
 };
 
 // A complete, validated credential value. Preparation never drops a chain link

@@ -5,6 +5,7 @@
 
 #include "app/rate_limiter.hpp"
 #include "common/hash.hpp"
+#include "common/ip_address.hpp"
 
 #include <array>
 #include <atomic>
@@ -108,8 +109,27 @@ public:
     [[nodiscard]] bool TracksAuthBan() const noexcept { return cfg_.ip_ban.enabled; }
 
     // 原连接配额表仍为 16384 槽、最多 32 次探测，与两张失败表完全独立。
-    [[nodiscard]] static constexpr uint64_t IpHash(std::string_view ip) noexcept {
-        const auto hash = common::Fnv1a64(ip);
+    // 使用进程随机种子的 SipHash-2-4 对规范化二进制 IP 散列，抵御哈希碰撞探测填满窗口。
+    [[nodiscard]] static uint64_t IpHash(std::string_view ip) noexcept {
+        uint64_t hash = 0;
+        if (const auto parsed = common::ParseLiteral(ip)) {
+            const auto normalized = common::NormalizeAddress(*parsed);
+            if (normalized.is_v4()) {
+                std::array<uint8_t, 5> buf{};
+                buf[0] = 4;
+                const auto v4 = normalized.to_v4().to_bytes();
+                std::memcpy(buf.data() + 1, v4.data(), v4.size());
+                hash = common::ProcessSipHash24(std::span<const uint8_t>(buf));
+            } else {
+                std::array<uint8_t, 17> buf{};
+                buf[0] = 6;
+                const auto v6 = normalized.to_v6().to_bytes();
+                std::memcpy(buf.data() + 1, v6.data(), v6.size());
+                hash = common::ProcessSipHash24(std::span<const uint8_t>(buf));
+            }
+        } else {
+            hash = common::ProcessSipHash24(ip);
+        }
         return hash == 0 ? 1 : hash;
     }
 

@@ -197,10 +197,10 @@ TEST_F(TimeoutSchedulerCases, WaitInitiationFailureRollsBackAndAllowsRecovery) {
     failed.counter = &failed_calls;
     recovered.counter = &recovered_calls;
     bool rejected = false;
-    common::reject_next_process_allocation = true;
+    timeout_allocation_test::fail_after = 0;
     try { (void)scheduler.ScheduleAfter(1ms, failed); }
     catch (const std::bad_alloc&) { rejected = true; }
-    common::reject_next_process_allocation = false;
+    timeout_allocation_test::fail_after = -1;
     EXPECT_TRUE(rejected);
     EXPECT_FALSE(failed.Valid());
     (void)scheduler.ScheduleAfter(1ms, recovered);

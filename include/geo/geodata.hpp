@@ -26,6 +26,8 @@ public:
 
     // network 为 4（IPv4）或 16（IPv6）字节网络序地址，prefix 不得超过其位宽。
     void Insert(std::span<const uint8_t> network, uint8_t prefix);
+    // 批量加载阶段追加，调用 Compact() 一次性 O(N log N) 排序合并并回缩容量。
+    void StageInsert(std::span<const uint8_t> network, uint8_t prefix);
     void Compact();
 
     [[nodiscard]] bool Match(const net::ip::address& ip) const noexcept;
@@ -50,6 +52,7 @@ private:
 
     std::vector<Ipv4Range> v4_;
     std::vector<Ipv6Range> v6_;
+    bool unmerged_ = false;
 };
 
 // ============================================================================

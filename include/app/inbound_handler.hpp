@@ -46,6 +46,16 @@ class UserOnlineTracker;
 
 class DNSWorker;
 
+// All authenticated stream, child-stream and native datagram requests cross
+// this boundary. It returns the actual dispatcher coroutine, without a frame.
+inline net::awaitable<common::RelayResult> DispatchAuthenticatedInbound(
+    routing::Dispatcher& dispatcher, net::io_context& io,
+    const routing::DispatchPolicy& policy, routing::DispatchRequest request,
+    common::Context& ctx, app::StatsShard& stats,
+    const infra::TimeoutsConfig& timeouts) {
+    return dispatcher.Dispatch(io, policy, std::move(request), ctx, stats, timeouts);
+}
+
 // ============================================================================
 // ReceiverSettings - xray-style proxyman receiver settings
 //

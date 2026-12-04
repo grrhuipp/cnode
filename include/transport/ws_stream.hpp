@@ -11,7 +11,7 @@
 #include "transport/async_stream.hpp"
 #include "common/byte_reader.hpp"
 #include "transport/async_write_gate.hpp"
-#include "transport/http_headers.hpp"
+#include "common/http_headers.hpp"
 #include <array>
 #include <cstring>
 #include <optional>
@@ -111,7 +111,7 @@ public:
     net::awaitable<WsHandshakeResult> Handshake(
         std::string_view host,
         std::string_view path,
-        const HttpHeaders* headers = nullptr,
+        const common::HttpHeaders* headers = nullptr,
         uint64_t conn_id = 0);
 
     transport::EofAction ReadEofAction() const noexcept override {

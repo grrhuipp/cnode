@@ -57,6 +57,10 @@ public:
         , session_(session)
         , is_udp_(is_udp)
         , udp_target_(udp_target) {}
+    [[nodiscard]] bool TryReadMultiBuffer(common::MultiBuffer& out) noexcept override {
+        return session_.TryDecodeResponse(stream_, out, is_udp_ ? &udp_target_ : nullptr);
+    }
+
     net::awaitable<common::MultiBuffer> ReadMultiBuffer() override {
         return session_.DecodeResponse(stream_, is_udp_ ? &udp_target_ : nullptr);
     }

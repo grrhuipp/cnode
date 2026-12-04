@@ -611,7 +611,7 @@ const TcpStream* BaseWsStream::BaseTcpStream() const {
 net::awaitable<WsHandshakeResult> BaseWsStream::Handshake(
     std::string_view host,
     std::string_view path,
-    const HttpHeaders* headers,
+    const common::HttpHeaders* headers,
     uint64_t conn_id) {
     // RFC 6455 §4.1: 密钥必须是随机生成的 16 字节 base64 编码
     uint8_t raw_key[16];
@@ -624,8 +624,8 @@ net::awaitable<WsHandshakeResult> BaseWsStream::Handshake(
     OPENSSL_cleanse(raw_key, sizeof(raw_key));
     common::ScopedCleanse cleanse_ws_key{ws_key_buf};
     const std::string_view ws_key(reinterpret_cast<const char*>(ws_key_buf.data()), 24);
-    const std::string_view req_path = EffectiveHttpPath(path);
-    host = ResolveConfiguredHttpHost({}, headers, host);
+    const std::string_view req_path = common::EffectiveHttpPath(path);
+    host = common::ResolveConfiguredHttpHost({}, headers, host);
     auto head = co_await ExecuteHttp1UpgradeClientHandshake(
         *inner_, "WebSocket", conn_id, host, req_path, headers, ws_key);
     if (!head) {

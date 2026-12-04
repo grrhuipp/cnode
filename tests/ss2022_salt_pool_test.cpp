@@ -81,6 +81,7 @@ TEST(Ss2022SaltPool, AllocationFailureRejectsWithoutForgettingAcceptedSalt) {
     const auto first = Salt(1), second = Salt(2);
     const auto now = Clock::time_point{};
     ASSERT_EQ(pool.Admit(first.span(), now), Admission::Accepted);
+    common::ScopedOperatorNewProcessFault fault_guard;
     const auto failures = common::rejected_process_allocations;
     common::reject_next_process_allocation = true;
     const auto result = pool.Admit(second.span(), now);

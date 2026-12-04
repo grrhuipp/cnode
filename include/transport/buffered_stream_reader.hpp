@@ -38,6 +38,23 @@ public:
     void DropBufferedPrefix(size_t len) noexcept {
         (void)pending_.DropPrefixBytes(len);
     }
+    [[nodiscard]] common::MultiBuffer TakePendingBuffer() noexcept {
+        return std::move(pending_);
+    }
+    [[nodiscard]] bool TryFillPending(size_t required) noexcept {
+        while (pending_.byte_size() < required) {
+            common::MultiBuffer incoming;
+            if (!src_.TryReadMultiBuffer(incoming) || incoming.byte_size() == 0) {
+                return false;
+            }
+            try {
+                incoming.MoveTo(pending_, true);
+            } catch (...) {
+                return false;
+            }
+        }
+        return true;
+    }
     [[nodiscard]] static bool ReadBufferedFrom(
         common::MultiBuffer& pending, uint8_t* data, size_t len, size_t& done) noexcept {
         if (done < len)

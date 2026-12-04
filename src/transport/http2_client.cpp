@@ -23,7 +23,8 @@ public:
                       H2PayloadCodec payload_codec,
                       uint32_t local_initial_window,
                       uint32_t conn_recv_window = H2SendWindow::kDefault,
-                      bool write_closed = false)
+                      bool write_closed = false,
+                      bool reusable_session = false)
         : inner_(std::move(inner))
         , stream_id_(stream_id)
         , payload_codec_(payload_codec)
@@ -31,7 +32,8 @@ public:
         , conn_recv_window_(std::max<int64_t>(conn_recv_window, H2SendWindow::kDefault))
         , stream_recv_window_(std::max<int64_t>(local_initial_window, H2SendWindow::kDefault))
         , local_initial_window_(local_initial_window)
-        , write_closed_(write_closed) {
+        , write_closed_(write_closed)
+        , reusable_session_(reusable_session) {
         if (inner_) {
             (void)inner_->DeferWriteCancellation();
             Resubscribe(inner_->Cancellation());
@@ -110,6 +112,7 @@ public:
         }
         closed_ = true;
         inbound_.decoder.Clear();
+        response_decoder_.Clear();
         ReleaseDataFrame();
         received_.clear();
         frame_reader_.Clear();
@@ -126,10 +129,68 @@ public:
         }
         closed_ = true;
         inbound_.decoder.Clear();
+        response_decoder_.Clear();
         ReleaseDataFrame();
         received_.clear();
         frame_reader_.Clear();
         inner_->CloseAbortive();
+    }
+
+    [[nodiscard]] bool CanStartNextStream() const noexcept {
+        return reusable_session_ && !closed_ && !pump_failure_ &&
+               input_done_ && write_closed_ && inner_ && inner_->IsOpen() &&
+               stream_id_ <= 0x7fff'fffdu;
+    }
+
+    [[nodiscard]] TcpStream* UnderlyingTcpStream() noexcept {
+        return BaseTcpStream();
+    }
+
+    net::awaitable<bool> BeginNextStream(HttpClientRequestView req,
+                                         std::string_view authority,
+                                         bool tls) {
+        if (!CanStartNextStream()) {
+            CloseAbortive();
+            co_return false;
+        }
+        auto headers = EncodeHttpRequestHeaders(authority, tls, req);
+        const auto header_block = headers.Span();
+        if (header_block.size() > 0x00ff'ffffu) {
+            CloseAbortive();
+            throw IoSystemError(io_error::message_size, "HTTP/2 frame payload too large");
+        }
+        stream_id_ += 2;
+        stream_send_window_ = H2SendWindow(peer_initial_window_);
+        stream_recv_window_ = local_settings_acked_
+            ? static_cast<int64_t>(local_initial_window_)
+            : static_cast<int64_t>(H2SendWindow::kDefault);
+        read_closed_ = false;
+        write_closed_ = false;
+        response_headers_received_ = false;
+        input_done_ = false;
+        ReleaseDataFrame();
+        received_.clear();
+        try {
+            auto lease = write_gate_.TryAcquire();
+            if (!lease) lease = co_await AcquireWrite();
+            const net::const_buffer block_buf(header_block.data(), header_block.size());
+            (void)co_await WriteH2FrameBuffers(
+                *inner_,
+                H2FrameType::HEADERS,
+                kFlagEndHeaders,
+                stream_id_,
+                std::span<const net::const_buffer>(&block_buf, header_block.empty() ? 0 : 1));
+        } catch (...) {
+            CloseAbortive();
+            co_return false;
+        }
+        co_return true;
+    }
+
+    net::awaitable<void> FinishPacketStream(std::span<const net::const_buffer> payload) {
+        co_await WriteBuffers(payload);
+        co_await AsyncShutdownWrite();
+        while (!(co_await ReadMultiBuffer()).empty()) {}
     }
 
     bool IsOpen() const override {
@@ -202,11 +263,23 @@ private:
                 if (read_closed_ || received_.empty()) co_return false;
             }
             auto& front = received_.front();
-            const uint32_t credit = front.flow_bytes;
+            uint32_t credit = front.flow_bytes;
             data_frame_ = std::move(front.payload);
             received_.pop_front();
 
             if (credit != 0) {
+                // Coalesce contiguous small DATA frames into one buffer/credit grant
+                // when space permits, avoiding per-frame WINDOW_UPDATE syscalls.
+                while (!received_.empty() && data_frame_ &&
+                       received_.front().payload &&
+                       data_frame_->Available() >= received_.front().payload->Len()) {
+                    auto& next = received_.front();
+                    const auto next_bytes = next.payload->Bytes();
+                    std::memcpy(data_frame_->Tail().data(), next_bytes.data(), next_bytes.size());
+                    data_frame_->Produce(next_bytes.size());
+                    credit += next.flow_bytes;
+                    received_.pop_front();
+                }
                 // 在挂起写 WINDOW_UPDATE 前先入账本地接收窗口，避免并发对端 DATA 触发误判。
                 conn_recv_window_ += credit;
                 if (!input_done_) {
@@ -464,12 +537,12 @@ private:
             if (!response_headers_received_) {
                 if (co_await ReadResponseHeaders(std::move(frame))) {
                     input_done_ = true;
-                    response_decoder_.Clear();
+                    if (!reusable_session_) response_decoder_.Clear();
                 }
             } else {
                 co_await ReadResponseTrailers(std::move(frame));
                 input_done_ = true;
-                response_decoder_.Clear();
+                if (!reusable_session_) response_decoder_.Clear();
             }
             break;
         case H2FrameType::PRIORITY:
@@ -492,6 +565,9 @@ private:
                 throw IoSystemError(io_error::connection_reset, "invalid HTTP/2 RST_STREAM frame size");
             }
             if (frame.stream_id != stream_id_) {
+                if (reusable_session_ && (frame.stream_id & 1u) == 1u && frame.stream_id < stream_id_) {
+                    break;
+                }
                 co_await FailConnection(H2Error::Protocol);
                 throw IoSystemError(io_error::connection_reset, "HTTP/2 RST_STREAM on idle stream");
             }
@@ -549,9 +625,6 @@ private:
     }
 
     [[nodiscard]] std::optional<FrameFault> TryReceiveWindowUpdate(const H2Frame& frame) noexcept {
-        if (frame.stream_id != 0 && frame.stream_id != stream_id_) {
-            return FrameFault{H2Error::Protocol, "HTTP/2 WINDOW_UPDATE on idle stream"};
-        }
         const auto increment = WindowUpdateIncrement(frame);
         if (!increment) {
             return FrameFault{increment.error(), "invalid HTTP/2 WINDOW_UPDATE"};
@@ -560,10 +633,16 @@ private:
             if (!conn_send_window_.Adjust(*increment)) {
                 return FrameFault{H2Error::FlowControl, "HTTP/2 connection window overflow"};
             }
-        } else {
-            if (!stream_send_window_.Adjust(*increment)) {
-                return FrameFault{H2Error::FlowControl, "HTTP/2 stream window overflow"};
+            return std::nullopt;
+        }
+        if (frame.stream_id != stream_id_) {
+            if (reusable_session_ && (frame.stream_id & 1u) == 1u && frame.stream_id < stream_id_) {
+                return std::nullopt;
             }
+            return FrameFault{H2Error::Protocol, "HTTP/2 WINDOW_UPDATE on idle stream"};
+        }
+        if (!stream_send_window_.Adjust(*increment)) {
+            return FrameFault{H2Error::FlowControl, "HTTP/2 stream window overflow"};
         }
         return std::nullopt;
     }
@@ -775,7 +854,7 @@ private:
             }
             if (stream_ended) {
                 input_done_ = true;
-                response_decoder_.Clear();
+                if (!reusable_session_) response_decoder_.Clear();
             }
             return std::nullopt;
         }
@@ -795,7 +874,7 @@ private:
             return FrameFault{H2Error::Protocol, validator.trailer_error};
         }
         input_done_ = true;
-        response_decoder_.Clear();
+        if (!reusable_session_) response_decoder_.Clear();
         return std::nullopt;
     }
 
@@ -878,15 +957,18 @@ private:
     bool closed_ = false;
     bool response_headers_received_ = false;
     bool input_done_ = false;
+    bool reusable_session_ = false;
 };
 // Client preface, SETTINGS and the request HEADERS on stream 1.
 template <typename EncodedHeaders>
-net::awaitable<TransportBuildResult> OpenHttp2ClientStream(
+net::awaitable<tl::expected<std::unique_ptr<Http2ClientStream>, common::ErrorCode>>
+OpenHttp2ClientStreamImpl(
     std::unique_ptr<AsyncStream> stream,
     std::optional<uint32_t> configured_initial_window,
     EncodedHeaders headers,
     H2PayloadCodec payload_codec,
     bool end_stream,
+    bool reusable_session,
     std::string_view label,
     std::string_view authority,
     std::string_view path,
@@ -894,9 +976,9 @@ net::awaitable<TransportBuildResult> OpenHttp2ClientStream(
     const uint32_t initial_window = std::min<uint32_t>(
         configured_initial_window.value_or(kDefaultInitialWindow),
         kHttp2MaxQueuedStreamBytes);
-    const uint32_t conn_window = std::min<uint32_t>(
-        configured_initial_window.value_or(H2SendWindow::kDefault),
-        kHttp2MaxQueuedStreamBytes);
+    const uint32_t conn_window = configured_initial_window
+        ? std::min<uint32_t>(*configured_initial_window, kHttp2ConnectionReceiveWindow)
+        : kHttp2ConnectionReceiveWindow;
     {
         const auto header_block = headers.Span();
         if (header_block.size() > 0x00ff'ffffu) {
@@ -954,8 +1036,91 @@ net::awaitable<TransportBuildResult> OpenHttp2ClientStream(
         payload_codec,
         initial_window,
         conn_window,
-        end_stream);
+        end_stream,
+        reusable_session);
 }
+
+template <typename EncodedHeaders>
+net::awaitable<TransportBuildResult> OpenHttp2ClientStream(
+    std::unique_ptr<AsyncStream> stream,
+    std::optional<uint32_t> configured_initial_window,
+    EncodedHeaders headers,
+    H2PayloadCodec payload_codec,
+    bool end_stream,
+    std::string_view label,
+    std::string_view authority,
+    std::string_view path,
+    uint64_t conn_id) {
+    auto opened = co_await OpenHttp2ClientStreamImpl(
+        std::move(stream),
+        configured_initial_window,
+        std::move(headers),
+        payload_codec,
+        end_stream,
+        false,
+        label,
+        authority,
+        path,
+        conn_id);
+    if (!opened) {
+        co_return tl::unexpected(opened.error());
+    }
+    co_return std::unique_ptr<AsyncStream>(std::move(*opened));
+}
+
+class Http2PacketClientImpl final : public Http2PacketClient {
+public:
+    explicit Http2PacketClientImpl(std::unique_ptr<Http2ClientStream> stream) noexcept
+        : stream_(std::move(stream)) {}
+
+    [[nodiscard]] bool CanStartNextStream() const noexcept override {
+        return stream_ && stream_->CanStartNextStream();
+    }
+
+    [[nodiscard]] TcpStream* UnderlyingTcpStream() noexcept override {
+        return stream_ ? stream_->UnderlyingTcpStream() : nullptr;
+    }
+
+    void SetWriteTimeout(std::chrono::seconds timeout) override {
+        if (stream_) stream_->SetWriteTimeout(timeout);
+    }
+
+    [[nodiscard]] bool ConsumeWriteTimeout() noexcept override {
+        return stream_ && stream_->ConsumeWriteTimeout();
+    }
+
+    void Cancel() noexcept override {
+        if (stream_) stream_->Cancel();
+    }
+
+    void Close() override {
+        if (stream_) stream_->Close();
+    }
+
+    void CloseAbortive() override {
+        if (stream_) stream_->CloseAbortive();
+    }
+
+    net::awaitable<Http2PacketSendOutcome> SendNextPacket(
+        HttpClientRequestView req,
+        std::string_view authority,
+        bool tls,
+        std::span<const net::const_buffer> packet_payload) override {
+        if (!stream_ || !co_await stream_->BeginNextStream(req, authority, tls)) {
+            co_return Http2PacketSendOutcome::StaleIdleConnection;
+        }
+        try {
+            co_await stream_->FinishPacketStream(packet_payload);
+        } catch (...) {
+            stream_->CloseAbortive();
+            co_return Http2PacketSendOutcome::Failed;
+        }
+        co_return Http2PacketSendOutcome::Sent;
+    }
+
+private:
+    std::unique_ptr<Http2ClientStream> stream_;
+};
 
 }  // namespace
 
@@ -1000,8 +1165,41 @@ net::awaitable<TransportBuildResult> DoHttp2ClientHandshake(
         end_stream,
         "HTTP/2",
         authority,
-        EffectiveHttpPath(req.path),
+        common::EffectiveHttpPath(req.path),
         conn_id);
+}
+
+net::awaitable<tl::expected<std::unique_ptr<Http2PacketClient>, common::ErrorCode>>
+OpenHttp2PacketClient(
+    std::unique_ptr<AsyncStream> stream,
+    HttpClientRequestView first_req,
+    std::string_view authority,
+    bool tls,
+    std::span<const net::const_buffer> first_payload,
+    uint64_t conn_id) {
+    auto headers = EncodeHttpRequestHeaders(authority, tls, first_req);
+    auto opened = co_await OpenHttp2ClientStreamImpl(
+        std::move(stream),
+        first_req.initial_window_size,
+        std::move(headers),
+        H2PayloadCodec::RawData,
+        false,
+        true,
+        "HTTP/2 packet-up",
+        authority,
+        common::EffectiveHttpPath(first_req.path),
+        conn_id);
+    if (!opened) {
+        co_return tl::unexpected(opened.error());
+    }
+    auto client_stream = std::move(*opened);
+    try {
+        co_await client_stream->FinishPacketStream(first_payload);
+    } catch (...) {
+        client_stream->CloseAbortive();
+        co_return tl::unexpected(common::ErrorCode::SOCKET_WRITE_FAILED);
+    }
+    co_return std::make_unique<Http2PacketClientImpl>(std::move(client_stream));
 }
 
 }  // namespace transport

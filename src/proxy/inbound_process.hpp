@@ -106,19 +106,33 @@ net::awaitable<common::RelayResult> ProcessInbound(
                       !std::is_copy_constructible_v<ProtocolSession>,
                       "inbound session state must stay in the common coroutine frame");
         app::UserOnlineSessionGuard user_session;
+        auto resolve_stream_timeout = [&](common::ErrorCode error) noexcept {
+            if (stream && error != common::ErrorCode::RESOURCE_EXHAUSTED &&
+                ConsumeStreamDeadline(*stream)) {
+                return common::ErrorCode::TIMEOUT;
+            }
+            return error;
+        };
         if constexpr (kInboundAuthMode<ProtocolSession> == InboundAuthMode::AuthenticateInProtocol) {
-            auto authentication = co_await app::BeginInboundAuthentication(
+            auto authentication = app::TryBeginInboundAuthenticationSync(
                 context.admission, context.session);
-            if (!authentication)
-                co_return app::RejectInbound(stats, stream.get(), authentication.error());
+            if (!authentication) {
+                authentication.emplace(co_await app::BeginInboundAuthentication(
+                    context.admission, context.session));
+            }
+            if (!*authentication)
+                co_return app::RejectInbound(stats, stream.get(), resolve_stream_timeout(authentication->error()));
             auto authenticated = co_await protocol.Authenticate(
-                *stream, std::move(*authentication), context);
+                *stream, std::move(**authentication), context);
             if (!authenticated)
-                co_return app::RejectInbound(stats, stream.get(), authenticated.error());
-            auto admitted = co_await std::move(*authenticated).Admit();
-            if (!admitted)
-                co_return app::RejectInbound(stats, stream.get(), admitted.error());
-            user_session = std::move(*admitted);
+                co_return app::RejectInbound(stats, stream.get(), resolve_stream_timeout(authenticated.error()));
+            auto admitted = authenticated->TryAdmitSync();
+            if (!admitted) {
+                admitted.emplace(co_await std::move(*authenticated).Admit());
+            }
+            if (!*admitted)
+                co_return app::RejectInbound(stats, stream.get(), resolve_stream_timeout(admitted->error()));
+            user_session = std::move(**admitted);
         }
         using Preparation = InboundPreparation<decltype(protocol.Prepare(stream, context))>;
         using Prepared = typename Preparation::Result;
@@ -131,7 +145,7 @@ net::awaitable<common::RelayResult> ProcessInbound(
             prepared.emplace(protocol.Prepare(stream, context));
         }
         if (!*prepared)
-            co_return app::RejectInbound(stats, stream.get(), prepared->error());
+            co_return app::RejectInbound(stats, stream.get(), resolve_stream_timeout(prepared->error()));
         auto& plan = **prepared;
         if (std::holds_alternative<InboundPeerClosed>(plan)) {
             co_return common::RelayResult{};
@@ -146,7 +160,7 @@ net::awaitable<common::RelayResult> ProcessInbound(
     } catch (...) {
         co_return app::RejectInbound(
             stats, stream.get(),
-            ClassifyInboundHandshakeException(std::current_exception()));
+            ClassifyInboundHandshakeException(std::current_exception(), stream.get()));
     }
 }
 

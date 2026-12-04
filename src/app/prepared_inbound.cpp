@@ -105,15 +105,27 @@ net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
             views.push_back(UserStore::PrepareWorkerView(users));
         }
     }
+    if (!candidate.inbound) {
+        auto executor = co_await net::this_coro::executor;
+        auto results = co_await PostToEachWorker(
+            std::move(executor), workers, stopping,
+            [&](Worker& worker, size_t i) {
+                auto view = users ? std::move(views[i]) : UserStore::WorkerView{};
+                return worker.PostTask(
+                    worker.AsyncPreparePublication(publication, candidate, std::move(view)));
+            });
+        for (const auto& result : results) {
+            if (result.failure != InboundInstallFailure::None) co_return result;
+        }
+        co_return PublicationPreparation{};
+    }
     PublicationPreparation prepared;
     for (size_t i = 0; i < workers.size(); ++i) {
         ThrowIfStopping(stopping);
         auto& worker = *workers[i];
         auto view = users ? std::move(views[i]) : UserStore::WorkerView{};
-        const auto result = co_await worker.PostCall(
-            [&worker, &publication, &candidate, view = std::move(view)]() mutable {
-                return worker.PreparePublication(publication, candidate, std::move(view));
-            });
+        const auto result = co_await worker.PostTask(
+            worker.AsyncPreparePublication(publication, candidate, std::move(view)));
         if (result.failure != InboundInstallFailure::None) co_return result;
         if (i != 0 && result.quic_families != prepared.quic_families) {
             co_return PublicationPreparation{InboundInstallFailure::UdpListen};

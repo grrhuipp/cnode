@@ -3,6 +3,7 @@
 #include "common/asio_types.hpp"
 #include "common/error.hpp"
 #include "transport/async_stream.hpp"
+#include "transport/buffered_stream_reader.hpp"
 #include "transport/link.hpp"
 
 #include <tl/expected.hpp>
@@ -103,6 +104,33 @@ enum class HandshakeProgress : uint8_t {
         }
         started = true;
         out = out.subspan(n);
+    }
+    co_return tl::expected<void, common::ErrorCode>{};
+}
+
+[[nodiscard]] inline net::awaitable<tl::expected<void, common::ErrorCode>>
+ReadBufferedHandshakeExact(
+    transport::BufferedStreamReader& reader,
+    transport::AsyncStream& stream,
+    std::span<uint8_t> out,
+    HandshakeProgress progress) {
+    size_t step_read = 0;
+    if (reader.ReadBuffered(out.data(), out.size(), step_read)) {
+        co_return tl::expected<void, common::ErrorCode>{};
+    }
+    const bool previously_started = progress == HandshakeProgress::Started;
+    bool read_ok = false;
+    try {
+        read_ok = co_await reader.ReadExact(out.data(), out.size(), &step_read);
+    } catch (const IoSystemError& error) {
+        co_return tl::unexpected(
+            ClassifyExactReadException(stream, error, previously_started || step_read != 0));
+    } catch (const std::bad_alloc&) {
+        co_return tl::unexpected(common::ErrorCode::RESOURCE_EXHAUSTED);
+    }
+    if (!read_ok) {
+        co_return tl::unexpected(
+            ClassifyExactReadEof(stream, previously_started || step_read != 0));
     }
     co_return tl::expected<void, common::ErrorCode>{};
 }

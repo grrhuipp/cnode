@@ -2,6 +2,7 @@
 #include "transport/tls_stream.hpp"
 #include "transport/stream_settings.hpp"
 #include "transport/transport_security.hpp"
+#include "common/awaitable_task_group.hpp"
 #include "common/domain_name.hpp"
 #include "common/ip_address.hpp"
 #include "infra/log.hpp"
@@ -17,8 +18,6 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <asio/as_tuple.hpp>
-#include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
 #include <asio/posix/stream_descriptor.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
@@ -426,7 +425,7 @@ struct AutoSignRenewalHost::State : std::enable_shared_from_this<AutoSignRenewal
         : io(io_context)
         , timer_fd(io_context)
         , wake_timer(io_context, net::steady_timer::time_point::max())
-        , stopped(io_context, 1) {
+        , tasks(io_context.get_executor()) {
         const int descriptor = ::timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
         if (descriptor < 0) {
             throw std::system_error(errno, std::generic_category(), "auto-sign timer descriptor");
@@ -464,7 +463,7 @@ struct AutoSignRenewalHost::State : std::enable_shared_from_this<AutoSignRenewal
     net::io_context& io;
     net::posix::stream_descriptor timer_fd;
     net::steady_timer wake_timer;
-    common::SignalChannel stopped;
+    common::ResidentTaskGroup tasks;
     std::atomic<bool> stop_requested{false};
     bool started = false;
     bool joined = false;
@@ -663,23 +662,23 @@ void AutoSignRenewalHost::Start() {
         AutoSignRenewalRegistry::Instance().DetachHost(state.get());
         IoErrorCode ignored;
         state->timer_fd.close(ignored);
-        (void)state->stopped.try_send(IoErrorCode{});
     };
 
-    net::co_spawn(state_->io, loop(state_), net::detached);
+    state_->tasks.Spawn(loop(state_));
 }
 
 void AutoSignRenewalHost::RequestStop() noexcept {
     if (!state_) return;
     AutoSignRenewalRegistry::Instance().DetachHost(state_.get());
     state_->RequestStop();
+    state_->tasks.Cancel();
 }
 
 net::awaitable<void> AutoSignRenewalHost::AsyncJoin() {
     co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
     if (!state_ || !state_->started || state_->joined) co_return;
     RequestStop();
-    co_await state_->stopped.async_receive(net::use_awaitable);
+    co_await state_->tasks.AsyncJoin();
     state_->joined = true;
 }
 

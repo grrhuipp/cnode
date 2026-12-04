@@ -111,9 +111,16 @@ struct Http1Request {
     Http1RequestLine line;
     // Host 字段值，已去除首尾空白。
     std::string_view host;
+    std::string_view ws_key;
+    std::string_view ws_version;
     // No framing fields means a valid empty request; requests are never
     // close-delimited. Explicit Content-Length: 0 is distinct from absence.
     std::optional<Http1ReadFraming> body_framing;
+    bool keep_alive = false;
+    bool expect_100_continue = false;
+    bool has_websocket_upgrade = false;
+    bool duplicate_ws_key = false;
+    bool duplicate_ws_version = false;
 
     [[nodiscard]] bool MayHaveBody() const noexcept {
         if (!body_framing) return false;
@@ -179,7 +186,7 @@ ExecuteHttp1UpgradeClientHandshake(
     uint64_t conn_id,
     std::string_view host,
     std::string_view path,
-    const HttpHeaders* headers = nullptr,
+    const common::HttpHeaders* headers = nullptr,
     std::string_view ws_key = {});
 
 // Writes all of `bytes`. False when the write fails; the caller maps it to
@@ -192,6 +199,8 @@ struct Http1ResponseHead {
     int status = 0;
     Http1ReadFraming framing = Http1BodyUntilClose{};
     size_t header_bytes = 0; // Includes all interim heads and the final head.
+    bool keep_alive = false;
+    bool has_websocket_upgrade = false;
 };
 
 // Reads the final response, consuming bounded interim heads. The caller owns

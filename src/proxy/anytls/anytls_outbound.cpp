@@ -199,6 +199,7 @@ struct AnyTlsOutboundHandler::ClientSession {
     std::weak_ptr<LogicalStream> active_stream;
     size_t active_streams = 0;
     bool closed = false;
+    bool awaiting_heartbeat = false;
     // First terminal cause. The physical loop can fail inline while Adopt
     // starts it, before the request registers its logical stream; requests
     // that then find the session closed report this cause, not a generic close.
@@ -421,6 +422,16 @@ struct AnyTlsOutboundHandler::ClientSession {
                 co_return tl::expected<void, common::ErrorCode>{};
         }
 
+        struct ControlWriteDeadline {
+            transport::AsyncStream& target;
+            explicit ControlWriteDeadline(transport::AsyncStream& s) noexcept : target(s) {
+                try { target.SetWriteTimeout(std::chrono::seconds(common::kWriteTimeout)); } catch (...) {}
+            }
+            ~ControlWriteDeadline() {
+                try { target.SetWriteTimeout(std::chrono::seconds::zero()); } catch (...) {}
+            }
+        } control_deadline{*stream};
+
         try {
             auto ok = co_await WriteFrame(*stream, cmd, sid, payload);
             if (!ok) {
@@ -463,6 +474,7 @@ struct AnyTlsOutboundHandler::ClientSession {
                 co_return;
             }
 
+            awaiting_heartbeat = false;
             if (header->sid == 0) {
                 switch (header->cmd) {
                     case kCmdWaste:
@@ -618,9 +630,9 @@ class AnyTlsOutboundHandler::SessionPool final
     , public transport::TimeoutEvent {
     using Clock = std::chrono::steady_clock;
 
-    struct Entry {
+    struct IdleEntry {
         std::shared_ptr<ClientSession> session;
-        std::optional<Clock::time_point> idle_since;
+        Clock::time_point idle_since;
     };
 
     static void Close(const std::shared_ptr<ClientSession>& session,
@@ -692,17 +704,30 @@ public:
     [[nodiscard]] Lease AcquireIf(Accept&& accept) {
         CheckActive();
         Prune();
-        for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-            if (it->idle_since && accept(*it->session)) {
-                it->idle_since.reset();
-                return Lease(this->shared_from_this(), it->session);
+        for (size_t i = idle_.size(); i-- > 0;) {
+            if (accept(*idle_[i].session)) {
+                auto session = std::move(idle_[i].session);
+                for (size_t j = i; j + 1 < idle_.size(); ++j) {
+                    idle_[j] = std::move(idle_[j + 1]);
+                }
+                idle_.pop_back();
+                busy_.push_back(session);
+                return Lease(this->shared_from_this(), std::move(session));
             }
         }
         return {};
     }
 
     [[nodiscard]] Lease Acquire() {
-        return AcquireIf([](const ClientSession&) { return true; });
+        CheckActive();
+        Prune();
+        if (!idle_.empty()) {
+            auto session = std::move(idle_.back().session);
+            idle_.pop_back();
+            busy_.push_back(session);
+            return Lease(this->shared_from_this(), std::move(session));
+        }
+        return {};
     }
 
     [[nodiscard]] Lease Adopt(std::shared_ptr<ClientSession> session) {
@@ -711,7 +736,7 @@ public:
             if (!session) {
                 throw std::invalid_argument("cannot adopt a closed AnyTLS session");
             }
-            entries_.push_back({session, std::nullopt});
+            busy_.push_back(session);
             if (!Valid()) Schedule();
             Start(session);
             return Lease(this->shared_from_this(), std::move(session));
@@ -730,9 +755,16 @@ public:
     void Retire() noexcept {
         retired_ = true;
         Cancel();
-        std::vector<Entry> closing;
-        closing.swap(entries_);
-        for (const auto& entry : closing) Close(entry.session);
+        std::vector<std::shared_ptr<ClientSession>> closing_busy;
+        closing_busy.swap(busy_);
+        common::RingDeque<IdleEntry> closing_idle;
+        closing_idle.swap(idle_);
+        for (const auto& session : closing_busy) Close(session);
+        while (!closing_idle.empty()) {
+            const auto session = std::move(closing_idle.front().session);
+            closing_idle.pop_front();
+            Close(session);
+        }
     }
 
 private:
@@ -742,10 +774,23 @@ private:
     }
 
     void Remove(const std::shared_ptr<ClientSession>& session) noexcept {
-        // Keep an owner while erasing the index, before cancellation can
-        // notify logical requests or finish the physical operation.
         const auto closing = session;
-        std::erase_if(entries_, [&](const auto& entry) { return entry.session == session; });
+        for (size_t i = 0; i < busy_.size(); ++i) {
+            if (busy_[i] == session) {
+                busy_[i] = std::move(busy_.back());
+                busy_.pop_back();
+                break;
+            }
+        }
+        for (size_t i = 0; i < idle_.size(); ++i) {
+            if (idle_[i].session == session) {
+                for (size_t j = i; j + 1 < idle_.size(); ++j) {
+                    idle_[j] = std::move(idle_[j + 1]);
+                }
+                idle_.pop_back();
+                break;
+            }
+        }
         StopIfEmpty();
         Close(closing);
     }
@@ -788,45 +833,81 @@ private:
     }
 
     void Release(const std::shared_ptr<ClientSession>& session) noexcept {
-        auto it = std::find_if(entries_.begin(), entries_.end(),
-            [&](const auto& entry) { return entry.session == session; });
-        if (retired_ || it == entries_.end()) {
+        bool was_busy = false;
+        for (size_t i = 0; i < busy_.size(); ++i) {
+            if (busy_[i] == session) {
+                busy_[i] = std::move(busy_.back());
+                busy_.pop_back();
+                was_busy = true;
+                break;
+            }
+        }
+        if (retired_ || !was_busy || !session || session->closed) {
             Remove(session);
             return;
         }
-        it->idle_since = Clock::now();
-        // Keep most recently returned idle sessions at the back, without
-        // allocating a second list or changing the ownership count.
-        std::rotate(it, it + 1, entries_.end());
+        try {
+            idle_.push_back({session, Clock::now()});
+        } catch (...) {
+            StopIfEmpty();
+            Close(session);
+        }
     }
 
-    void Prune() noexcept {
+    static net::awaitable<void> ProbeIdleSession(std::shared_ptr<ClientSession> session) {
+        try {
+            (void)co_await session->WriteFrameSerialized(kCmdHeartRequest, 0, {});
+        } catch (...) {}
+    }
+
+    void Prune(bool probe_retained = false) noexcept {
         const auto now = Clock::now();
-        size_t retained_idle = 0;
-        for (size_t i = entries_.size(); i-- > 0;) {
-            const auto& entry = entries_[i];
-            bool remove = false;
-            if (entry.idle_since) {
-                if (retained_idle >= minimum_idle_ &&
-                    now - *entry.idle_since >= idle_timeout_) {
-                    remove = true;
-                } else {
-                    ++retained_idle;
+        while (idle_.size() > minimum_idle_ &&
+               now - idle_.front().idle_since >= idle_timeout_) {
+            const auto closing = std::move(idle_.front().session);
+            idle_.pop_front();
+            Close(closing);
+        }
+        if (probe_retained && minimum_idle_ > 0) {
+            for (size_t i = idle_.size(); i-- > 0;) {
+                auto& entry = idle_[i];
+                if (!entry.session || entry.session->closed) {
+                    const auto closing = std::move(entry.session);
+                    for (size_t j = i; j + 1 < idle_.size(); ++j) {
+                        idle_[j] = std::move(idle_[j + 1]);
+                    }
+                    idle_.pop_back();
+                    Close(closing);
+                    continue;
                 }
-            }
-            if (remove) {
-                const auto closing = entry.session;
-                entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
-                Close(closing);
+                if (entry.session->session_version == SessionVersion::V2 &&
+                    now - entry.idle_since >= idle_timeout_) {
+                    if (entry.session->awaiting_heartbeat) {
+                        const auto closing = std::move(entry.session);
+                        for (size_t j = i; j + 1 < idle_.size(); ++j) {
+                            idle_[j] = std::move(idle_[j + 1]);
+                        }
+                        idle_.pop_back();
+                        Close(closing, common::ErrorCode::TIMEOUT);
+                    } else {
+                        entry.session->awaiting_heartbeat = true;
+                        try {
+                            tasks_.Spawn(ProbeIdleSession(entry.session));
+                        } catch (...) {
+                            entry.session->awaiting_heartbeat = false;
+                        }
+                    }
+                }
             }
         }
         StopIfEmpty();
     }
 
     void StopIfEmpty() noexcept {
-        if (!entries_.empty()) return;
+        if (!busy_.empty() || !idle_.empty()) return;
         Cancel();
-        std::vector<Entry>{}.swap(entries_);
+        std::vector<std::shared_ptr<ClientSession>>{}.swap(busy_);
+        idle_.clear();
     }
 
     void Schedule() {
@@ -840,8 +921,8 @@ private:
         const auto self = this->shared_from_this();
         if (retired_) return;
         try {
-            Prune();
-            if (!entries_.empty()) Schedule();
+            Prune(true);
+            if (!busy_.empty() || !idle_.empty()) Schedule();
         } catch (...) {
             failure_ = std::current_exception();
             Retire();
@@ -856,7 +937,8 @@ private:
     const Clock::duration idle_timeout_;
     const size_t minimum_idle_;
     const std::string tag_;
-    std::vector<Entry> entries_;
+    std::vector<std::shared_ptr<ClientSession>> busy_;
+    common::RingDeque<IdleEntry> idle_;
     std::shared_ptr<const AnyTlsPaddingScheme> padding_;
     bool retired_ = false;
     std::exception_ptr failure_;

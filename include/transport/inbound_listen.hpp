@@ -67,5 +67,35 @@ private:
     uint8_t candidate_count_ = 2;
 };
 
+// Shared TCP/UDP endpoint reservation contract across static-static,
+// static-panel, and panel-panel (including retiring) listener validation.
+struct EndpointClaim {
+    uint16_t port = 0;
+    InboundListen listen;
+    bool uses_tcp = false;
+    bool uses_udp = false;
+
+    [[nodiscard]] static EndpointClaim ForProtocol(
+        uint16_t port, const InboundListen& listen, std::string_view protocol) noexcept {
+        const bool is_hysteria =
+            common::EqualsAsciiCI(protocol, common::kHysteria) ||
+            common::EqualsAsciiCI(protocol, common::kHysteria2);
+        const bool is_shadowsocks =
+            common::EqualsAsciiCI(protocol, common::kShadowsocks);
+        return EndpointClaim{
+            .port = port,
+            .listen = listen,
+            .uses_tcp = !is_hysteria,
+            .uses_udp = is_hysteria || is_shadowsocks,
+        };
+    }
+
+    [[nodiscard]] bool ConflictsWith(const EndpointClaim& other) const noexcept {
+        return port == other.port &&
+            ((uses_tcp && other.uses_tcp) || (uses_udp && other.uses_udp)) &&
+            listen.Overlaps(other.listen);
+    }
+};
+
 }  // namespace transport
 

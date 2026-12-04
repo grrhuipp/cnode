@@ -429,35 +429,44 @@ InboundHandler::AdmitHysteriaCarrier(
             environment_.stats.OnError();
         }
     };
-    auto authentication = co_await BeginInboundAuthentication(environment_, *session_ctx);
+    auto authentication = TryBeginInboundAuthenticationSync(environment_, *session_ctx);
     if (!authentication) {
-        count_error(authentication.error());
+        authentication.emplace(co_await BeginInboundAuthentication(environment_, *session_ctx));
+    }
+    if (!*authentication) {
+        count_error(authentication->error());
         co_return make_rejected(PreAuthenticatedCarrierStatus::Limited);
     }
-    const auto credential_check = co_await authentication->VerifyCredential(
-        {UserProtocol::Hysteria, credential_hash});
-    if (credential_check != common::ErrorCode::OK) {
-        count_error(credential_check);
+    const app::KeyedInboundCredential keyed{UserProtocol::Hysteria, credential_hash};
+    auto credential_check = (*authentication)->TryVerifyCredentialSync(keyed);
+    if (!credential_check) {
+        credential_check.emplace(co_await (*authentication)->VerifyCredential(keyed));
+    }
+    if (*credential_check != common::ErrorCode::OK) {
+        count_error(*credential_check);
         co_return make_rejected(PreAuthenticatedCarrierStatus::Limited);
     }
-    auto user = UserStore::FindHysteriaUser(receiver_.inbound_tag, credential_hash);
+    const auto* user = UserStore::FindHysteriaUserBorrowed(receiver_.inbound_tag, credential_hash);
     const auto profile = user ? std::optional<common::UserProfile>(user->profile) : std::nullopt;
-    user.reset();
     if (!profile) {
-        const auto error = co_await authentication->RejectCredential("no matching credential");
+        const auto error = co_await (*authentication)->RejectCredential("no matching credential");
         count_error(error);
         co_return make_rejected(
             error == common::ErrorCode::PROTOCOL_AUTH_FAILED
                 ? PreAuthenticatedCarrierStatus::AuthFailed
                 : PreAuthenticatedCarrierStatus::Limited);
     }
-    auto session = co_await std::move(*authentication).Bind(*profile, std::nullopt).Admit();
+    auto bound = std::move(**authentication).Bind(*profile, std::nullopt);
+    auto session = bound.TryAdmitSync();
     if (!session) {
-        count_error(session.error());
+        session.emplace(co_await std::move(bound).Admit());
+    }
+    if (!*session) {
+        count_error(session->error());
         auto status = PreAuthenticatedCarrierStatus::Limited;
-        if (session.error() == common::ErrorCode::PROTOCOL_AUTH_FAILED) {
+        if (session->error() == common::ErrorCode::PROTOCOL_AUTH_FAILED) {
             status = PreAuthenticatedCarrierStatus::AuthFailed;
-        } else if (session.error() == common::ErrorCode::PERMISSION_DENIED) {
+        } else if (session->error() == common::ErrorCode::PERMISSION_DENIED) {
             status = PreAuthenticatedCarrierStatus::DeviceLimited;
         }
         co_return make_rejected(status);
@@ -467,7 +476,7 @@ InboundHandler::AdmitHysteriaCarrier(
         io_context, dispatcher, environment_.stats, request_load, timeouts, session_ctx);
     co_return PreAuthenticatedCarrierResult{
         .status = PreAuthenticatedCarrierStatus::Admitted,
-        .online_session = std::move(*session),
+        .online_session = std::move(**session),
         .stream_sink = std::move(sink),
     };
 }
@@ -486,12 +495,15 @@ net::awaitable<void> InboundHandler::DispatchNativeAssociation(
     ConnectionStatsScope connection_stats(admission.stats);
     std::optional<NativeAssociationAdmission> admitted;
     try {
-        auto authentication = co_await BeginInboundAuthentication(admission, ctx);
+        auto authentication = TryBeginInboundAuthenticationSync(admission, ctx);
         if (!authentication) {
+            authentication.emplace(co_await BeginInboundAuthentication(admission, ctx));
+        }
+        if (!*authentication) {
             admission.stats.OnError();
             co_return;
         }
-        auto bound = std::move(*authentication).Bind(profile, std::nullopt);
+        auto bound = std::move(**authentication).Bind(profile, std::nullopt);
         profile = {};
         admitted = co_await NativeAssociationAdmission::Admit(admission, ctx, std::move(bound));
         if (!admitted || !association_link.Valid() ||
