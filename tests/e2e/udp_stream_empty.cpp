@@ -68,10 +68,12 @@ TEST_P(StreamUdpEmpty, PreservesEmptyFirstPacketRepliesAndAssociationLifetime) {
 
     // Both hops are real proxy processes: the controlled peer is native UDP,
     // and its asymmetric replies are not a substitute proxy implementation.
-    const Json config = {{"timeouts", {{"handshake", 5}, {"connIdle", 30},
+    Json config = {{"timeouts", {{"handshake", 5}, {"connIdle", 30},
         {"write", 5}, {"uplinkOnly", 1}, {"downlinkOnly", 1}}}};
     tls::Config(back_root.Path(), Json::array({back_inbound}),
                 Json::array({tls::Direct()}), config);
+    // Only the second hop should decide whether its UDP carrier blocks QUIC.
+    config["blockQuic"] = "off";
     tls::Config(front_root.Path(), Json::array({tls::Inbound(front_port.port)}),
                 Json::array({front_outbound}), config);
     auto back = tls::Start(back_root.Path());
@@ -97,6 +99,10 @@ TEST_P(StreamUdpEmpty, PreservesEmptyFirstPacketRepliesAndAssociationLifetime) {
         EXPECT_TRUE(front->Running());
         EXPECT_TRUE(back->Running());
     }
+    const auto initials = QuicInitials();
+    client.Send(initials.front());
+    const auto size = ReadBigEndian(client.socket->ReadExact(2, 3s));
+    RequireQuicRefusal(initials.front(), client.socket->ReadExact(size, 3s));
     EXPECT_FALSE(Readable(destination.Fd(), 100ms));
     EXPECT_FALSE(Readable(client.socket->Fd(), 100ms));
     client.Finish();

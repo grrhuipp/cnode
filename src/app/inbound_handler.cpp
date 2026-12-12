@@ -513,7 +513,7 @@ net::awaitable<void> InboundHandler::DispatchNativeAssociation(
         }
         // Every native datagram names its destination.
         routing::DispatchRequest dispatch{association_link};
-        dispatch.udp_carrier = routing::UdpCarrier::Association;
+        dispatch.udp_carrier = routing::UdpCarrier::DatagramAssociation;
         const common::RelayResult result = co_await DispatchAuthenticatedInbound(
             dispatcher, io_context, policy, std::move(dispatch),
             ctx, admission.stats, timeouts);
@@ -618,7 +618,7 @@ net::awaitable<void> InboundHandler::ProcessLogicalMessageChannel(
 
     try {
         routing::DispatchRequest request{channel->AsLink()};
-        request.udp_carrier = routing::UdpCarrier::Association;
+        request.udp_carrier = routing::UdpCarrier::DatagramAssociation;
         (void)co_await DispatchAdmittedSubstream(
             environment_, dispatcher, io_context, receiver_.dispatch_policy,
             std::move(request), ctx, stats, timeouts);

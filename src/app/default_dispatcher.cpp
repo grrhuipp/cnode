@@ -331,7 +331,7 @@ DefaultDispatcher::DefaultDispatcher(
     app::SessionTrackingState& session_tracking,
     app::DNSWorker& dns_service,
     app::RequestLoadState& request_load,
-    bool block_quic) noexcept
+    common::QuicBlockMode block_quic) noexcept
     : router_(router)
     , outbound_handlers_(outbound_handlers)
     , request_policy_(request_policy)

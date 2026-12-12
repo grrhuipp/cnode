@@ -203,7 +203,7 @@ geosite.dat
 | `log.logDir`、`log.access`、`log.error` | 日志目录与基础文件名；显式空字符串报错；access 与 error 不能指向同一文件 |
 | `log.rotateDaily`、`log.gzip`、`log.maxDays` | 默认均开启按日轮转与 gzip 压缩；`maxDays` 默认 15 天 |
 | `workers` | 数据 Worker 数，`0` 为自动 |
-| `blockQuic` | 布尔值，默认 `true`。所有入站逐包拦截代理内的 QUIC Initial，不依赖目标端口、`sniffing` 或 SNI。旧配置省略该字段也会屏蔽，需放行时显式设置为 `false` |
+| `blockQuic` | 默认 `"auto"`，按入站承载决定是否拦截代理内的 QUIC Initial。`"on"` 或 `true` 全部拦截，`"off"` 或 `false` 全部放行 |
 | `dns.servers` | 见下文；省略使用系统 DNS，显式空数组报错 |
 | `dns.timeout` | 秒，默认 5 |
 | `dns.cacheSize` | 默认 10240，`0` 禁用缓存 |
@@ -217,7 +217,9 @@ geosite.dat
 | `timeouts.uplinkOnly`、`timeouts.downlinkOnly` | 单方向结束后另一方向的剩余时间，秒，默认 5 / 5 |
 | `panels` | 面板对象数组，见下文 |
 
-`blockQuic` 只阻止新握手，不封整个 UDP/443，也不影响节点自身的 Hysteria 连接。命中后不向目标转发：数据报小于 1200 字节时静默丢弃，否则 QUIC v1/v2 返回 `CONNECTION_REFUSED`，Draft-29 返回版本协商。客户端是否改用 TCP 取决于客户端实现。
+`blockQuic: "auto"` 放行 Shadowsocks 原生 UDP 和 Hysteria v1/v2 数据报，拦截由字节流承载的 UDP 中的 QUIC Initial（包括 VLESS、VMess、Trojan、Mux、XUDP 和 Shadowsocks / AnyTLS 的 UoT）。只看入站承载，不看出站、目标端口、`sniffing` 或 SNI。已有配置显式写了 `true` 时，改为 `"auto"` 或删除该字段才会启用自动模式。
+
+拦截只阻止新握手，不封整个 UDP/443，也不影响节点自身的 Hysteria 连接。命中后不向目标转发：数据报小于 1200 字节时静默丢弃，否则 QUIC v1/v2 返回 `CONNECTION_REFUSED`，Draft-29 返回版本协商。客户端是否改用 TCP 取决于客户端实现。
 
 `dns.servers` 每项为裸 IPv4/IPv6（默认端口 53）或带端口的 `127.0.0.1:5353`、`[::1]:5353`，只接受 IP。省略时启动加载一次 `/etc/resolv.conf` 的前 3 个 `nameserver`（端口 53），无可用项时使用 `127.0.0.1:53`，文件存在但读取失败则启动报错；运行期修改需重启生效。每次解析向上游并发发出一个 A 与一个 AAAA 查询，同一问题不重复在途（RFC 5452 §5）。查询走 UDP 并以 EDNS0 声明 1232 字节载荷，每次查询使用独立 socket 与内核随机分配的源端口（RFC 5452 §9.2），只接受该上游地址发回、ID 与问题段一致的应答；上游以 FORMERR/NOTIMP 表示不支持 EDNS 时不带 EDNS 重问一次，应答被截断（TC）或超过声明载荷时改用 TCP 向同一上游、同一端口重查，因此上游的 TCP 端口也需可达。每个上游上的一次查询（含上述重试）共用一个 `dns.timeout` 期限。应答只采信从查询名出发、沿 CNAME 链可达的记录，链外记录忽略，CNAME 成环或超过 11 跳按上游失败处理；地址 TTL 取链上记录的最小值。DNS 缓存只保存成功地址与无记录结果，临时失败不缓存；无记录结果按 RFC 2308 取权威段 SOA 的 min(SOA TTL, MINIMUM)，没有对应区的 SOA 时不缓存。零 TTL 结果不受 `minTTL` 延长。上游查询最终失败时以 `warning` 记录一次，负缓存命中按事件汇总，不逐连接刷告警。
 

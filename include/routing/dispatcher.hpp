@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/asio_types.hpp"
+#include "common/defaults.hpp"
 #include "common/relay_result.hpp"
 #include "common/domain_name.hpp"
 #include "common/multi_buffer.hpp"
@@ -117,7 +118,13 @@ using OutboundSelectionPolicy = std::variant<ForceOutbound, RouteWithFallback>;
 
 // 入站只描述承载。Mux、XUDP、VLESS packet-addr 虽逐包寻址，仍是一条
 // Xray link；不能据地址格式推断失败范围或是否必须拆流。
-enum class UdpCarrier : uint8_t { FixedTargetLink, PerPacketLink, Association };
+// 逐包寻址的关联既可能承载于可靠字节流，也可能直接使用数据报。
+enum class UdpCarrier : uint8_t {
+    FixedTargetLink,
+    PerPacketLink,
+    StreamAssociation,
+    DatagramAssociation,
+};
 enum class UdpAddressing : uint8_t { FixedTarget, PerPacket };
 enum class UdpFlowMode : uint8_t { Direct, TargetAndQuicCid };
 enum class UdpFailurePolicy : uint8_t { EndOnLastFailure, IsolateFlow };
@@ -149,8 +156,12 @@ public:
     }
     const OutboundSelectionPolicy& Outbound() const&& = delete;
 
-    [[nodiscard]] UdpDispatchPlan PlanUdp(UdpCarrier carrier, bool block_quic) const noexcept {
-        if (carrier == UdpCarrier::Association) {
+    [[nodiscard]] UdpDispatchPlan PlanUdp(
+        UdpCarrier carrier, common::QuicBlockMode mode) const noexcept {
+        const bool datagram = carrier == UdpCarrier::DatagramAssociation;
+        const bool block_quic = mode == common::QuicBlockMode::On ||
+            (mode == common::QuicBlockMode::Auto && !datagram);
+        if (datagram || carrier == UdpCarrier::StreamAssociation) {
             return {UdpAddressing::PerPacket, UdpFlowMode::TargetAndQuicCid,
                     UdpFailurePolicy::IsolateFlow, block_quic};
         }
@@ -205,7 +216,7 @@ private:
 
 public:
     common::InitialPayload first_payload;
-    UdpCarrier udp_carrier = UdpCarrier::Association;
+    UdpCarrier udp_carrier = UdpCarrier::StreamAssociation;
 };
 
 // ============================================================================

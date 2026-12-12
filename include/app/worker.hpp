@@ -43,7 +43,7 @@ struct WorkerRuntimeConfig {
     uint32_t workers = 0;
     uint32_t pressure_threshold = 1;
     uint32_t pressure_idle_timeout = 0;
-    bool block_quic = common::kDefaultBlockQuic;
+    common::QuicBlockMode block_quic = common::kDefaultBlockQuic;
 };
 
 // ============================================================================

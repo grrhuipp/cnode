@@ -301,4 +301,14 @@ inline std::array<std::string, 2> QuicInitials() {
     }
     return packets;
 }
+
+// QuicInitials uses two eight-byte CIDs. The refusal reverses them.
+inline void RequireQuicRefusal(std::string_view initial, std::string_view reply) {
+    Require(reply.size() >= 23 && reply.size() < 1200 &&
+            (static_cast<uint8_t>(reply.front()) & 0xf0) == 0xc0 &&
+            reply.substr(1, 4) == initial.substr(1, 4) &&
+            reply.substr(5, 9) == initial.substr(14, 9) &&
+            reply.substr(14, 9) == initial.substr(5, 9),
+            "expected QUIC v1 refusal for the client's Initial");
+}
 } // namespace cnode::e2e::udp

@@ -411,7 +411,10 @@ bool HysteriaConnection::Initialize(const ngtcp2_pkt_hd& header) {
     parameters.initial_max_streams_uni = 16;
     parameters.max_idle_timeout =
         static_cast<ngtcp2_duration>(host_->IdleTimeout().count()) * NGTCP2_SECONDS;
-    parameters.max_datagram_frame_size = 65535;
+    // RFC 9221 §3/§5：V1 客户端仅按对端通告值分片；放不进路径 MTU
+    // 的帧会卡住 quic-go 的发送队列。V2 可按路径分片，沿用推荐值。
+    parameters.max_datagram_frame_size = host_->Settings().version == HysteriaVersion::V1
+        ? kHysteriaUdpFrameBudget : 65535;
     parameters.active_connection_id_limit = 4;
     parameters.original_dcid_present = 1;
     parameters.original_dcid = header.dcid;

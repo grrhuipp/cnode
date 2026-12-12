@@ -110,7 +110,7 @@ struct TrojanSession {
             // Every Trojan UDP packet names its destination.
             routing::DispatchRequest request{
                 std::move(stream), transport::Link{&*udp_endpoint, &*udp_endpoint}};
-            request.udp_carrier = routing::UdpCarrier::Association;
+            request.udp_carrier = routing::UdpCarrier::StreamAssociation;
             return request;
         }
         return routing::DispatchRequest{

@@ -8,7 +8,8 @@ namespace common {
 constexpr uint32_t kMaxWorkers = 1024;
 constexpr uint32_t kWorkerMailboxCapacity = 256;
 
-constexpr bool kDefaultBlockQuic = true;
+enum class QuicBlockMode : uint8_t { Auto, On, Off };
+constexpr auto kDefaultBlockQuic = QuicBlockMode::Auto;
 
 // 资源限制
 constexpr uint32_t kMaxConnections = 0;            // 最大并发连接数（0=不限制）

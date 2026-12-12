@@ -46,7 +46,9 @@ std::string ReadUdpReply(Peer& peer, uint32_t expected_session, std::string_view
     return result;
 }
 
-TEST(QuicUdp, DefaultBlockQuicRefusesInnerInitialAndKeepsHysteriaSessionUsable) {
+class HysteriaQuicBlocking : public testing::TestWithParam<std::string> {};
+
+TEST_P(HysteriaQuicBlocking, ReassembledInitialFollowsPolicyAndKeepsSessionUsable) {
     TempDir root;
     auto target = Socket::BindUdp();
     auto relay = Socket::BindUdp();
@@ -54,6 +56,9 @@ TEST(QuicUdp, DefaultBlockQuicRefusesInnerInitialAndKeepsHysteriaSessionUsable) 
     const auto port = reservation.Port();
     Configure(root.Path(), HysteriaInbound(port),
         {{"protocol", "freedom"}, {"settings", Json::object()}});
+    auto config = Json::parse(ReadFile(root.Path() / "config.json"));
+    config["blockQuic"] = GetParam();
+    WriteJson(root.Path(), "config.json", config);
     Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
     server.WaitForServerStart();
 
@@ -69,21 +74,34 @@ TEST(QuicUdp, DefaultBlockQuicRefusesInnerInitialAndKeepsHysteriaSessionUsable) 
     const std::string_view payload = initial.payload;
     carrier.SendDatagram(UdpWire(session, 1, 0, 2, address, payload.substr(0, 600)));
     carrier.SendDatagram(UdpWire(session, 1, 1, 2, {}, payload.substr(600)));
-    udp::Reply(relay, initial, ReadUdpReply(carrier, session, address, frame_limit));
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!client.Closed() && std::chrono::steady_clock::now() < deadline) client.Pump();
-    ASSERT_TRUE(client.Closed());
-    EXPECT_EQ(client.ReceivedClose().type, NGTCP2_CCERR_TYPE_TRANSPORT);
-    EXPECT_EQ(client.ReceivedClose().error_code, NGTCP2_CONNECTION_REFUSED);
+    if (GetParam() == "on") {
+        udp::Reply(relay, initial, ReadUdpReply(carrier, session, address, frame_limit));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!client.Closed() && std::chrono::steady_clock::now() < deadline) client.Pump();
+        ASSERT_TRUE(client.Closed());
+        EXPECT_EQ(client.ReceivedClose().type, NGTCP2_CCERR_TYPE_TRANSPORT);
+        EXPECT_EQ(client.ReceivedClose().error_code, NGTCP2_CONNECTION_REFUSED);
+    } else {
+        const auto forwarded = udp::Receive(target);
+        ASSERT_EQ(forwarded.payload, initial.payload);
+        udp::Reply(target, forwarded, "from-target");
+        EXPECT_EQ(ReadUdpReply(carrier, session, address, frame_limit), "from-target");
+    }
 
-    carrier.SendDatagram(UdpWire(session, 2, 0, 1, address, "ordinary"));
+    // Only a forwarded Initial registers a QUIC flow. There, 'o' would
+    // signal a short header with an unknown CID; a refusal leaves no such flow.
+    const std::string_view ordinary = GetParam() == "on" ? "ordinary" : "!ordinary";
+    carrier.SendDatagram(UdpWire(session, 2, 0, 1, address, ordinary));
     const auto request = udp::Receive(target);
-    ASSERT_EQ(request.payload, "ordinary");
+    ASSERT_EQ(request.payload, ordinary);
     udp::Reply(target, request, "still-open");
     EXPECT_EQ(ReadUdpReply(carrier, session, address, frame_limit), "still-open");
     EXPECT_EQ(server.Stop(), 0);
     EXPECT_FALSE(udp::Readable(target.Fd(), Milliseconds::zero()));
 }
+
+INSTANTIATE_TEST_SUITE_P(BlockQuic, HysteriaQuicBlocking,
+    testing::Values("auto", "on"), [](const auto& info) { return info.param; });
 
 class QuicUdpFrameBudget : public ::testing::TestWithParam<uint64_t> {};
 

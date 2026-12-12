@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <regex>
 #include <set>
+#include <string_view>
 
 namespace cnode::e2e::udp {
 namespace {
 struct Case {
     std::string protocol, mode, cipher;
+    std::string_view block_quic = {};
 };
 
 class RelayRun {
@@ -32,6 +34,7 @@ public:
         Json config = {{"workers", Handoff() ? 4 : 1}, {"timeouts", {{"write", 1}, {"connIdle", 30}, {"downlinkOnly", 1}}},
             {"dns", {{"servers", Json::array({std::string(IsQuic() ? "127.0.0.1:" : "127.77.0.2:") + std::to_string(dns.Port())})}, {"timeout", 10}}},
             {"log", {{"logDir", (root.Path() / "logs").string()}}}};
+        if (!this->value.block_quic.empty()) config["blockQuic"] = this->value.block_quic;
         if (force_outbound) inbound["outboundTag"] = "udp-out";
         if (Native() && !this->value.cipher.empty()) {
             size_t size = this->value.cipher == "aes" ? 16 : 32;
@@ -50,7 +53,6 @@ public:
                 {{"type", "field"}, {"ip", Json::array({"198.18.0.2/32"})}, {"outboundTag", "fallback-out"}},
                 {{"type", "field"}, {"inboundTag", Json::array({"udp-probe"})}, {"outboundTag", "fallback-out"}}})}};
         } else if (IsQuic()) {
-            config["blockQuic"] = false;
             inbound["sniffing"]["routeOnly"] = true;
             inbound["sniffing"]["destOverride"] = Json::array({"quic"});
             outbounds.push_back({{"tag", "fallback-out"}, {"protocol", "shadowsocks"}, {"settings", SsSettings(fallback.Port())}});
@@ -414,7 +416,7 @@ TEST(QuicBlocking, FixedLinkInspectsLaterDatagramsWithoutSniffing) {
 }
 
 TEST(QuicBlocking, NativeAssociationNegotiatesDraftAndStillForwardsOrdinaryUdp443) {
-    RelayRun run({"shadowsocks", "native_plain", {}}, true);
+    RelayRun run({"shadowsocks", "native_plain", {}, "on"}, true);
     Client client(run.port, 443, true);
     const auto address = SocksAddress(443);
     const auto ids = std::string("\x08" "12345678" "\x02" "ab", 12);
@@ -491,11 +493,10 @@ std::vector<Case> Cases() {
         result.push_back({"shadowsocks", "native_empty_short_domain", cipher});
     for (const auto* cipher : {"", "aes", "chacha"})
         result.push_back({"shadowsocks", "native_target_split", cipher});
-    for (const auto* prefix : {"quic_", "native_quic_"})
-        for (const auto* suffix : {"fragmented", "missing", "interrupted", "invalid"})
-            result.push_back({"shadowsocks", std::string(prefix) + suffix, {}});
-    for (const auto* prefix : {"quic_", "native_quic_"})
-        result.push_back({"shadowsocks", std::string(prefix) + "after_plain", {}});
+    for (const auto* suffix : {"fragmented", "missing", "interrupted", "invalid", "after_plain"}) {
+        result.push_back({"shadowsocks", std::string("quic_") + suffix, {}, "off"});
+        result.push_back({"shadowsocks", std::string("native_quic_") + suffix, {}});
+    }
     return result;
 }
 INSTANTIATE_TEST_SUITE_P(ProtocolAndOutboundMatrix, UdpRelay, testing::ValuesIn(Cases()),

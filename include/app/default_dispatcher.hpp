@@ -78,7 +78,7 @@ public:
         app::SessionTrackingState& session_tracking,
         app::DNSWorker& dns_service,
         app::RequestLoadState& request_load,
-        bool block_quic = common::kDefaultBlockQuic) noexcept;
+        common::QuicBlockMode block_quic = common::kDefaultBlockQuic) noexcept;
 
     void SetPublication(const Publication* publication) noexcept { publication_ = publication; }
 
@@ -125,7 +125,7 @@ private:
     app::SessionTrackingState& session_tracking_;
     app::DNSWorker& dns_service_;
     app::RequestLoadState& request_load_;
-    const bool block_quic_;
+    const common::QuicBlockMode block_quic_;
     const Publication* publication_ = nullptr;
 };
 

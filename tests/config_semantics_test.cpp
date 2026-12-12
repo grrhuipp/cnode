@@ -4,6 +4,7 @@
 #include "infra/config.hpp"
 #include "infra/json.hpp"
 #include "common/constants.hpp"
+#include "common/defaults.hpp"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -218,19 +219,25 @@ TEST(ConfigSemantics, RejectsUnknownForcedOutbound) {
     EXPECT_EQ(result.tag, "missing");
 }
 
-TEST(ConfigSemantics, BlockQuicOnlyOptsOutWithBooleanFalse) {
+TEST(ConfigSemantics, BlockQuicDefaultsToAutoAndHonorsExplicitModes) {
+    using Mode = common::QuicBlockMode;
     const auto parse = [](std::string_view json) {
         return infra::ParseConfig(
             infra::parse(json, infra::KeyComparison::AsciiCaseInsensitive).as_object());
     };
-    const auto implicit = parse("{}");
-    const auto enabled = parse(R"({"BLOCKquic":true})");
-    const auto disabled = parse(R"({"blockQuic":false})");
-    ASSERT_TRUE(implicit && enabled && disabled);
-    EXPECT_TRUE(implicit->block_quic);
-    EXPECT_TRUE(enabled->block_quic);
-    EXPECT_FALSE(disabled->block_quic);
-    for (auto invalid : {R"({"blockQuic":1})", R"({"blockQuic":"true"})", R"({"blockQuic":null})"}) {
+    const auto expect_mode = [&](std::string_view json, Mode expected) {
+        auto config = parse(json);
+        ASSERT_TRUE(config) << json;
+        EXPECT_EQ(config->block_quic, expected) << json;
+    };
+    expect_mode("{}", Mode::Auto);
+    expect_mode(R"({"BLOCKquic":"AuTo"})", Mode::Auto);
+    expect_mode(R"({"blockQuic":"ON"})", Mode::On);
+    expect_mode(R"({"blockQuic":"off"})", Mode::Off);
+    expect_mode(R"({"blockQuic":true})", Mode::On);
+    expect_mode(R"({"blockQuic":false})", Mode::Off);
+    for (auto invalid : {R"({"blockQuic":1})", R"({"blockQuic":"true"})", R"({"blockQuic":null})",
+                         R"({"blockQuic":"other"})", R"({"blockQuic":""})", R"({"blockQuic":[]})"}) {
         EXPECT_FALSE(parse(invalid)) << invalid;
     }
 }

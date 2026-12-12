@@ -513,8 +513,7 @@ HysteriaUdpSend HysteriaConnection::SendUdpMessage(
     const auto* parameters = ngtcp2_conn_get_remote_transport_params2(core_->quic);
     if (!parameters) return kDropped;
     const auto frame_budget = std::min<uint64_t>(
-        parameters->max_datagram_frame_size,
-        kHysteriaMaxUdpMessageSize + kHysteriaUdpDatagramFrameOverhead);
+        parameters->max_datagram_frame_size, kHysteriaUdpFrameBudget);
     if (frame_budget < 2) return kDropped;
     // 消息至多 1100B；LEN 在 63B 边界由一字节增为两字节。
     const auto message_budget = static_cast<size_t>(

@@ -613,7 +613,7 @@ net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessStream(
                     std::move(initial_payload)};
                 request.udp_carrier = is_connect
                     ? routing::UdpCarrier::FixedTargetLink
-                    : routing::UdpCarrier::Association;
+                    : routing::UdpCarrier::StreamAssociation;
                 dispatched = true;
                 co_return std::move(request);
             }

@@ -240,6 +240,56 @@ TEST(HysteriaReference, PanelV2_AutoSignsWithoutCertificateFiles) {
 }
 #endif
 
+Json ReferenceInbound(int version, uint16_t port) {
+    return {{"protocol", version == 1 ? "hysteria" : "hysteria2"}, {"listen", "127.0.0.1"},
+        {"port", port}, {"settings", {{"upMbps", 100}, {"downMbps", 100},
+        {"clients", Json::array({{{"password", "smoke-secret"}}})}}}, {"streamSettings", TlsSettings(true)}};
+}
+
+Json V1SocksClient(uint16_t server_port, uint16_t socks_port) {
+    return {{"server", Address(server_port)}, {"protocol", "udp"},
+        {"up_mbps", 100}, {"down_mbps", 100}, {"auth_str", "smoke-secret"}, {"server_name", "localhost"},
+        {"insecure", true}, {"socks5", {{"listen", Address(socks_port)}}}};
+}
+
+#ifdef CNODE_REFERENCE_HYSTERIA1
+TEST(HysteriaReference, V1FragmentsLargeDatagramsWithoutStallingAssociation) {
+    const auto binary = ReferenceBinary(1);
+    VerifyHysteria(binary, 1);
+    TempDir root;
+    auto server_reservation = Socket::ReserveUdp();
+    auto socks_reservation = Socket::ReserveTcp();
+    const auto server_port = server_reservation.Port(), socks_port = socks_reservation.Port();
+    Configure(root.Path(), ReferenceInbound(1, server_port), Freedom());
+    WriteJson(root.Path(), "client.json", V1SocksClient(server_port, socks_port));
+    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    server.WaitForServerStart();
+    Child client({binary, "client", "--no-check", "-c", (root.Path() / "client.json").string()},
+        root.Path() / "client.log");
+    auto association = Connect(socks_port);
+    const auto port = Socks(association, 0, 3);
+    auto udp = Socket::BindUdp();
+    UdpTarget target;
+    const auto header = std::string("\0\0\0", 3) + SocksAddress(target.Port());
+
+    // A 1472-byte UDP payload already fills a 1500-byte IPv4 path
+    // before encapsulation. A stuck frame also blocks subsequent packets.
+    for (const auto bytes : {1200u, 1472u, 32u}) {
+        SCOPED_TRACE(bytes);
+        auto packet = header;
+        packet.append(bytes / 2, '\x01').append(bytes / 2, '\x02');
+        udp.SendTo(packet, port);
+        const auto reply = udp.Read(4096, 4s);
+        ASSERT_EQ(reply.size(), packet.size() + 6);
+        EXPECT_TRUE(reply.starts_with(packet));
+    }
+    target.Join();
+    EXPECT_EQ(target.Count(), 1u);
+    client.Stop();
+    EXPECT_EQ(server.Stop(), 0);
+}
+#endif
+
 class HysteriaReference : public testing::TestWithParam<std::tuple<int, std::string>> {};
 TEST_P(HysteriaReference, AuthenticatedCrossWorkerReturnAndFailClosedShutdown) {
     const auto [version, outbound_kind] = GetParam();
@@ -276,9 +326,7 @@ TEST_P(HysteriaReference, AuthenticatedCrossWorkerReturnAndFailClosedShutdown) {
         }
         upstream = std::make_unique<Child>(std::vector<std::string>{Binary().string(), "--config-dir", upstream_root.Path().string()}, upstream_root.Path() / "cnode.log");
     }
-    Configure(root.Path(), {{"protocol", version == 1 ? "hysteria" : "hysteria2"}, {"listen", "127.0.0.1"},
-        {"port", server_port}, {"settings", {{"upMbps", 100}, {"downMbps", 100},
-        {"clients", Json::array({{{"password", "smoke-secret"}}})}}}, {"streamSettings", TlsSettings(true)}}, outbound, 4);
+    Configure(root.Path(), ReferenceInbound(version, server_port), outbound, 4);
     DebugConfig(root.Path());
     {
         auto settings = Json::parse(ReadFile(root.Path() / "config.json"));
@@ -289,9 +337,7 @@ TEST_P(HysteriaReference, AuthenticatedCrossWorkerReturnAndFailClosedShutdown) {
     NatRelay relay(server_port);
     auto config = [&](std::string_view name, uint16_t remote, uint16_t local) {
         const auto path = root.Path() / (std::string(name) + (version == 1 ? ".json" : ".yaml"));
-        if (version == 1) WriteJson(root.Path(), path.filename().string(), {{"server", Address(remote)}, {"protocol", "udp"},
-            {"up_mbps", 100}, {"down_mbps", 100}, {"auth_str", "smoke-secret"}, {"server_name", "localhost"},
-            {"insecure", true}, {"socks5", {{"listen", Address(local)}}}});
+        if (version == 1) WriteJson(root.Path(), path.filename().string(), V1SocksClient(remote, local));
         else WriteFile(path, "server: " + Address(remote) + "\nauth: smoke-secret\ntls:\n  sni: localhost\n  insecure: true\nsocks5:\n  listen: " + Address(local) + "\n");
         return path.string();
     };

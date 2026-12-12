@@ -6,7 +6,7 @@
     "logDir": "/opt/cnode/log"
   },
   "workers": 0,
-  "blockQuic": true,
+  "blockQuic": "auto",
   "limits": {
     "ipBan": {
       "enabled": false,

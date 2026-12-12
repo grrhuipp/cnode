@@ -114,9 +114,9 @@ struct AssociationScenario {
     std::vector<common::TargetAddress> batched;
     // Each sent once the previous one's flow has failed.
     std::vector<common::TargetAddress> sequential;
-    routing::UdpCarrier carrier = routing::UdpCarrier::Association;
+    routing::UdpCarrier carrier = routing::UdpCarrier::DatagramAssociation;
     bool routed = false;
-    bool block_quic = common::kDefaultBlockQuic;
+    common::QuicBlockMode block_quic = common::kDefaultBlockQuic;
     routing::SniffConfig sniffing{};
 };
 
@@ -282,8 +282,9 @@ TEST(UdpFlowIsolation, RoutedLinkEndsOnLastFailedFlow) {
 }
 
 TEST(UdpFlowIsolation, WithoutQuicOverridePerPacketLinkKeepsSingleRoute) {
-    for (bool block_quic : {false, true}) {
-        SCOPED_TRACE(block_quic);
+    using Mode = common::QuicBlockMode;
+    for (auto block_quic : {Mode::Off, Mode::Auto, Mode::On}) {
+        SCOPED_TRACE(::testing::PrintToString(block_quic));
         const auto outcome = RunAssociation({
             .batched = {common::TargetAddress("192.0.2.1", 53), common::TargetAddress("198.51.100.7", 53)},
             .sequential = {}, .carrier = routing::UdpCarrier::PerPacketLink,

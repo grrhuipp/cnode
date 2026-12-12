@@ -495,7 +495,7 @@ net::awaitable<InboundPrepared> SsTcpSession::Prepare(
         // UoT connect mode carries one destination; otherwise each packet
         // names its own.
         uot_request.udp_carrier = is_connect
-            ? routing::UdpCarrier::FixedTargetLink : routing::UdpCarrier::Association;
+            ? routing::UdpCarrier::FixedTargetLink : routing::UdpCarrier::StreamAssociation;
         co_return std::move(uot_request);
     }
     co_return routing::DispatchRequest{

@@ -68,6 +68,18 @@ transport::ProxyProtocolMode ParseProxyProtocolMode(
         "proxyProtocol must be off, auto or on");
 }
 
+common::QuicBlockMode ParseQuicBlockMode(const infra::value& value) {
+    using Mode = common::QuicBlockMode;
+    if (value.is_bool()) return value.as_bool() ? Mode::On : Mode::Off;
+    if (value.is_string()) {
+        const auto& mode = value.as_string();
+        if (common::EqualsAsciiCI(mode, "auto")) return Mode::Auto;
+        if (common::EqualsAsciiCI(mode, "on")) return Mode::On;
+        if (common::EqualsAsciiCI(mode, "off")) return Mode::Off;
+    }
+    throw std::invalid_argument("blockQuic must be auto, on, off or a boolean");
+}
+
 transport::InboundListen ParseInboundListen(
     const infra::object& object,
     std::string_view key,
@@ -1415,7 +1427,9 @@ std::optional<Config> ParseConfig(const object& j) {
             cfg.log = LogConfig::FromJson(*log);
         }
 
-        cfg.block_quic = JsonBoolOr(j, "blockQuic", cfg.block_quic);
+        if (const auto* mode = j.if_contains("blockQuic")) {
+            cfg.block_quic = ParseQuicBlockMode(*mode);
+        }
         cfg.workers = JsonUint32Or(j, "workers", cfg.workers);
         if (cfg.workers > common::kMaxWorkers) {
             throw std::invalid_argument(std::format(

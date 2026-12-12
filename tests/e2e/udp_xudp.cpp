@@ -70,6 +70,37 @@ private:
     bool response_ = false;
 };
 
+TEST(QuicBlocking, AutoRefusesMuxAndXudpInitialsWithoutEndingSubsessions) {
+    TempDir root;
+    PortReservation reservation;
+    auto target = Socket::BindUdp();
+    Configure(root.Path(),
+        {{"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", reservation.port},
+         {"settings", {{"clients", Json::array({{{"id", UserId}}})}}}},
+        {{"protocol", "freedom"}, {"settings", Json::object()}});
+    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    child.WaitForServerStart();
+
+    XudpConnection connection(reservation.port, UserId);
+    const auto initials = QuicInitials();
+    uint16_t sid = 0;
+    for (const auto* global_id : {"", "abcdefgh"}) {
+        SCOPED_TRACE(global_id);
+        connection.New(++sid, target.Port(), global_id, initials.front());
+        const auto reply = connection.Next();
+        ASSERT_EQ(reply.sid, sid);
+        ASSERT_EQ(reply.status, 2);
+        RequireQuicRefusal(initials.front(), reply.payload);
+
+        connection.Keep(sid, "ordinary");
+        const auto datagram = Receive(target);
+        ASSERT_EQ(datagram.payload, "ordinary");
+        Reply(target, datagram, "still-open");
+        connection.ExpectReply(sid, "still-open");
+    }
+    EXPECT_EQ(child.Stop(), 0);
+}
+
 TEST(Xudp, GlobalIdKeepsOneOutboundAcrossConnectionsAndWorkers) {
     TempDir root;
     PortReservation reservation;

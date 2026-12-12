@@ -30,6 +30,8 @@ inline constexpr size_t kHysteriaMaxQueuedDatagrams = 1024;
 // 完整 HY 报文预算为 1100B，给最小 1200B QUIC 路径保留封包开销。
 inline constexpr size_t kHysteriaMaxUdpMessageSize = 1100;
 inline constexpr size_t kHysteriaUdpDatagramFrameOverhead = 3; // type + 至多两字节 LEN。
+inline constexpr size_t kHysteriaUdpFrameBudget =
+    kHysteriaMaxUdpMessageSize + kHysteriaUdpDatagramFrameOverhead;
 inline constexpr size_t kHysteriaMaxStreamOutputBytes = 512 * 1024;
 inline constexpr size_t kHysteriaMaxConnectionOutputBytes = 4 * 1024 * 1024;
 static_assert(kHysteriaMaxStreamOutputBytes <= UINT32_MAX);
