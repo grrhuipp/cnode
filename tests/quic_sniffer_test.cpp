@@ -86,7 +86,8 @@ Bytes Expand(std::span<const uint8_t> secret, std::string_view label, size_t siz
 
 // RFC 9001 / RFC 9369 client Initial protection, with deterministic DCID and PN.
 Bytes Protect(Bytes plaintext, uint64_t pn = 0, uint32_t version = 1,
-              uint8_t connection = 0, size_t pn_size = 2, bool pad = true) {
+              uint8_t connection = 0, size_t pn_size = 2, bool pad = true,
+              std::span<const uint8_t> token = {}) {
     constexpr std::array<uint8_t, 20> v1_salt{
         0x38,0x76,0x2c,0xf7,0xf5,0x59,0x34,0xb3,0x4d,0x17,
         0x9a,0xe6,0xa4,0xc8,0x0c,0xad,0xcc,0xbb,0x7f,0x0a};
@@ -105,14 +106,16 @@ Bytes Protect(Bytes plaintext, uint64_t pn = 0, uint32_t version = 1,
     auto nonce = Expand(secret, v2 ? "quicv2 iv" : "quic iv", 12);
     for (size_t i = 0; i < 8; ++i)
         nonce[11 - i] ^= static_cast<uint8_t>(pn >> (i * 8));
-    // Fixed two-byte Length: 18 header bytes before PN, then ciphertext + tag.
-    plaintext.resize(std::max(plaintext.size(), pad ? 1250 - 18 - pn_size - 16 : size_t{4}), 0);
     Bytes packet{static_cast<uint8_t>((v2 ? 0xd0 : 0xc0) | (pn_size - 1)),
                  static_cast<uint8_t>(version >> 24), static_cast<uint8_t>(version >> 16),
                  static_cast<uint8_t>(version >> 8), static_cast<uint8_t>(version), 8};
     packet.insert(packet.end(), dcid.begin(), dcid.end());
     packet.push_back(0); // SCID length
-    packet.push_back(0); // token length
+    Varint(packet, token.size());
+    packet.insert(packet.end(), token.begin(), token.end());
+    const size_t overhead = packet.size() + 2 + pn_size + 16; // two-byte Length, PN and tag
+    const size_t minimum = pad && overhead < 1250 ? 1250 - overhead : 0;
+    plaintext.resize(std::max({plaintext.size(), minimum, size_t{4}}), 0);
     const size_t payload_size = pn_size + plaintext.size() + 16;
     RequireFixture(payload_size < 16384, "fixture payload exceeds two-byte Length");
     U16(packet, 0x4000 | payload_size);
@@ -177,6 +180,111 @@ protected:
         return packet;
     }
 };
+
+TEST(QuicInitial, DetectsSupportedVersionsWithTokenWithoutRequiringAuthentication) {
+    const Bytes token(64, 0x55);
+    for (uint32_t version : {1u, 0x6b3343cfu, 0xff00001du}) {
+        SCOPED_TRACE(version);
+        auto packet = Protect(Crypto(ClientHello()), 0, version, 7, 2, false, token);
+        ::sniff::QuicSniffer parser;
+        EXPECT_TRUE(Sniff(parser, packet).success);
+        packet.back() ^= 1;
+        const auto initial = ::sniff::FindQuicInitial(packet);
+        ASSERT_TRUE(initial);
+        EXPECT_EQ(initial->version, version);
+        EXPECT_EQ(initial->type, ::sniff::QuicLongPacketType::Initial);
+        ASSERT_EQ(initial->destination.size, 8);
+        EXPECT_EQ(initial->destination.bytes[7], 7);
+        EXPECT_EQ(initial->source.size, 0);
+
+        packet.front() &= 0xbf;
+        EXPECT_TRUE(::sniff::FindQuicInitial(packet));
+        EXPECT_FALSE(::sniff::InspectQuicLongHeader(packet));
+        packet.front() &= 0x7f;
+        EXPECT_FALSE(::sniff::FindQuicInitial(packet));
+    }
+}
+
+TEST(QuicInitial, RequiresCompleteIdsAndProtectedLengthButRoutingOnlyNeedsHeader) {
+    for (uint8_t dcid : std::array<uint8_t, 4>{0, 1, 20, 21}) {
+        for (uint8_t scid : std::array<uint8_t, 3>{0, 20, 21}) {
+            SCOPED_TRACE(testing::Message() << "DCID=" << +dcid << " SCID=" << +scid);
+            Bytes packet{0xc0, 0, 0, 0, 1, dcid};
+            packet.insert(packet.end(), dcid, 0xaa);
+            packet.push_back(scid);
+            packet.insert(packet.end(), scid, 0xbb);
+            EXPECT_EQ(::sniff::InspectQuicLongHeader(packet).has_value(), dcid <= 20 && scid <= 20);
+            EXPECT_FALSE(::sniff::FindQuicInitial(packet));
+            packet.insert(packet.end(), {0, 20});
+            packet.insert(packet.end(), 20, 0x5a);
+            const auto initial = ::sniff::FindQuicInitial(packet);
+            if (dcid == 0 || dcid > 20 || scid > 20) {
+                EXPECT_FALSE(initial);
+                continue;
+            }
+            ASSERT_TRUE(initial);
+            EXPECT_EQ(initial->destination.size, dcid);
+            EXPECT_EQ(initial->source.size, scid);
+            EXPECT_EQ(initial->destination.bytes[dcid - 1], 0xaa);
+            if (scid != 0) {
+                EXPECT_EQ(initial->source.bytes[scid - 1], 0xbb);
+            }
+        }
+    }
+    const auto vn = ::sniff::InspectQuicLongHeader(Bytes{0x80, 0, 0, 0, 0, 0, 0});
+    ASSERT_TRUE(vn);
+    EXPECT_EQ(vn->type, ::sniff::QuicLongPacketType::VersionNegotiation);
+}
+
+TEST(QuicInitial, HonorsVarintWidthsAndDatagramBoundary) {
+    Bytes packet{0x8f, 0, 0, 0, 1, 1, 0xaa, 1, 0xbb,
+                 0x80, 0, 0, 2, 0xcc, 0xdd, // four-byte Token Length, then token
+                 0xc0, 0, 0, 0, 0, 0, 0, 20};
+    const size_t length_last_byte = packet.size() - 1;
+    packet.insert(packet.end(), 20, 0x42);
+    EXPECT_TRUE(::sniff::FindQuicInitial(packet));
+    for (size_t i = 0; i < packet.size(); ++i) {
+        EXPECT_FALSE(::sniff::FindQuicInitial(std::span(packet).first(i))) << i;
+    }
+    packet[length_last_byte] = 19;
+    EXPECT_FALSE(::sniff::FindQuicInitial(packet));
+}
+
+TEST(QuicInitial, SkipsOnlyFramedPacketsAndReturnsFirstInitial) {
+    const auto embedded = Protect({1}, 0, 1, 3, 2, false);
+    Bytes datagram{0x90, 0, 0, 0, 1, 1, 0xab, 0}; // greased 0-RTT
+    Varint(datagram, embedded.size());
+    datagram.insert(datagram.end(), embedded.begin(), embedded.end());
+    EXPECT_FALSE(::sniff::FindQuicInitial(datagram));
+    datagram.insert(datagram.end(), {0xf0, 0x6b, 0x33, 0x43, 0xcf, 1, 0xbc, 0, 1, 0}); // v2 Handshake
+    const auto initial = Protect({1}, 0, 0x6b3343cf, 4, 2, false);
+    datagram.insert(datagram.end(), initial.begin(), initial.end());
+    datagram.insert(datagram.end(), embedded.begin(), embedded.end());
+    const auto found = ::sniff::FindQuicInitial(datagram);
+    ASSERT_TRUE(found);
+    EXPECT_EQ(found->version, 0x6b3343cfu);
+    EXPECT_EQ(found->destination.bytes[7], 4);
+}
+
+TEST(QuicInitial, NeverResynchronizesPastMalformedOrUnframedPackets) {
+    const auto initial = Protect({1}, 0, 1, 0, 2, false);
+    Bytes prefixes[]{
+        {0x40, 0, 0, 0, 1, 1, 0xaa, 0, 0}, // short header
+        {0xf0, 0, 0, 0, 1, 1, 0xaa, 0, 0}, // Retry
+        {0xc0, 0x6b, 0x33, 0x43, 0xcf, 1, 0xaa, 0, 0},
+        {0xc0, 0, 0, 0, 0, 1, 0xaa, 0, 0}, // Version Negotiation
+        {0xc0, 0, 0, 0, 2, 1, 0xaa, 0, 0}, // unknown version
+        {0xe0, 0, 0, 0, 1, 0, 0, 0}, // empty DCID
+        {0xd0, 0, 0, 0, 1, 1, 0xaa, 0, 0x7f, 0xff}, // excessive Length
+        {0xc0, 0, 0, 0, 1, 1, 0xaa, 0, 0x7f, 0xff}, // excessive Token Length
+        {0xc0, 0, 0, 0, 1, 1, 0xaa, 0, 0, 0}, // undersized Initial
+    };
+    for (auto& prefix : prefixes) {
+        SCOPED_TRACE(testing::PrintToString(prefix));
+        prefix.insert(prefix.end(), initial.begin(), initial.end());
+        EXPECT_FALSE(::sniff::FindQuicInitial(prefix));
+    }
+}
 
 TEST_F(QuicSnifferCases, LongHeaderIdentityExposesVersionAndConnectionIds) {
     const auto packet = Protect(Crypto(hello));
@@ -373,6 +481,8 @@ TEST_F(QuicSnifferCases, OpaqueCoalescedTrailersPreservePendingCrypto) {
     const auto handshake_packet = HandshakePacket();
     for (const Bytes& trailer : {Bytes(40, 0), Bytes{0x40, 1, 2, 3},
                                 handshake_packet,
+                                Bytes{0x80, 0, 0, 0, 1, 1, 0xaa, 0},
+                                Bytes{0xf0, 0, 0, 0, 1, 21, 0},
                                 Bytes{0xf0, 0, 0, 0, 1, 0, 0,
                                       0, 0, 0, 0, 0, 0, 0, 0,
                                       0, 0, 0, 0, 0, 0, 0, 0}}) {

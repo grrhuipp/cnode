@@ -1415,6 +1415,7 @@ std::optional<Config> ParseConfig(const object& j) {
             cfg.log = LogConfig::FromJson(*log);
         }
 
+        cfg.block_quic = JsonBoolOr(j, "blockQuic", cfg.block_quic);
         cfg.workers = JsonUint32Or(j, "workers", cfg.workers);
         if (cfg.workers > common::kMaxWorkers) {
             throw std::invalid_argument(std::format(

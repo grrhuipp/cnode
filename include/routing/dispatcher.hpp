@@ -126,6 +126,7 @@ struct UdpDispatchPlan {
     UdpAddressing addressing;
     UdpFlowMode mode;
     UdpFailurePolicy failure;
+    bool block_quic;
 };
 
 // 只有接收器准备时能改变嗅探与路由策略。能按 QUIC 选路的 link 必须从
@@ -148,14 +149,14 @@ public:
     }
     const OutboundSelectionPolicy& Outbound() const&& = delete;
 
-    [[nodiscard]] UdpDispatchPlan PlanUdp(UdpCarrier carrier) const noexcept {
+    [[nodiscard]] UdpDispatchPlan PlanUdp(UdpCarrier carrier, bool block_quic) const noexcept {
         if (carrier == UdpCarrier::Association) {
             return {UdpAddressing::PerPacket, UdpFlowMode::TargetAndQuicCid,
-                    UdpFailurePolicy::IsolateFlow};
+                    UdpFailurePolicy::IsolateFlow, block_quic};
         }
         return {carrier == UdpCarrier::FixedTargetLink
                     ? UdpAddressing::FixedTarget : UdpAddressing::PerPacket,
-                link_mode_, UdpFailurePolicy::EndOnLastFailure};
+                link_mode_, UdpFailurePolicy::EndOnLastFailure, block_quic};
     }
 
 private:

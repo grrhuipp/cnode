@@ -29,18 +29,18 @@ namespace cnode::e2e::quic {
 // used: TLS, packet protection, retransmission and flow control are real.
 class Peer final {
 public:
-    explicit Peer(uint16_t server_port, std::string_view auth = "smoke-secret",
-                  uint64_t max_datagram_frame_size = 65535,
-                  uint64_t initial_receive_stream_window = 4 * 1024 * 1024,
-                  std::string_view expected_auth_status = "233",
-                  std::string_view client_address = "127.0.0.1")
-        : socket_(Socket::BindUdp(0, client_address)), context_(SSL_CTX_new(TLS_method()), SSL_CTX_free),
+    // Leave the handshake to Pump when the test itself relays the first flight.
+    struct InitialPath {
+        uint16_t server_port;
+        std::string_view client_address = "127.0.0.1";
+    };
+    explicit Peer(InitialPath path, uint64_t max_datagram_frame_size = 65535,
+                  uint64_t initial_receive_stream_window = 4 * 1024 * 1024)
+        : socket_(Socket::BindUdp(0, path.client_address)), context_(SSL_CTX_new(TLS_method()), SSL_CTX_free),
           ssl_(nullptr, SSL_free), http_(nullptr, nghttp3_conn_del),
           quic_(nullptr, ngtcp2_conn_del) {
-        const auto deadline = Clock::now() + std::chrono::seconds(10);
-        if (auth.empty() || auth.size() > 4096) throw std::runtime_error("QUIC peer auth size");
         remote_.sin_family = AF_INET;
-        remote_.sin_port = htons(server_port);
+        remote_.sin_port = htons(path.server_port);
         remote_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         if (::connect(socket_.Fd(), reinterpret_cast<const sockaddr*>(&remote_), sizeof(remote_)) != 0)
             SocketError("QUIC UDP connect");
@@ -66,6 +66,16 @@ public:
             SSL_set_tlsext_host_name(ssl_.get(), "localhost") != 1)
             throw std::runtime_error("QUIC TLS ALPN/SNI");
         InitializeQuic(max_datagram_frame_size, initial_receive_stream_window);
+    }
+
+    explicit Peer(uint16_t server_port, std::string_view auth = "smoke-secret",
+                  uint64_t max_datagram_frame_size = 65535,
+                  uint64_t initial_receive_stream_window = 4 * 1024 * 1024,
+                  std::string_view expected_auth_status = "233",
+                  std::string_view client_address = "127.0.0.1")
+        : Peer(InitialPath{server_port, client_address}, max_datagram_frame_size, initial_receive_stream_window) {
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
+        if (auth.empty() || auth.size() > 4096) throw std::runtime_error("QUIC peer auth size");
         WaitUntil([&] { return handshake_complete_ && http_ != nullptr; }, deadline);
         const uint8_t* selected = nullptr;
         unsigned selected_length = 0;
@@ -391,6 +401,7 @@ public:
     }
     bool StreamClosed(int64_t id) const { return Find(id).closed; }
     bool Closed() const noexcept { return closed_; }
+    const ngtcp2_ccerr& ReceivedClose() const & { return *ngtcp2_conn_get_ccerr2(quic_.get()); }
     uint64_t SendCredit() const { return ngtcp2_conn_get_max_data_left2(quic_.get()); }
 
     std::string Payload(int64_t id) const { return std::string(PayloadView(id)); }

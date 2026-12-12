@@ -10,6 +10,7 @@
 #include "infra/log.hpp"
 #include "transport/datagram_socket.hpp"
 #include "transport/link.hpp"
+#include "transport/quic_listener.hpp"
 #include "transport/timeout_scheduler.hpp"
 #include "transport/tls_stream.hpp"
 #include "transport/transport_security.hpp"
@@ -47,6 +48,38 @@
 #include <vector>
 
 namespace transport {
+
+size_t WriteQuicRefusal(
+    std::span<uint8_t> datagram, uint32_t version,
+    std::span<const uint8_t> client_dcid, std::span<const uint8_t> client_scid) noexcept {
+    // RFC 9000 §14.1 按整个 UDP 数据报计算最小长度，而非其中一个合包的长度。
+    if (datagram.size() < 1200 || client_dcid.empty() ||
+        client_dcid.size() > NGTCP2_MAX_CIDLEN || client_scid.size() > NGTCP2_MAX_CIDLEN) {
+        return 0;
+    }
+    ngtcp2_cid dcid, scid;
+    ngtcp2_cid_init(&dcid, client_scid.data(), client_scid.size());
+    ngtcp2_cid_init(&scid, client_dcid.data(), client_dcid.size());
+    ngtcp2_ssize written;
+    if (version == NGTCP2_PROTO_VER_V1 || version == NGTCP2_PROTO_VER_V2) {
+        written = ngtcp2_crypto_write_connection_close(
+            datagram.data(), datagram.size(), version, &dcid, &scid,
+            NGTCP2_CONNECTION_REFUSED, nullptr, 0);
+    } else {
+        // Draft-29 不具备当前版本的 Initial 密钥，按 RFC 9000 §6 返回版本协商。
+        constexpr std::array versions{NGTCP2_PROTO_VER_V1, NGTCP2_PROTO_VER_V2};
+        uint8_t unused = 0;
+        RAND_bytes(&unused, 1);
+        written = ngtcp2_pkt_write_version_negotiation(
+            datagram.data(), datagram.size(), unused, dcid.data, dcid.datalen,
+            scid.data, scid.datalen, versions.data(), versions.size());
+    }
+    if (written <= 0) {
+        LOG_WARN("QUIC refusal encoding failed version={} error={}", version, written);
+        return 0;
+    }
+    return static_cast<size_t>(written);
+}
 
 ConnectionId::ConnectionId(const ngtcp2_cid& cid) noexcept
     : ConnectionId(cid.data, cid.datalen) {}

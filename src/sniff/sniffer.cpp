@@ -308,6 +308,68 @@ constexpr QuicVersion kV2{
     return nullptr;
 }
 
+// RFC 9001 §5.4.2: sample starts four bytes after the packet number offset.
+constexpr size_t kMinProtectedLength = 4 + 16;
+
+struct QuicLongPrefix {
+    const QuicVersion* version; // null only for Version Negotiation
+    QuicLongPacketType type;
+};
+
+// Keep Retry recognition before CID parsing: it terminates a coalesced
+// sequence without invalidating CRYPTO authenticated earlier in the datagram.
+[[nodiscard]] std::optional<QuicLongPrefix> ReadQuicLongPrefix(common::ByteReader& reader) noexcept {
+    if (reader.Remaining() < 7) return std::nullopt;
+    const uint8_t first = reader.ReadU8();
+    if ((first & 0x80) == 0) return std::nullopt;
+    const uint32_t version = reader.ReadU32BE();
+    if (version == 0) return QuicLongPrefix{nullptr, QuicLongPacketType::VersionNegotiation};
+    const auto* spec = LookupVersion(version);
+    if (!spec) return std::nullopt;
+
+    // RFC 9369 §3.2: v2 rotates the v1 packet types by one.
+    static constexpr std::array types{
+        QuicLongPacketType::Initial, QuicLongPacketType::ZeroRtt,
+        QuicLongPacketType::Handshake, QuicLongPacketType::Retry};
+    return QuicLongPrefix{spec, types[((first >> 4) - spec->type_initial) & 3]};
+}
+
+struct QuicConnectionIdViews {
+    std::span<const uint8_t> destination;
+    std::span<const uint8_t> source;
+
+    [[nodiscard]] QuicLongHeader ToHeader(QuicLongPrefix prefix) const noexcept {
+        QuicLongHeader result;
+        result.version = prefix.version ? prefix.version->ver : 0;
+        result.type = prefix.type;
+        result.destination.size = static_cast<uint8_t>(destination.size());
+        std::copy(destination.begin(), destination.end(), result.destination.bytes.begin());
+        result.source.size = static_cast<uint8_t>(source.size());
+        std::copy(source.begin(), source.end(), result.source.bytes.begin());
+        return result;
+    }
+};
+
+[[nodiscard]] std::optional<QuicConnectionIdViews> ReadQuicConnectionIds(common::ByteReader& reader) noexcept {
+    constexpr size_t max_size = QuicConnectionId{}.bytes.size();
+    const auto destination = reader.ReadBytes(reader.ReadU8());
+    const auto source = reader.ReadBytes(reader.ReadU8());
+    if (!reader.Ok() || destination.size() > max_size || source.size() > max_size) return std::nullopt;
+    return QuicConnectionIdViews{destination, source};
+}
+
+[[nodiscard]] std::optional<size_t> ReadQuicPacketLength(
+    common::ByteReader& reader, QuicLongPacketType type) noexcept {
+    if (type == QuicLongPacketType::Initial) {
+        const auto token_length = reader.ReadQuicVarint();
+        if (!token_length || *token_length > reader.Remaining()) return std::nullopt;
+        reader.Skip(static_cast<size_t>(*token_length));
+    }
+    const auto length = reader.ReadQuicVarint();
+    if (!length || *length > reader.Remaining()) return std::nullopt;
+    return static_cast<size_t>(*length);
+}
+
 bool HkdfExtract(std::span<const uint8_t> salt,
                  std::span<const uint8_t> ikm,
                  std::array<uint8_t, 32>& out) noexcept {
@@ -427,57 +489,31 @@ bool AesGcmDecrypt(common::ScopedAeadCtx& aead_ctx,
 
 std::optional<QuicLongHeader> InspectQuicLongHeader(
     std::span<const uint8_t> data) noexcept {
-    if (data.size() < 7 || (data[0] & 0x80) == 0) {
-        return std::nullopt;
-    }
+    common::ByteReader reader(data);
+    const auto prefix = ReadQuicLongPrefix(reader);
+    if (!prefix || (prefix->version && (data[0] & 0x40) == 0)) return std::nullopt;
+    const auto ids = ReadQuicConnectionIds(reader);
+    if (!ids) return std::nullopt;
+    return ids->ToHeader(*prefix);
+}
 
-    common::ByteReader header(data);
-    const uint8_t first = header.ReadU8();
-    QuicLongHeader result;
-    result.version = header.ReadU32BE();
-
-    const uint8_t destination_size = header.ReadU8();
-    const auto destination = header.ReadBytes(destination_size);
-    if (!header.Ok() || destination_size > result.destination.bytes.size()) {
-        return std::nullopt;
+std::optional<QuicLongHeader> FindQuicInitial(std::span<const uint8_t> datagram) noexcept {
+    common::ByteReader reader(datagram);
+    while (!reader.Empty()) {
+        // RFC 9287 permits greasing the QUIC bit. Only the header form is required.
+        const auto prefix = ReadQuicLongPrefix(reader);
+        if (!prefix || !prefix->version || prefix->type == QuicLongPacketType::Retry) break;
+        const auto ids = ReadQuicConnectionIds(reader);
+        if (!ids || ids->destination.empty()) break;
+        const auto length = ReadQuicPacketLength(reader, prefix->type);
+        if (!length) break;
+        if (prefix->type == QuicLongPacketType::Initial) {
+            if (*length < kMinProtectedLength) break;
+            return ids->ToHeader(*prefix);
+        }
+        reader.Skip(*length);
     }
-    const uint8_t source_size = header.ReadU8();
-    const auto source = header.ReadBytes(source_size);
-    if (!header.Ok() || source_size > result.source.bytes.size()) {
-        return std::nullopt;
-    }
-
-    result.destination.size = destination_size;
-    std::copy(destination.begin(), destination.end(), result.destination.bytes.begin());
-    result.source.size = source_size;
-    std::copy(source.begin(), source.end(), result.source.bytes.begin());
-
-    if (result.version == 0) {
-        result.type = QuicLongPacketType::VersionNegotiation;
-        return result;
-    }
-    const auto* version = LookupVersion(result.version);
-    if (!version || (first & 0x40) == 0) {
-        return std::nullopt;
-    }
-    const uint8_t packet_type = static_cast<uint8_t>((first >> 4) & 3);
-    const uint8_t relative_type =
-        static_cast<uint8_t>((packet_type - version->type_initial) & 3);
-    switch (relative_type) {
-        case 0:
-            result.type = QuicLongPacketType::Initial;
-            break;
-        case 1:
-            result.type = QuicLongPacketType::ZeroRtt;
-            break;
-        case 2:
-            result.type = QuicLongPacketType::Handshake;
-            break;
-        case 3:
-            result.type = QuicLongPacketType::Retry;
-            break;
-    }
-    return result;
+    return std::nullopt;
 }
 
 SniffResult SniffTls(std::span<const uint8_t> data) {
@@ -694,48 +730,29 @@ SniffResult QuicSniffer::Sniff(std::span<const uint8_t> data) {
             if (decrypted_initial || valid_long_packet) break;
             return fail();
         }
-        if (remaining.size() < 7) return fail();
         common::ByteReader header(remaining);
-        (void)header.Skip(1);
-        const uint32_t version = header.ReadU32BE();
-        const auto* spec = LookupVersion(version);
-        if (!spec) return fail();
-        const uint8_t packet_type = (remaining[0] >> 4) & 3;
-        const bool is_initial = packet_type == spec->type_initial;
-        // Retry has no Length field and cannot contribute to this Initial.
-        if (packet_type == (version == kV2.ver ? 0 : 3)) {
+        const auto prefix = ReadQuicLongPrefix(header);
+        if (!prefix || !prefix->version) return fail();
+        if (prefix->type == QuicLongPacketType::Retry) {
             if (decrypted_initial || valid_long_packet) break;
             return fail();
         }
 
-        const uint8_t dcid_len = header.ReadU8();
-        const auto dcid = header.ReadBytes(dcid_len);
-        const uint8_t scid_len = header.ReadU8();
-        if (!header.Ok() || dcid_len > dcid_.size() || scid_len > 20 ||
-            !header.Skip(scid_len)) {
-            return fail();
-        }
-        if (is_initial) {
-            const auto token_len = header.ReadQuicVarint();
-            if (!token_len || *token_len > header.Remaining() ||
-                !header.Skip(static_cast<size_t>(*token_len))) {
-                return fail();
-            }
-        }
-        const auto packet_len_opt = header.ReadQuicVarint();
-        if (!packet_len_opt || *packet_len_opt > header.Remaining()) return fail();
-        const uint64_t packet_len = *packet_len_opt;
+        const auto ids = ReadQuicConnectionIds(header);
+        if (!ids) return fail();
+        const auto packet_len = ReadQuicPacketLength(header, prefix->type);
+        if (!packet_len || *packet_len < kMinProtectedLength) return fail();
         const size_t hdr_len = header.Position();
-        const size_t next_offset = offset + hdr_len + static_cast<size_t>(packet_len);
-        // Protected packet numbers and tags require at least this much space
-        // for a header-protection sample, even when the payload is opaque.
-        if (packet_len < 20) return fail();
+        const size_t next_offset = offset + hdr_len + *packet_len;
+        const auto* spec = prefix->version;
+        const uint32_t version = spec->ver;
+        const auto dcid = ids->destination;
         if (datagram_version != 0 &&
             (version != datagram_version || dcid.size() != datagram_dcid.size() ||
              !std::equal(dcid.begin(), dcid.end(), datagram_dcid.begin()))) return fail();
         datagram_version = version;
         datagram_dcid = dcid;
-        if (!is_initial) {
+        if (prefix->type != QuicLongPacketType::Initial) {
             valid_long_packet = true;
             offset = next_offset;
             continue;
@@ -787,8 +804,7 @@ SniffResult QuicSniffer::Sniff(std::span<const uint8_t> data) {
         if (!AesGcmDecrypt(aead_ctx_, aead_ready_, key_, nonce, first,
                 remaining.subspan(1, hdr_len - 1),
                 std::span<const uint8_t>(pn_bytes.data(), pn_len),
-                remaining.subspan(hdr_len + pn_len,
-                                  static_cast<size_t>(packet_len) - pn_len),
+                remaining.subspan(hdr_len + pn_len, *packet_len - pn_len),
                 stack_decrypted, heap_decrypted, decrypted)) {
             if (version_ == 0) {
                 aead_ctx_.Reset();
@@ -798,7 +814,7 @@ SniffResult QuicSniffer::Sniff(std::span<const uint8_t> data) {
         }
         if (version_ == 0) {
             version_ = version;
-            dcid_size_ = dcid_len;
+            dcid_size_ = static_cast<uint8_t>(dcid.size());
             std::copy(dcid.begin(), dcid.end(), dcid_.begin());
         }
         largest_pn_ = std::max(largest_pn_, packet_number);

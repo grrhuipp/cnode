@@ -4,8 +4,10 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string_view>
 
 namespace common {
@@ -19,6 +21,11 @@ struct HysteriaSettings;
 struct StreamSettings;
 class SslContext;
 class InboundTransportStreamHandler;
+
+// 原位覆盖客户端 Initial 所在的数据报；零表示应静默丢弃，不发送空包。
+[[nodiscard]] size_t WriteQuicRefusal(
+    std::span<uint8_t> datagram, uint32_t version,
+    std::span<const uint8_t> client_dcid, std::span<const uint8_t> client_scid) noexcept;
 
 // Cold-path publication gate observed by QUIC listeners during two-phase swap.
 class QuicPublicationGate {

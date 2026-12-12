@@ -9,6 +9,7 @@
 #include "app/stats.hpp"
 #include "app/udp_ingress.hpp"
 #include "common/awaitable_task_group.hpp"
+#include "common/defaults.hpp"
 #include "common/rule.hpp"
 #include "infra/config_types.hpp"
 #include "proxy/outbound.hpp"
@@ -115,6 +116,7 @@ struct AssociationScenario {
     std::vector<common::TargetAddress> sequential;
     routing::UdpCarrier carrier = routing::UdpCarrier::Association;
     bool routed = false;
+    bool block_quic = common::kDefaultBlockQuic;
     routing::SniffConfig sniffing{};
 };
 
@@ -149,7 +151,7 @@ AssociationOutcome RunAssociation(const AssociationScenario& scenario) {
         }},
         io, dns, std::chrono::seconds(1), outbound_tasks);
     app::DefaultDispatcher dispatcher(
-        router, registry, request_policy, session_tracking, dns, load);
+        router, registry, request_policy, session_tracking, dns, load, scenario.block_quic);
 
     app::UdpResourceBudget budget;
     proxy::InboundDatagramOwner owner;
@@ -280,15 +282,17 @@ TEST(UdpFlowIsolation, RoutedLinkEndsOnLastFailedFlow) {
 }
 
 TEST(UdpFlowIsolation, WithoutQuicOverridePerPacketLinkKeepsSingleRoute) {
-    const auto outcome = RunAssociation({.batched = {common::TargetAddress("192.0.2.1", 53),
-                                                     common::TargetAddress("198.51.100.7", 53)},
-                                         .sequential = {}, .carrier = routing::UdpCarrier::PerPacketLink,
-                                         .routed = true,
-                                         .sniffing = {.dest_override = routing::kSniffedTls,
-                                                      .domains_excluded = {}}});
-    EXPECT_TRUE(outcome.ended_before_close);
-    EXPECT_EQ(outcome.error, common::ErrorCode::BLOCKED);
-    EXPECT_EQ(outcome.prepared, 0);
+    for (bool block_quic : {false, true}) {
+        SCOPED_TRACE(block_quic);
+        const auto outcome = RunAssociation({
+            .batched = {common::TargetAddress("192.0.2.1", 53), common::TargetAddress("198.51.100.7", 53)},
+            .sequential = {}, .carrier = routing::UdpCarrier::PerPacketLink,
+            .routed = true, .block_quic = block_quic,
+            .sniffing = {.dest_override = routing::kSniffedTls, .domains_excluded = {}}});
+        EXPECT_TRUE(outcome.ended_before_close);
+        EXPECT_EQ(outcome.error, common::ErrorCode::BLOCKED);
+        EXPECT_EQ(outcome.prepared, 0);
+    }
 }
 
 TEST(UdpFlowIsolation, RoutedPerPacketLinkKeepsItsOtherTarget) {

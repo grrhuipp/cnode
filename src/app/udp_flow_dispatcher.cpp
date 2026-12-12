@@ -11,6 +11,7 @@
 #include "sniff/sniffer.hpp"
 #include "transport/async_stream.hpp"
 #include "transport/async_write_gate.hpp"
+#include "transport/quic_listener.hpp"
 
 #include <asio/as_tuple.hpp>
 #include <asio/deferred.hpp>
@@ -223,8 +224,10 @@ public:
         net::io_context& io_context,
         routing::UdpDispatchPlan plan)
         : parent_(parent), parent_context_(parent_context), stats_(stats),
-          io_context_(io_context), failure_policy_(plan.failure) {
-        if (plan.addressing == routing::UdpAddressing::FixedTarget) {
+          io_context_(io_context), failure_policy_(plan.failure),
+          single_route_(plan.mode == routing::UdpFlowMode::Direct) {
+        // 逐包过滤不改变原来直达链路的选路目标或回包地址。
+        if (single_route_ || plan.addressing == routing::UdpAddressing::FixedTarget) {
             fixed_target_.target = &parent_context.outbound.target;
         }
     }
@@ -315,9 +318,12 @@ public:
     net::awaitable<void> WriteReply(
         std::shared_ptr<UdpRouteFlow> flow,
         common::MultiBuffer payload) {
-        LearnReplyCid(flow, payload);
-        if (!common::SetUdpTarget(payload, *flow->key.target->target)) {
-            throw std::bad_alloc();
+        // 本地拒绝没有出站流，沿用来包地址，与正常下行共用同一写门。
+        if (flow && !single_route_) {
+            LearnReplyCid(flow, payload);
+            if (!common::SetUdpTarget(payload, *flow->key.target->target)) {
+                throw std::bad_alloc();
+            }
         }
         auto lease = write_gate_.TryAcquire();
         if (!lease) lease = co_await write_gate_.Acquire();
@@ -595,6 +601,7 @@ private:
     app::StatsShard& stats_;
     net::io_context& io_context_;
     routing::UdpFailurePolicy failure_policy_;
+    bool single_route_;
     UdpTargetState fixed_target_;
     transport::AsyncWriteGate write_gate_;
     common::SignalChannel room_signal_{io_context_.get_executor(), 1};
@@ -787,7 +794,22 @@ net::awaitable<common::RelayResult> DispatchUdpFlows(
 
             // A full queue may outlive its flow. Re-resolve after each wait,
             // but parse the invariant header only once for this datagram.
-            const auto header = sniff::InspectQuicLongHeader(packet.FrontSpan());
+            const auto header = plan.block_quic
+                ? sniff::FindQuicInitial(packet.FrontSpan())
+                : sniff::InspectQuicLongHeader(packet.FrontSpan());
+            if (plan.block_quic && header) {
+                state->Reject(packet.FrontBuffer()->UDP(), "QUIC blocked", true);
+                const auto size = transport::WriteQuicRefusal(
+                    packet.MutableFrontSpan(), header->version,
+                    {header->destination.bytes.data(), header->destination.size},
+                    {header->source.bytes.data(), header->source.size});
+                if (size != 0) {
+                    auto& buffer = *packet.FrontBuffer();
+                    buffer.end = buffer.start + size;
+                    co_await state->WriteReply({}, std::move(packet));
+                }
+                continue;
+            }
             for (;;) {
                 const auto& target = packet.FrontBuffer()->UDP();
                 auto resolved = state->Resolve(target, packet.FrontSpan(), header);

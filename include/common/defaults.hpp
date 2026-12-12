@@ -8,6 +8,8 @@ namespace common {
 constexpr uint32_t kMaxWorkers = 1024;
 constexpr uint32_t kWorkerMailboxCapacity = 256;
 
+constexpr bool kDefaultBlockQuic = true;
+
 // 资源限制
 constexpr uint32_t kMaxConnections = 0;            // 最大并发连接数（0=不限制）
 constexpr uint32_t kMaxConnectionsPerIP = 0;       // 单 IP 最大连接数（0=不限制）

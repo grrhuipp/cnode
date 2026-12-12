@@ -6,6 +6,7 @@
 #include "app/outbound_handler.hpp"
 #include "infra/runtime_config_types.hpp"
 #include "common/asio_types.hpp"
+#include "common/defaults.hpp"
 #include <cstdint>
 #include <atomic>
 #include <exception>
@@ -42,6 +43,7 @@ struct WorkerRuntimeConfig {
     uint32_t workers = 0;
     uint32_t pressure_threshold = 1;
     uint32_t pressure_idle_timeout = 0;
+    bool block_quic = common::kDefaultBlockQuic;
 };
 
 // ============================================================================

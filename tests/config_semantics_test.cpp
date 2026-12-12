@@ -218,6 +218,23 @@ TEST(ConfigSemantics, RejectsUnknownForcedOutbound) {
     EXPECT_EQ(result.tag, "missing");
 }
 
+TEST(ConfigSemantics, BlockQuicOnlyOptsOutWithBooleanFalse) {
+    const auto parse = [](std::string_view json) {
+        return infra::ParseConfig(
+            infra::parse(json, infra::KeyComparison::AsciiCaseInsensitive).as_object());
+    };
+    const auto implicit = parse("{}");
+    const auto enabled = parse(R"({"BLOCKquic":true})");
+    const auto disabled = parse(R"({"blockQuic":false})");
+    ASSERT_TRUE(implicit && enabled && disabled);
+    EXPECT_TRUE(implicit->block_quic);
+    EXPECT_TRUE(enabled->block_quic);
+    EXPECT_FALSE(disabled->block_quic);
+    for (auto invalid : {R"({"blockQuic":1})", R"({"blockQuic":"true"})", R"({"blockQuic":null})"}) {
+        EXPECT_FALSE(parse(invalid)) << invalid;
+    }
+}
+
 TEST(ConfigSemantics, ConnectionIdleUsesOnlyCanonicalKey) {
     const auto canonical = infra::parse(
         R"({"connIdle":17})", infra::KeyComparison::AsciiCaseInsensitive);

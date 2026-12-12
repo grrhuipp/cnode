@@ -330,13 +330,15 @@ DefaultDispatcher::DefaultDispatcher(
     common::DetectRulePolicy& request_policy,
     app::SessionTrackingState& session_tracking,
     app::DNSWorker& dns_service,
-    app::RequestLoadState& request_load) noexcept
+    app::RequestLoadState& request_load,
+    bool block_quic) noexcept
     : router_(router)
     , outbound_handlers_(outbound_handlers)
     , request_policy_(request_policy)
     , session_tracking_(session_tracking)
     , dns_service_(dns_service)
-    , request_load_(request_load) {}
+    , request_load_(request_load)
+    , block_quic_(block_quic) {}
 
 net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
     net::io_context& io_context,
@@ -376,10 +378,10 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
         }
 
         const auto relay_config = MakeRelayConfig(ctx, timeouts, request_load_.PressureIdleTimeout());
-        const auto plan = policy.PlanUdp(request.udp_carrier);
-        const bool split = ctx.content.network == common::Network::UDP &&
-                           plan.mode == routing::UdpFlowMode::TargetAndQuicCid;
-        auto task = split
+        const auto plan = policy.PlanUdp(request.udp_carrier, block_quic_);
+        const bool inspect_udp = ctx.content.network == common::Network::UDP &&
+            (plan.block_quic || plan.mode == routing::UdpFlowMode::TargetAndQuicCid);
+        auto task = inspect_udp
             ? DispatchUdpFlows(*this, io_context, policy, plan, inbound_link,
                                std::move(request.first_payload), ctx, stats, timeouts, relay_config)
             : DispatchFlow(io_context, policy, inbound_link,
@@ -396,7 +398,7 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
                 throw IoSystemError(net::error::operation_aborted);
             }
             // UDP 关联排空时取消可能只唤醒 join；直达 relay 则会主动关闭读端。
-            if (split) result.error = bridge.Reason();
+            if (inspect_udp) result.error = bridge.Reason();
         }
     } catch (const std::exception& e) {
         result = DispatchFailure(ctx, stats, e.what());

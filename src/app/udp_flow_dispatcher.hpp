@@ -19,8 +19,8 @@ class DefaultDispatcher;
 struct RelayConfig;
 struct StatsShard;
 
-// One authenticated association or QUIC-routable link. Split flows only
-// enter DispatchFlow; they never repeat carrier admission or selection.
+// Inspect datagrams on an authenticated link or association. Filtering alone
+// keeps a single route; split flows never repeat carrier admission.
 net::awaitable<common::RelayResult> DispatchUdpFlows(
     DefaultDispatcher& dispatcher,
     net::io_context& io_context,

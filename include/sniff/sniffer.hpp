@@ -62,6 +62,11 @@ struct QuicLongHeader {
 [[nodiscard]] std::optional<QuicLongHeader> InspectQuicLongHeader(
     std::span<const uint8_t> data) noexcept;
 
+// 按合包边界查找首个结构完整的 Initial；不解密、不要求最小数据报长度。
+// 返回值自持连接 ID，不借用数据报。
+[[nodiscard]] std::optional<QuicLongHeader> FindQuicInitial(
+    std::span<const uint8_t> datagram) noexcept;
+
 // TLS 嗅探（从 ClientHello SNI 扩展中提取域名）
 [[nodiscard]] SniffResult SniffTls(std::span<const uint8_t> data);
 

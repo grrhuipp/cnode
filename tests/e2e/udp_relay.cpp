@@ -12,13 +12,13 @@ struct Case {
 
 class RelayRun {
 public:
-    explicit RelayRun(Case value)
+    explicit RelayRun(Case value, bool force_outbound = false)
         : value(std::move(value)), peer(Socket::BindUdp()), fallback(Socket::BindUdp()),
           dns(Socket::BindUdp(0, IsQuic() ? "127.0.0.1" : "127.77.0.2")), reservation(Native()) {
         port = reservation.port;
         bool isolated = IsIsolation() || EmptyDatagrams();
         Json inbound = {{"tag", "udp-probe"}, {"protocol", "vless"}, {"listen", "127.0.0.1"},
-            {"port", port}, {"routingEnabled", true},
+            {"port", port}, {"routingEnabled", !force_outbound},
             {"settings", {{"clients", Json::array({{{"id", UserId}}})}}},
             {"sniffing", {{"enabled", Sniffing()}}}};
         if (isolated) inbound["settings"]["clients"].push_back({{"id", SecondUser}});
@@ -32,6 +32,7 @@ public:
         Json config = {{"workers", Handoff() ? 4 : 1}, {"timeouts", {{"write", 1}, {"connIdle", 30}, {"downlinkOnly", 1}}},
             {"dns", {{"servers", Json::array({std::string(IsQuic() ? "127.0.0.1:" : "127.77.0.2:") + std::to_string(dns.Port())})}, {"timeout", 10}}},
             {"log", {{"logDir", (root.Path() / "logs").string()}}}};
+        if (force_outbound) inbound["outboundTag"] = "udp-out";
         if (Native() && !this->value.cipher.empty()) {
             size_t size = this->value.cipher == "aes" ? 16 : 32;
             inbound["settings"] = {{"method", this->value.cipher == "aes" ? "2022-blake3-aes-128-gcm" : "2022-blake3-chacha20-poly1305"},
@@ -49,6 +50,7 @@ public:
                 {{"type", "field"}, {"ip", Json::array({"198.18.0.2/32"})}, {"outboundTag", "fallback-out"}},
                 {{"type", "field"}, {"inboundTag", Json::array({"udp-probe"})}, {"outboundTag", "fallback-out"}}})}};
         } else if (IsQuic()) {
+            config["blockQuic"] = false;
             inbound["sniffing"]["routeOnly"] = true;
             inbound["sniffing"]["destOverride"] = Json::array({"quic"});
             outbounds.push_back({{"tag", "fallback-out"}, {"protocol", "shadowsocks"}, {"settings", SsSettings(fallback.Port())}});
@@ -379,6 +381,60 @@ void ExerciseQuicAfterPlain(RelayRun& run, Client& client) {
         plain, packets[0], packets[1], short_packet}));
     EXPECT_FALSE(Readable(run.peer.Fd(), 100ms));
     EXPECT_FALSE(Readable(run.fallback.Fd(), 100ms));
+}
+
+TEST(QuicBlocking, FixedLinkInspectsLaterDatagramsWithoutSniffing) {
+    RelayRun run({"shadowsocks", "stream", {}}, true);
+    Client client(run.port, run.Destination(), false);
+    client.Send("before");
+    run.Echo(run.peer, "before");
+    client.Expect("before");
+
+    // QUIC v2 Initial with the fixed bit cleared and no client source CID.
+    const std::string prefix = BigEndian(0x906b3343cfULL, 5) + "\x08" "12345678" + std::string(2, '\0');
+    const auto initial = [&](size_t size) {
+        const auto length = size - prefix.size() - 2;
+        return prefix + QuicVarint(length) + std::string(length, '\1');
+    };
+    client.Send(initial(1199));
+    client.Send(initial(1200));
+    const auto size = ReadBigEndian(client.socket->ReadExact(2, 3s));
+    ASSERT_GT(size, 15u);
+    ASSERT_LT(size, 1200u);
+    const auto refusal = client.socket->ReadExact(size, 3s);
+    EXPECT_EQ(static_cast<uint8_t>(refusal.front()) & 0xf0, 0xd0);
+    EXPECT_EQ(refusal.substr(1, 14), BigEndian(0x6b3343cf, 4) + std::string("\0\x08" "12345678", 10));
+
+    // An incomplete packet is ordinary UDP, not a second rejection.
+    const auto truncated = initial(1200).substr(0, 1100);
+    client.Send(truncated);
+    run.Echo(run.peer, truncated);
+    client.Expect(truncated);
+    EXPECT_EQ(run.child->Stop(), 0);
+}
+
+TEST(QuicBlocking, NativeAssociationNegotiatesDraftAndStillForwardsOrdinaryUdp443) {
+    RelayRun run({"shadowsocks", "native_plain", {}}, true);
+    Client client(run.port, 443, true);
+    const auto address = SocksAddress(443);
+    const auto ids = std::string("\x08" "12345678" "\x02" "ab", 12);
+    auto initial = BigEndian(0xc0ff00001dULL, 5) + ids + std::string(1, '\0') + QuicVarint(1180);
+    initial.resize(1200, '\1');
+    client.Send(initial);
+    const auto response = LegacyDecrypt(Receive(*client.socket).payload);
+    ASSERT_EQ(response.size(), address.size() + 5 + ids.size() + 8);
+    EXPECT_TRUE(response.starts_with(address));
+    EXPECT_NE(static_cast<uint8_t>(response[address.size()]) & 0x80, 0);
+    EXPECT_EQ(response.substr(address.size() + 1),
+              std::string(4, '\0') + ids.substr(9) + ids.substr(0, 9) +
+              BigEndian(1, 4) + BigEndian(0x6b3343cf, 4));
+
+    client.Send("ordinary");
+    const auto packet = Receive(run.peer);
+    ASSERT_EQ(LegacyDecrypt(packet.payload), address + "ordinary");
+    Reply(run.peer, packet, LegacyEncrypt(address + "reply"));
+    client.Expect("reply");
+    EXPECT_EQ(run.child->Stop(), 0);
 }
 
 class UdpRelay : public testing::TestWithParam<Case> {};

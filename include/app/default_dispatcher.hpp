@@ -2,6 +2,7 @@
 
 #include "routing/dispatcher.hpp"
 #include "app/relay.hpp"
+#include "common/defaults.hpp"
 #include "routing/router.hpp"
 
 #include <cassert>
@@ -76,7 +77,8 @@ public:
         common::DetectRulePolicy& request_policy,
         app::SessionTrackingState& session_tracking,
         app::DNSWorker& dns_service,
-        app::RequestLoadState& request_load) noexcept;
+        app::RequestLoadState& request_load,
+        bool block_quic = common::kDefaultBlockQuic) noexcept;
 
     void SetPublication(const Publication* publication) noexcept { publication_ = publication; }
 
@@ -123,6 +125,7 @@ private:
     app::SessionTrackingState& session_tracking_;
     app::DNSWorker& dns_service_;
     app::RequestLoadState& request_load_;
+    const bool block_quic_;
     const Publication* publication_ = nullptr;
 };
 

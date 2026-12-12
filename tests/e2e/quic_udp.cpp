@@ -13,6 +13,78 @@ std::string UdpWire(uint32_t session, uint16_t packet, uint8_t fragment,
         std::string(target) + std::string(payload);
 }
 
+std::string ReadUdpReply(Peer& peer, uint32_t expected_session, std::string_view expected_source,
+                         uint64_t frame_limit) {
+    std::array<std::string, 256> parts;
+    std::bitset<256> received;
+    uint8_t count = 0;
+    uint16_t packet_id = 0;
+    for (size_t index = 0; count == 0 || index < count; ++index) {
+        const auto wire = peer.ReadDatagram();
+        Require(wire.size() >= 9 && wire.size() < frame_limit, "HY2 frame exceeds peer budget");
+        const auto view = std::string_view(wire);
+        Require(ReadBigEndian(view.substr(0, 4)) == expected_session, "HY2 reply changed session");
+        const auto current_packet = static_cast<uint16_t>(ReadBigEndian(view.substr(4, 2)));
+        const auto current_count = static_cast<uint8_t>(wire[7]);
+        const auto fragment = current_count == 1 ? uint8_t{0} : static_cast<uint8_t>(wire[6]);
+        if (count == 0) { count = current_count; packet_id = current_packet; }
+        Require(count != 0 && current_count == count && current_packet == packet_id &&
+            fragment < count && !received.test(fragment), "HY2 fragment identity changed");
+        const size_t width = size_t{1} << (static_cast<uint8_t>(wire[8]) >> 6);
+        Require(width <= wire.size() - 8, "truncated HY2 address length");
+        size_t length = static_cast<uint8_t>(wire[8]) & 0x3f;
+        for (size_t byte = 1; byte < width; ++byte)
+            length = (length << 8) | static_cast<uint8_t>(wire[8 + byte]);
+        Require(length <= wire.size() - 8 - width, "truncated HY2 reply address");
+        Require(view.substr(8 + width, length) == expected_source,
+            "HY2 fragment lost its source address");
+        parts[fragment] = view.substr(8 + width + length);
+        received.set(fragment);
+    }
+    std::string result;
+    for (size_t fragment = 0; fragment < count; ++fragment) result += parts[fragment];
+    return result;
+}
+
+TEST(QuicUdp, DefaultBlockQuicRefusesInnerInitialAndKeepsHysteriaSessionUsable) {
+    TempDir root;
+    auto target = Socket::BindUdp();
+    auto relay = Socket::BindUdp();
+    auto reservation = Socket::ReserveUdp();
+    const auto port = reservation.Port();
+    Configure(root.Path(), HysteriaInbound(port),
+        {{"protocol", "freedom"}, {"settings", Json::object()}});
+    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    server.WaitForServerStart();
+
+    constexpr uint64_t frame_limit = 65535;
+    Peer carrier(port, "smoke-secret", frame_limit);
+    Peer client(Peer::InitialPath{relay.Port()});
+    client.Pump(Milliseconds::zero());
+    const auto initial = udp::Receive(relay);
+    ASSERT_GE(initial.payload.size(), 1200u);
+    const auto address = "127.0.0.1:" + std::to_string(target.Port());
+    constexpr uint32_t session = 0x10203040;
+    // Neither HY2 fragment alone is large enough to trigger a QUIC response.
+    const std::string_view payload = initial.payload;
+    carrier.SendDatagram(UdpWire(session, 1, 0, 2, address, payload.substr(0, 600)));
+    carrier.SendDatagram(UdpWire(session, 1, 1, 2, {}, payload.substr(600)));
+    udp::Reply(relay, initial, ReadUdpReply(carrier, session, address, frame_limit));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!client.Closed() && std::chrono::steady_clock::now() < deadline) client.Pump();
+    ASSERT_TRUE(client.Closed());
+    EXPECT_EQ(client.ReceivedClose().type, NGTCP2_CCERR_TYPE_TRANSPORT);
+    EXPECT_EQ(client.ReceivedClose().error_code, NGTCP2_CONNECTION_REFUSED);
+
+    carrier.SendDatagram(UdpWire(session, 2, 0, 1, address, "ordinary"));
+    const auto request = udp::Receive(target);
+    ASSERT_EQ(request.payload, "ordinary");
+    udp::Reply(target, request, "still-open");
+    EXPECT_EQ(ReadUdpReply(carrier, session, address, frame_limit), "still-open");
+    EXPECT_EQ(server.Stop(), 0);
+    EXPECT_FALSE(udp::Readable(target.Fd(), Milliseconds::zero()));
+}
+
 class QuicUdpFrameBudget : public ::testing::TestWithParam<uint64_t> {};
 
 TEST_P(QuicUdpFrameBudget, DownlinkRestoresFlowTargetWithinPeerFrameBudget) {
@@ -38,37 +110,6 @@ TEST_P(QuicUdpFrameBudget, DownlinkRestoresFlowTargetWithinPeerFrameBudget) {
         return (ipv6 ? "[" + std::string(host) + "]" : std::string(host)) + ":54321";
     };
     std::map<std::string, udp::Datagram, std::less<>> origins;
-    auto read_reply = [&](uint32_t expected_session, std::string_view expected_source) {
-        std::array<std::string, 256> parts;
-        std::bitset<256> received;
-        uint8_t count = 0;
-        uint16_t packet_id = 0;
-        for (size_t index = 0; count == 0 || index < count; ++index) {
-            const auto wire = peer.ReadDatagram();
-            Require(wire.size() >= 9 && wire.size() < frame_limit, "HY2 frame exceeds peer budget");
-            const auto view = std::string_view(wire);
-            Require(ReadBigEndian(view.substr(0, 4)) == expected_session, "HY2 reply changed session");
-            const auto current_packet = static_cast<uint16_t>(ReadBigEndian(view.substr(4, 2)));
-            const auto current_count = static_cast<uint8_t>(wire[7]);
-            const auto fragment = current_count == 1 ? uint8_t{0} : static_cast<uint8_t>(wire[6]);
-            if (count == 0) { count = current_count; packet_id = current_packet; }
-            Require(count != 0 && current_count == count && current_packet == packet_id &&
-                fragment < count && !received.test(fragment), "HY2 fragment identity changed");
-            const size_t width = size_t{1} << (static_cast<uint8_t>(wire[8]) >> 6);
-            Require(width <= wire.size() - 8, "truncated HY2 address length");
-            size_t length = static_cast<uint8_t>(wire[8]) & 0x3f;
-            for (size_t byte = 1; byte < width; ++byte)
-                length = (length << 8) | static_cast<uint8_t>(wire[8 + byte]);
-            Require(length <= wire.size() - 8 - width, "truncated HY2 reply address");
-            Require(view.substr(8 + width, length) == expected_source,
-                "HY2 fragment lost its source address");
-            parts[fragment] = view.substr(8 + width + length);
-            received.set(fragment);
-        }
-        std::string result;
-        for (size_t fragment = 0; fragment < count; ++fragment) result += parts[fragment];
-        return result;
-    };
     auto send_request = [&](uint32_t session_id, std::string_view target_host, std::string_view request) {
         const auto target = target_text(target_host);
         peer.SendDatagram(UdpWire(session_id, 7, 0, 1, target, request));
@@ -90,7 +131,7 @@ TEST_P(QuicUdpFrameBudget, DownlinkRestoresFlowTargetWithinPeerFrameBudget) {
     };
     auto exchange = [&](std::string_view target_host, std::string_view request, std::string_view response) {
         reply_from_other_source(send_request(session, target_host, request), response);
-        EXPECT_EQ(read_reply(session, target_text(target_host)), response);
+        EXPECT_EQ(ReadUdpReply(peer, session, target_text(target_host), frame_limit), response);
     };
     const std::string_view long_host = frame_limit == 18 ? std::string_view("a") : std::string_view(host);
     const auto response = frame_limit == 18 || frame_limit == 272
@@ -107,7 +148,7 @@ TEST_P(QuicUdpFrameBudget, DownlinkRestoresFlowTargetWithinPeerFrameBudget) {
         const std::string_view sibling_host = frame_limit == 18 ? "c" : "127.0.0.1";
         const std::string_view sibling_reply = frame_limit == 18 ? "" : "sibling-usable";
         reply_from_other_source(send_request(sibling, sibling_host, "sibling-request"), sibling_reply);
-        EXPECT_EQ(read_reply(sibling, target_text(sibling_host)), sibling_reply);
+        EXPECT_EQ(ReadUdpReply(peer, sibling, target_text(sibling_host), frame_limit), sibling_reply);
     }
     EXPECT_FALSE(peer.Closed());
     EXPECT_EQ(server.Stop(), 0);

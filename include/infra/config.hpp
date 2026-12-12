@@ -102,6 +102,7 @@ struct Config {
     std::vector<StaticInboundConfig> static_inbounds;
     std::vector<OutboundSourceConfig> outbounds;
     uint32_t workers = 0;  // 加载时将 0 归一化为可用 CPU 核心数。
+    bool block_quic = common::kDefaultBlockQuic;
     std::filesystem::path config_dir;
 };
 

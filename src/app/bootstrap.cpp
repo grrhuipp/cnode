@@ -355,6 +355,7 @@ WorkerRuntimeConfig MakeWorkerRuntimeConfig(
         routing, geo_database);
     runtime_config.outbounds = std::move(outbounds);
     runtime_config.workers = config.workers;
+    runtime_config.block_quic = config.block_quic;
     runtime_config.pressure_threshold = ComputePressureThreshold(config);
     runtime_config.pressure_idle_timeout = ComputePressureIdleTimeout(runtime_config);
     return runtime_config;

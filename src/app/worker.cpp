@@ -574,7 +574,7 @@ void Worker::RuntimeState::Start(Worker& worker) {
         config->outbounds, io_context, dns, timeouts.DialTimeout(), *outbound_tasks);
     dispatcher = std::make_unique<app::DefaultDispatcher>(
         *router, *outbound_handlers, *detect_rule_policy,
-        *session_tracking, dns, request_load);
+        *session_tracking, dns, request_load, config->block_quic);
     started = true;
     startup_config.reset();
 }
