@@ -1,7 +1,7 @@
 #include "../outbound_endpoint_base.hpp"
+#include "../blake3.hpp"
 #include <openssl/mem.h>
 #include <openssl/rand.h>
-#include "common/blake3.hpp"
 #include "proxy/outbound.hpp"
 #include "vless_codec.hpp"
 #include "vless_encryption.hpp"
@@ -523,7 +523,7 @@ struct VlessOutboundHandler::Session final : OutboundSession {
                 for (size_t i = 0; i < assoc_bytes.size(); ++i) {
                     assoc_bytes[i] = static_cast<uint8_t>((assoc_id >> ((7 - i) * 8)) & 0xFFu);
                 }
-                common::Blake3DeriveKey(
+                Blake3DeriveKey(
                     "cnode vless xudp global id",
                     {kXudpBaseKey, assoc_bytes},
                     gid);

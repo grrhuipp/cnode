@@ -190,10 +190,10 @@ std::optional<app::UserSet> BuildUsers(
         });
 }
 
-app::ProxyRegistration Registration() {
+app::ProxyRegistration Registration(transport::TcpListenerMode tcp) {
     app::ProxyRegistration registration;
     registration.user_protocol = app::UserProtocol::Hysteria;
-    registration.datagram_transport = app::DatagramTransport::Quic;
+    registration.listeners = {.tcp = tcp, .datagram = transport::DatagramTransport::Quic};
     registration.traits = {.mailbox_email_defaults_to_tag = true, .requires_tls = true};
     registration.create_quic_listener = +[](uint32_t worker_id,
                                             uint32_t worker_count,
@@ -210,16 +210,14 @@ app::ProxyRegistration Registration() {
 }  // namespace
 
 void RegisterHysteriaInbounds() {
-    auto v1 = Registration();
-    v1.tcp_listener = app::TcpListenerMode::None;
+    auto v1 = Registration(transport::TcpListenerMode::None);
     v1.prepare_settings = [](std::string_view, const infra::InboundProtocolSettings& config,
                              transport::StreamSettings& stream_settings) {
         return PrepareSettings(transport::HysteriaVersion::V1, config, stream_settings);
     };
     app::RegisterProxy(common::kHysteria, std::move(v1));
 
-    auto v2 = Registration();
-    v2.tcp_listener = app::TcpListenerMode::AcceptClose;
+    auto v2 = Registration(transport::TcpListenerMode::AcceptClose);
     v2.prepare_settings = [](std::string_view, const infra::InboundProtocolSettings& config,
                              transport::StreamSettings& stream_settings) {
         return PrepareSettings(transport::HysteriaVersion::V2, config, stream_settings);

@@ -791,7 +791,7 @@ net::awaitable<void> RunSubDispatch(
             co_return;
         }
         routing::DispatchRequest request{link};
-        request.udp_addressing = routing::UdpAddressing::SingleLink;
+        request.udp_carrier = routing::UdpCarrier::PerPacketLink;
         if (!co_await app::DispatchAdmittedSubstream(
                 environment, dispatcher, io_context, settings.dispatch_policy,
                 std::move(request), sub->ctx, stats, timeouts)) {

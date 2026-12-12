@@ -1,19 +1,22 @@
 #include <gtest/gtest.h>
 
 #include "app/inbound_handler.hpp"
+#include "app/prepared_inbound.hpp"
 #include "app/user_online_tracker.hpp"
 #include "transport/quic_listener.hpp"
 #include "app/relay.hpp"
 #include "app/stats.hpp"
 #include "app/user_store.hpp"
 #include "app/outbound_handler.hpp"
-#include "infra/config_types.hpp"
+#include "infra/config.hpp"
 #include "proxy/inbound.hpp"
 #include "transport/async_stream.hpp"
 #include "common/awaitable_task_group.hpp"
+#include "common/constants.hpp"
 #include "worker_coordinator_fixture.hpp"
 #include "datagram_only_test_inbound.hpp"
 
+#include <array>
 #include <stdexcept>
 #include <tuple>
 
@@ -131,8 +134,8 @@ TEST_P(InvalidInboundRegistration, RejectsIncompleteRegistration) {
     switch (GetParam()) {
         case InvalidInbound::EmptyName: protocol.clear(); break;
         case InvalidInbound::MissingQuicFactory:
-            registration.datagram_transport = ::app::DatagramTransport::Quic;
-            registration.tcp_listener = ::app::TcpListenerMode::None;
+            registration.listeners = {.tcp = ::transport::TcpListenerMode::None,
+                                      .datagram = ::transport::DatagramTransport::Quic};
             break;
         case InvalidInbound::OrphanQuicFactory:
             registration.create_quic_listener = [](uint32_t, uint32_t, ::net::io_context&,
@@ -141,7 +144,7 @@ TEST_P(InvalidInboundRegistration, RejectsIncompleteRegistration) {
             };
             break;
         case InvalidInbound::MissingPacketFactory:
-            registration.datagram_transport = ::app::DatagramTransport::Packet;
+            registration.listeners.datagram = ::transport::DatagramTransport::Packet;
             break;
         case InvalidInbound::OrphanPacketFactory:
             registration.create_datagram_handler = &CreateDatagramHandler;
@@ -152,15 +155,15 @@ TEST_P(InvalidInboundRegistration, RejectsIncompleteRegistration) {
             registration.user_protocol = ::app::UserProtocol::Vmess;
             break;
         case InvalidInbound::QuicRequiredTcp:
-            registration.datagram_transport = ::app::DatagramTransport::Quic;
-            registration.tcp_listener = ::app::TcpListenerMode::Required;
+            registration.listeners = {.tcp = ::transport::TcpListenerMode::Required,
+                                      .datagram = ::transport::DatagramTransport::Quic};
             registration.create_quic_listener = [](uint32_t, uint32_t, ::net::io_context&,
                 ::app::DatagramSessionEnvironment) -> std::unique_ptr<::transport::QuicListener> {
                 return {};
             };
             break;
         case InvalidInbound::NonQuicNonRequiredTcp:
-            registration.tcp_listener = ::app::TcpListenerMode::AcceptClose;
+            registration.listeners.tcp = ::transport::TcpListenerMode::AcceptClose;
             break;
     }
     EXPECT_THROW(::app::RegisterProxy(protocol, registration), std::invalid_argument);
@@ -193,8 +196,9 @@ TEST(ProtocolRegistration, DuplicateInboundDoesNotReplacePublishedFactory) {
     auto limiter = ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
     ::app::UserOnlineTracker tracker(*coordinator.Get());
     ::app::StatsShard stats;
+    const ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment environment{
-        *coordinator.Get(), *limiter, tracker, stats};
+        *coordinator.Get(), *limiter, tracker, stats, user_views};
     ::app::InboundHandlerRegistry registry(environment);
     EXPECT_TRUE(registry.NewHandler({.tag = "lifecycle-inbound", .protocol = "lifecycle-inbound", .settings = {}}));
 }
@@ -202,30 +206,72 @@ TEST(ProtocolRegistration, DuplicateInboundDoesNotReplacePublishedFactory) {
 TEST(ProtocolRegistration, PreservesRegisteredTraitsAndQuicFactoryCapability) {
     using namespace ::app;
     auto registration = InboundRegistration();
-    registration.datagram_transport = DatagramTransport::Quic;
-    registration.tcp_listener = TcpListenerMode::None;
+    registration.listeners = {.tcp = transport::TcpListenerMode::None,
+                              .datagram = transport::DatagramTransport::Quic};
     registration.traits = {.mailbox_email_defaults_to_tag = true, .requires_tls = true};
     registration.create_quic_listener = [](uint32_t, uint32_t, ::net::io_context&,
         ::app::DatagramSessionEnvironment) -> std::unique_ptr<::transport::QuicListener> {
         return {};
     };
     EXPECT_NO_THROW(RegisterProxy("lifecycle-quic-traits", registration));
-    EXPECT_EQ(RegisteredDatagramTransport("lifecycle-quic-traits"), DatagramTransport::Quic);
-    EXPECT_EQ(RegisteredTcpListenerMode("lifecycle-quic-traits"), TcpListenerMode::None);
-    registration.tcp_listener = TcpListenerMode::AcceptClose;
+    const auto quic = RegisteredListeners("lifecycle-quic-traits").value();
+    EXPECT_EQ(quic.datagram, transport::DatagramTransport::Quic);
+    EXPECT_EQ(quic.tcp, transport::TcpListenerMode::None);
+    registration.listeners.tcp = transport::TcpListenerMode::AcceptClose;
     EXPECT_NO_THROW(RegisterProxy("lifecycle-quic-probe-traits", registration));
-    EXPECT_EQ(RegisteredTcpListenerMode("lifecycle-quic-probe-traits"), TcpListenerMode::AcceptClose);
+    EXPECT_EQ(RegisteredListeners("lifecycle-quic-probe-traits").value().tcp,
+              transport::TcpListenerMode::AcceptClose);
     const auto traits = RegisteredProtocolTraits("lifecycle-quic-traits");
     EXPECT_TRUE(traits.mailbox_email_defaults_to_tag);
     EXPECT_TRUE(traits.requires_tls);
     RegisterProxy("lifecycle-default-traits", InboundRegistration());
-    EXPECT_EQ(RegisteredTcpListenerMode("lifecycle-default-traits"), TcpListenerMode::Required);
+    EXPECT_TRUE(RegisteredListeners("lifecycle-default-traits").value().RequiresTcp());
     const auto defaults = RegisteredProtocolTraits("lifecycle-default-traits");
     EXPECT_FALSE(defaults.mailbox_email_defaults_to_tag);
     EXPECT_FALSE(defaults.requires_tls);
     const auto unknown = RegisteredProtocolTraits("lifecycle-unknown-traits");
     EXPECT_FALSE(unknown.mailbox_email_defaults_to_tag);
     EXPECT_FALSE(unknown.requires_tls);
+}
+
+TEST(ProtocolRegistration, AliasesUseRegisteredSocketsForValidationAndPreparation) {
+    using namespace ::app;
+    auto registration = InboundRegistration();
+    registration.user_protocol = UserProtocol::Vmess;
+    registration.build_users = &BuildVmessUsers;
+    registration.listeners = {.tcp = transport::TcpListenerMode::AcceptClose,
+                              .datagram = transport::DatagramTransport::Quic};
+    registration.create_quic_listener = [](uint32_t, uint32_t, net::io_context&,
+        DatagramSessionEnvironment) -> std::unique_ptr<transport::QuicListener> {
+        throw std::logic_error("configuration preparation must not open listeners");
+    };
+    RegisterProxy("probe-alias", registration);
+    registration.listeners = {.datagram = transport::DatagramTransport::Packet};
+    registration.create_quic_listener = nullptr;
+    registration.create_datagram_handler = &CreateDatagramHandler;
+    RegisterProxy("packet-alias", registration);
+
+    infra::StaticInboundConfig probe;
+    probe.protocol = "probe-alias";
+    probe.tags = {"probe"};
+    probe.port = common::kTestPort;
+    probe.users.resize(1);
+    const auto prepared = PrepareStartupInbounds({probe}, true);
+    ASSERT_EQ(prepared.size(), 2u);
+    const auto probe_claim = prepared.front().binding.Claim();
+    EXPECT_FALSE(probe_claim.uses_tcp);
+    EXPECT_TRUE(probe_claim.uses_udp);
+    EXPECT_FALSE(probe_claim.ConflictsWith(prepared.back().binding.Claim()));
+
+    auto packet = probe;
+    packet.protocol = "packet-alias";
+    packet.tags = {"packet"};
+    const auto packet_claim = PrepareStartupInbounds({packet}, false).front().binding.Claim();
+    EXPECT_TRUE(packet_claim.ConflictsWith(probe_claim));
+    EXPECT_TRUE(packet_claim.ConflictsWith(prepared.back().binding.Claim()));
+    const std::array sources{probe, packet};
+    EXPECT_EQ(infra::ValidateStaticInboundSemantics(sources, RegisteredListeners).error,
+              infra::StaticInboundSemanticError::DuplicateEndpoint);
 }
 
 enum class DatagramBuild { Unknown, Unsupported, Failed, Ready };
@@ -245,12 +291,12 @@ TEST_P(DatagramRegistration, ReportsCapabilityAndConstructionOutcome) {
         case DatagramBuild::Failed:
             protocol = "lifecycle-failed-udp";
             registration.create_datagram_handler = &FailDatagramHandler;
-            registration.datagram_transport = DatagramTransport::Packet;
+            registration.listeners.datagram = transport::DatagramTransport::Packet;
             break;
         case DatagramBuild::Ready:
             protocol = "lifecycle-ready-udp";
             registration.create_datagram_handler = &CreateDatagramHandler;
-            registration.datagram_transport = DatagramTransport::Packet;
+            registration.listeners.datagram = transport::DatagramTransport::Packet;
             expected = DatagramHandlerBuildStatus::Ready;
             break;
     }
@@ -260,7 +306,8 @@ TEST_P(DatagramRegistration, ReportsCapabilityAndConstructionOutcome) {
     auto limiter = ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
     ::app::UserOnlineTracker tracker(*coordinator.Get());
     ::app::StatsShard stats;
-    const AdmissionEnvironment environment{*coordinator.Get(), *limiter, tracker, stats};
+    const UserStore::WorkerViews user_views;
+    const AdmissionEnvironment environment{*coordinator.Get(), *limiter, tracker, stats, user_views};
     InboundHandlerRegistry registry(environment);
     const BuildRequest request{.tag = {}, .protocol = protocol, .settings = {}};
     auto result = registry.NewDatagramHandler(request);
@@ -294,19 +341,18 @@ TEST(ProtocolRegistration, AliasUsesRegisteredCredentialTypeForPublicationAndRem
         ~ClearUsers() {
             auto empty = UserStore::PrepareClearUsers(UserProtocol::Vmess, "lifecycle-alias-users");
             UserStore::CommitSnapshot(std::move(empty));
-            UserStore::ClearWorkerView();
         }
     } cleanup;
     auto published = UserStore::PrepareUsers(request.tag, *users);
     auto view = UserStore::PrepareWorkerView(published);
     UserStore::CommitSnapshot(std::move(published));
-    UserStore::InstallWorkerView(std::move(view));
-    EXPECT_FALSE(UserStore::VmessUsers(request.tag).empty());
+    UserStore::WorkerViews views(std::move(view));
+    EXPECT_FALSE(views.VmessUsers(request.tag).empty());
     auto cleared = UserStore::PrepareClearUsers(*protocol, request.tag);
     view = UserStore::PrepareWorkerView(cleared);
     UserStore::CommitSnapshot(std::move(cleared));
-    UserStore::InstallWorkerView(std::move(view));
-    EXPECT_TRUE(UserStore::VmessUsers(request.tag).empty());
+    views.Install(std::move(view));
+    EXPECT_TRUE(views.VmessUsers(request.tag).empty());
 }
 
 TEST(ProtocolRegistration, RejectsCredentialBuilderReturningDifferentProtocol) {

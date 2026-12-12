@@ -14,6 +14,7 @@
 
 #include <asio/co_spawn.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/use_future.hpp>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -78,21 +79,25 @@ private:
 };
 
 void RegisterProtocol() {
-    app::RegisterProxy(kProtocol, {
-        .user_protocol = std::nullopt,
-        .create_tcp_handler = [](const app::AdmissionEnvironment& environment,
-                                 const app::BuildRequest&) -> std::unique_ptr<proxy::Inbound> {
-            auto* limiter = &environment.limiter;
-            EXPECT_TRUE(fixture) << "factory did not receive the shared limiter";
-            if (!fixture) throw std::runtime_error("missing admission fixture");
-            if (fixture->created == 0) {
-                fixture->limiter = limiter->weak_from_this();
-            } else {
-                EXPECT_EQ(fixture->limiter.lock().get(), limiter) << "handler replacement changed the live admission actor";
-            }
-            return std::make_unique<HoldingInbound>(environment, *fixture);
-        },
-    });
+    static const auto registered = [] {
+        app::RegisterProxy(kProtocol, {
+            .user_protocol = std::nullopt,
+            .create_tcp_handler = [](const app::AdmissionEnvironment& environment,
+                                     const app::BuildRequest&) -> std::unique_ptr<proxy::Inbound> {
+                auto* limiter = &environment.limiter;
+                if (!fixture) throw std::runtime_error("missing admission fixture");
+                if (fixture->created == 0) {
+                    fixture->limiter = limiter->weak_from_this();
+                } else {
+                    EXPECT_EQ(fixture->limiter.lock().get(), limiter)
+                        << "handler replacement changed the live admission actor";
+                }
+                return std::make_unique<HoldingInbound>(environment, *fixture);
+            },
+        });
+        return true;
+    }();
+    (void)registered;
 }
 
 net::awaitable<void> Pause(net::io_context& io) {
@@ -100,42 +105,43 @@ net::awaitable<void> Pause(net::io_context& io) {
     co_await timer.async_wait(net::use_awaitable);
 }
 
-net::awaitable<app::InboundInstallFailure> TryPublishListener(
-    app::Worker& worker, const std::string& tag, uint16_t port, std::string_view previous_tag = {}) {
+app::InboundInstallFailure StageListener(
+    app::Worker& worker, const std::shared_ptr<const app::Publication>& publication,
+    const std::string& tag, uint16_t port, std::string_view previous_tag = {}) {
     const auto listen = transport::InboundListen::Parse("127.0.0.1");
     if (!listen) throw std::runtime_error("invalid loopback fixture address");
     const app::PreparedInbound inbound{
-        .binding = {.port = port, .protocol = std::string(kProtocol), .tag = tag, .listen = *listen},
+        .binding = {.port = port, .protocol = std::string(kProtocol), .tag = tag,
+                    .listen = *listen, .listeners = app::RegisteredListeners(kProtocol).value()},
         .receiver = {
             .inbound_tag = tag, .inbound_tags = {}, .protocol = std::string(kProtocol),
             .stream_settings = {},
             .dispatch_policy = {{}, routing::ForceOutbound{"unused"}},
             .proxy_protocol = transport::ProxyProtocolMode::Off},
-        .build_request = {.tag = tag, .protocol = std::string(kProtocol), .settings = {}}};
+        .build_request = {.tag = tag, .protocol = std::string(kProtocol), .settings = {}},
+        .users = {}};
     const app::WorkerPublication candidate{
-        .tag = inbound.binding.tag, .previous_tag = previous_tag, .inbound = &inbound};
+        .tag = inbound.binding.tag, .previous_tag = previous_tag, .inbound = &inbound, .rules = {}};
+    return worker.PreparePublication(publication, candidate, {}).failure;
+}
+
+app::InboundInstallFailure TryPublishListener(
+    app::Worker& worker, const std::string& tag, uint16_t port, std::string_view previous_tag = {}) {
     auto publication = std::make_shared<app::Publication>();
-    const auto result = worker.PreparePublication(publication, candidate, {});
-    const bool ready = result.failure == app::InboundInstallFailure::None;
-    if (ready) publication->Commit();
-    co_await worker.FinishPublication(ready);
-    co_return result.failure;
+    const auto failure = StageListener(worker, publication, tag, port, previous_tag);
+    if (failure == app::InboundInstallFailure::None) publication->Commit();
+    else publication->Rollback();
+    worker.FinishPublication(*publication);
+    return failure;
 }
 
-net::awaitable<void> PublishListener(
-    app::Worker& worker, std::string tag, uint16_t port, std::string_view previous_tag = {}) {
-    if (co_await TryPublishListener(worker, tag, port, previous_tag) != app::InboundInstallFailure::None) {
-        throw std::runtime_error("TCP fixture listener failed");
-    }
-}
-
-net::awaitable<uint16_t> Listen(net::io_context& io, app::Worker& worker, std::string tag) {
+uint16_t Listen(net::io_context& io, app::Worker& worker, const std::string& tag) {
     for (unsigned attempt = 0; attempt < 32; ++attempt) {
         tcp::acceptor reservation(io, {net::ip::address_v4::loopback(), 0});
         const auto port = reservation.local_endpoint().port();
         reservation.close();
-        const auto failure = co_await TryPublishListener(worker, tag, port);
-        if (failure == app::InboundInstallFailure::None) co_return port;
+        const auto failure = TryPublishListener(worker, tag, port);
+        if (failure == app::InboundInstallFailure::None) return port;
         if (failure != app::InboundInstallFailure::TcpListen) break;
     }
     throw std::runtime_error("TCP fixture listener failed");
@@ -169,6 +175,62 @@ net::awaitable<tcp::socket> Connect(net::io_context& io, uint16_t port, bool adm
     }
 }
 
+TEST(WorkerPublication, DelayedRollbackAndCommitCannotFinalizeAnotherListener) {
+    RegisterProtocol();
+    net::io_context io;
+    WorkerCoordinatorFixture coordinator(io);
+    app::DNSWorker dns(io, app::DnsConfig{.servers = {{net::ip::address_v4::loopback(), 53}}}, 8);
+    app::StatsShard stats;
+    FixtureState state;
+    fixture = &state;
+    struct ResetFixture {
+        ~ResetFixture() { fixture = nullptr; }
+    } reset;
+    app::Worker worker(0, io, {}, stats, dns, coordinator.Get());
+    const auto exercise = [&]() -> net::awaitable<void> {
+        std::exception_ptr failure;
+        try {
+            worker.StartRuntime();
+            const auto local = net::ip::address_v4::loopback();
+            const auto stage = [&](const char* tag, const auto& gate) {
+                tcp::acceptor reserve(io, {local, 0});
+                const auto port = reserve.local_endpoint().port();
+                reserve.close();
+                if (StageListener(worker, gate, tag, port) != app::InboundInstallFailure::None)
+                    throw std::runtime_error("listener staging failed");
+                return port;
+            };
+            auto first = std::make_shared<app::Publication>();
+            stage("discarded", first);
+            auto second = std::make_shared<app::Publication>();
+            EXPECT_THROW((void)worker.PreparePublication(second, {}, {}), std::logic_error);
+            first->Rollback();
+            const auto live = stage("live", second);
+            worker.FinishPublication(*first);
+            second->Commit();
+            auto third = std::make_shared<app::Publication>();
+            const auto aborted = stage("aborted", third);
+            worker.FinishPublication(*second);
+            third->Rollback();
+            worker.FinishPublication(*third);
+
+            auto client = co_await Connect(io, live, true);
+            tcp::acceptor reclaimed(io, {local, aborted});
+            EXPECT_EQ(reclaimed.local_endpoint().port(), aborted);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        worker.RequestStop();
+        co_await worker.AsyncJoin();
+        co_await coordinator.Finish();
+        if (failure) std::rethrow_exception(failure);
+    };
+    auto result = net::co_spawn(io, exercise(), net::use_future);
+    io.run();
+    result.get();
+    EXPECT_EQ(state.created, state.destroyed);
+}
+
 net::awaitable<void> WaitActive(net::io_context& io, app::Worker& worker, uint32_t expected) {
     const auto deadline = std::chrono::steady_clock::now() + 3s;
     while (worker.CollectRuntimeStats(false).active_connections != expected) {
@@ -186,8 +248,8 @@ net::awaitable<void> Exercise(net::io_context& io, app::Worker& worker, FixtureS
     std::optional<tcp::socket> shutdown_client;
     try {
         worker.StartRuntime();
-        const auto first_port = co_await Listen(io, worker, "first");
-        const auto second_port = co_await Listen(io, worker, "second");
+        const auto first_port = Listen(io, worker, "first");
+        const auto second_port = Listen(io, worker, "second");
         auto first = co_await Connect(io, first_port, true);
         ready.fetch_add(1, std::memory_order_release);
         const auto deadline = std::chrono::steady_clock::now() + 3s;
@@ -205,7 +267,8 @@ net::awaitable<void> Exercise(net::io_context& io, app::Worker& worker, FixtureS
         if (replace_handler) {
             // Reconfiguration must preserve reservations held by live sessions.
             worker.StartRuntime();
-            co_await PublishListener(worker, "first", first_port, "first");
+            EXPECT_EQ(TryPublishListener(worker, "first", first_port, "first"),
+                      app::InboundInstallFailure::None);
             co_await WaitActive(io, worker, 1);
             auto after_replace = co_await Connect(io, second_port, !limited);
             after_replace.close();
@@ -224,7 +287,7 @@ net::awaitable<void> Exercise(net::io_context& io, app::Worker& worker, FixtureS
         first.close();
         co_await WaitActive(io, worker, 0);
         shutdown_client.emplace(co_await Connect(io, second_port, true));
-        (void)co_await Listen(io, worker, "idle");
+        (void)Listen(io, worker, "idle");
     } catch (...) {
         failure = std::current_exception();
     }

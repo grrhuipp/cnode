@@ -69,7 +69,8 @@ struct alignas(64) VmessHotUserCache {
 
 // 通过 AuthID 查找用户，限定 tag（优化：O(N_tag) 而非 O(N_total)）
 [[nodiscard]] std::shared_ptr<const app::UserStore::VmessCredential>
-FindByAuthIDForTag(std::string_view tag,
+FindByAuthIDForTag(const app::UserStore::WorkerViews& users,
+                   std::string_view tag,
                    const uint8_t* auth_id,
                    int64_t* out_timestamp = nullptr,
                    VmessHotUserCache* hot_cache = nullptr);
@@ -461,6 +462,7 @@ public:
     // This step authenticates/decrypts syntax only. The inbound handshake must
     // await proxy::RegisterSessionIfNew before accepting or dispatching it.
     std::pair<std::optional<VMessRequest>, size_t> DecodeRequestHeader(
+        const app::UserStore::WorkerViews& users,
         const uint8_t* data,
         size_t len,
         uint64_t trace_conn_id = 0);

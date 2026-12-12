@@ -87,12 +87,6 @@ struct TimeoutsConfig;
 }  // namespace infra
 
 namespace routing {
-class Dispatcher;
-struct DispatchPolicy;
-class DispatchRequest;
-}
-
-namespace routing {
 
 // Dispatcher-owned outbound selection policy. Both alternatives require an
 // explicit target, so a receiver cannot accidentally inherit mutable process
@@ -121,20 +115,54 @@ struct RouteWithFallback {
 
 using OutboundSelectionPolicy = std::variant<ForceOutbound, RouteWithFallback>;
 
-// Immutable after receiver preparation. Inbound handlers, Mux children and
-// native UDP sessions pass only this narrow hot-path contract to Dispatcher.
-struct DispatchPolicy {
-    SniffConfig sniffing;
-    OutboundSelectionPolicy outbound;
+// 入站只描述承载。Mux、XUDP、VLESS packet-addr 虽逐包寻址，仍是一条
+// Xray link；不能据地址格式推断失败范围或是否必须拆流。
+enum class UdpCarrier : uint8_t { FixedTargetLink, PerPacketLink, Association };
+enum class UdpAddressing : uint8_t { FixedTarget, PerPacket };
+enum class UdpFlowMode : uint8_t { Direct, TargetAndQuicCid };
+enum class UdpFailurePolicy : uint8_t { EndOnLastFailure, IsolateFlow };
+
+struct UdpDispatchPlan {
+    UdpAddressing addressing;
+    UdpFlowMode mode;
+    UdpFailurePolicy failure;
 };
 
-// How a UDP request's carrier addresses its datagrams, set by the inbound
-// that knows it. PerPacket carriers (Trojan, Shadowsocks, native UDP,
-// Hysteria, UoT non-connect) are Xray's udp.Dispatcher sessions: a target
-// that fails ends only its flow. SingleLink carriers (VLESS/VMess UDP, Mux
-// and XUDP sub-sessions, UoT connect) are one Xray link: its failure ends the
-// request.
-enum class UdpAddressing : uint8_t { PerPacket, SingleLink };
+// 只有接收器准备时能改变嗅探与路由策略。能按 QUIC 选路的 link 必须从
+// 第一个普通包起就允许拆流，不能根据首包是否为 Initial 决定整条链路的模式。
+class DispatchPolicy {
+public:
+    DispatchPolicy(SniffConfig sniffing, OutboundSelectionPolicy outbound)
+        : sniffing_(std::move(sniffing)), outbound_(std::move(outbound)),
+          link_mode_(Sniffing() && sniffing_.MatchesDestOverride(common::kQuic) &&
+                     std::holds_alternative<RouteWithFallback>(outbound_)
+                         ? UdpFlowMode::TargetAndQuicCid : UdpFlowMode::Direct) {}
+
+    [[nodiscard]] const SniffConfig* Sniffing() const& noexcept {
+        return sniffing_.enabled && !sniffing_.metadata_only ? &sniffing_ : nullptr;
+    }
+    const SniffConfig* Sniffing() const&& = delete;
+
+    [[nodiscard]] const OutboundSelectionPolicy& Outbound() const& noexcept {
+        return outbound_;
+    }
+    const OutboundSelectionPolicy& Outbound() const&& = delete;
+
+    [[nodiscard]] UdpDispatchPlan PlanUdp(UdpCarrier carrier) const noexcept {
+        if (carrier == UdpCarrier::Association) {
+            return {UdpAddressing::PerPacket, UdpFlowMode::TargetAndQuicCid,
+                    UdpFailurePolicy::IsolateFlow};
+        }
+        return {carrier == UdpCarrier::FixedTargetLink
+                    ? UdpAddressing::FixedTarget : UdpAddressing::PerPacket,
+                link_mode_, UdpFailurePolicy::EndOnLastFailure};
+    }
+
+private:
+    SniffConfig sniffing_;
+    OutboundSelectionPolicy outbound_;
+    UdpFlowMode link_mode_;
+};
 
 // Owns the stream and first payload while the caller keeps any protocol
 // reader/writer wrappers alive until Dispatch completes. Logical substreams
@@ -176,7 +204,7 @@ private:
 
 public:
     common::InitialPayload first_payload;
-    UdpAddressing udp_addressing = UdpAddressing::PerPacket;
+    UdpCarrier udp_carrier = UdpCarrier::Association;
 };
 
 // ============================================================================

@@ -3,6 +3,7 @@
 #include "proxy/freedom/freedom_udp.hpp"
 #include "app/dns.hpp"
 #include "app/relay.hpp"
+#include "app/stats.hpp"
 #include "transport/async_stream.hpp"
 
 #include <asio/bind_cancellation_slot.hpp>

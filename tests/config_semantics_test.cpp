@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "app/inbound_handler.hpp"
 #include "infra/config.hpp"
 #include "infra/json.hpp"
 #include "common/constants.hpp"
@@ -82,14 +83,14 @@ TEST(ConfigSemantics, AcceptsRoutesReferencingConfiguredOutbounds) {
 
 TEST(ConfigSemantics, RejectsZeroInboundPort) {
     const std::vector inbounds{Inbound("first", "127.0.0.1", 0)};
-    const auto result = infra::ValidateStaticInboundSemantics(inbounds);
+    const auto result = infra::ValidateStaticInboundSemantics(inbounds, app::RegisteredListeners);
     EXPECT_EQ(result.error, infra::StaticInboundSemanticError::InvalidPort);
     EXPECT_EQ(result.index, 0U);
 }
 
 TEST(ConfigSemantics, RejectsEmptyInboundTag) {
     const std::vector inbounds{Inbound("", "127.0.0.1", 12001)};
-    const auto result = infra::ValidateStaticInboundSemantics(inbounds);
+    const auto result = infra::ValidateStaticInboundSemantics(inbounds, app::RegisteredListeners);
     EXPECT_EQ(result.error, infra::StaticInboundSemanticError::EmptyTag);
     EXPECT_EQ(result.index, 0U);
 }
@@ -98,7 +99,7 @@ TEST(ConfigSemantics, DuplicateInboundTagsConflictAcrossDistinctEndpoints) {
     const std::vector inbounds{
         Inbound("same", "127.0.0.1", 12001),
         Inbound("same", "127.0.0.2", 12001)};
-    const auto result = infra::ValidateStaticInboundSemantics(inbounds);
+    const auto result = infra::ValidateStaticInboundSemantics(inbounds, app::RegisteredListeners);
     EXPECT_EQ(result.error, infra::StaticInboundSemanticError::DuplicateTag);
     EXPECT_EQ(result.index, 1U);
     EXPECT_EQ(result.conflicting_index, 0U);
@@ -125,7 +126,7 @@ TEST_P(InboundEndpointSemantics, DetectsOverlapIndependentlyOfDeclarationOrder) 
             Inbound("first", test.first, test.first_port),
             Inbound("second", test.second, test.second_port)};
         if (reverse) std::swap(inbounds[0], inbounds[1]);
-        const auto result = infra::ValidateStaticInboundSemantics(inbounds);
+        const auto result = infra::ValidateStaticInboundSemantics(inbounds, app::RegisteredListeners);
         if (test.conflicts) {
             EXPECT_EQ(result.error, infra::StaticInboundSemanticError::DuplicateEndpoint);
             EXPECT_EQ(result.index, 1U);
@@ -154,12 +155,12 @@ TEST(ConfigSemantics, AllowsTcpAndQuicCoexistenceOnSamePortWhileRejectingUdpOver
     auto hy2_quic = Inbound("hy2-quic", "0.0.0.0", 443);
     hy2_quic.protocol = "hysteria2";
     const std::vector coexist{vless_tcp, hy2_quic};
-    EXPECT_TRUE(infra::ValidateStaticInboundSemantics(coexist).Ok());
+    EXPECT_TRUE(infra::ValidateStaticInboundSemantics(coexist, app::RegisteredListeners).Ok());
 
     auto ss_both = Inbound("ss-both", "0.0.0.0", 443);
     ss_both.protocol = "shadowsocks";
     const std::vector udp_conflict{hy2_quic, ss_both};
-    const auto conflict_result = infra::ValidateStaticInboundSemantics(udp_conflict);
+    const auto conflict_result = infra::ValidateStaticInboundSemantics(udp_conflict, app::RegisteredListeners);
     EXPECT_EQ(conflict_result.error, infra::StaticInboundSemanticError::DuplicateEndpoint);
     EXPECT_EQ(conflict_result.index, 1U);
     EXPECT_EQ(conflict_result.conflicting_index, 0U);
@@ -175,7 +176,7 @@ TEST(ConfigSemantics, StaticInboundCannotClaimPanelNamespace) {
     auto inbound = Inbound("first", "127.0.0.1", 12001);
     inbound.tags[0] = common::BuildPanelNodeTag("same-panel", 1, "vmess", 12001);
     const std::vector inbounds{inbound};
-    const auto result = infra::ValidateStaticInboundSemantics(inbounds);
+    const auto result = infra::ValidateStaticInboundSemantics(inbounds, app::RegisteredListeners);
     EXPECT_EQ(result.error, infra::StaticInboundSemanticError::ReservedTag);
     EXPECT_EQ(result.detail, inbound.tags[0]);
 }
@@ -372,9 +373,10 @@ TEST(ConfigSemantics, OfficialExampleConfigsParseAndPassSemanticValidation) {
     }
     EXPECT_FALSE(config->outbounds.empty());
 
-    EXPECT_TRUE(infra::ValidateStaticInboundSemantics(config->static_inbounds).Ok());
+    EXPECT_TRUE(infra::ValidateStaticInboundSemantics(
+        config->static_inbounds, app::RegisteredListeners).Ok());
     EXPECT_TRUE(infra::ValidateOutboundSelectionSemantics(
                     config->outbounds, config->routing.rules, config->static_inbounds)
                     .Ok());
-    EXPECT_TRUE(infra::ValidateConfig(*config));
+    EXPECT_TRUE(infra::ValidateConfig(*config, app::RegisteredListeners));
 }

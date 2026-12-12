@@ -61,6 +61,7 @@ struct ReadTCPSessionResult {
 [[nodiscard]] net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>>
 ReadTCPSession(transport::AsyncStream& stream,
                const SsCipherInfo& cipher_info,
+               const app::UserStore::WorkerViews& user_views,
                std::string_view tag,
                SsMatchedUserHint& matched_user);
 

@@ -80,20 +80,17 @@ public:
 
     void SetPublication(const Publication* publication) noexcept { publication_ = publication; }
 
-    // Single-flow pipeline (sniff -> policy -> route -> outbound -> relay).
-    // Invoked directly by Dispatch for TCP and SingleLink UDP, and
-    // unidirectionally by the PerPacket UDP flow demuxer for each split flow.
-    net::awaitable<void> DispatchFlow(
+    // Only Dispatch and the UDP demuxer enter here. Both supply a validated
+    // target and keep the link alive until this flow completes.
+    net::awaitable<common::RelayResult> DispatchFlow(
         net::io_context& io_context,
         const routing::DispatchPolicy& policy,
-        routing::DispatchRequest request,
+        transport::Link inbound_link,
+        common::InitialPayload first_packet,
         common::Context& ctx,
         StatsShard& stats,
         const infra::TimeoutsConfig& timeouts,
-        uint32_t pressure_idle_timeout,
-        common::RelayResult& result,
-        common::ErrorCode& cancellation_reason,
-        SharedRelayRateBuckets* shared_rate_buckets = nullptr);
+        const RelayConfig& relay_config);
 
 private:
     net::awaitable<common::RelayResult> Dispatch(

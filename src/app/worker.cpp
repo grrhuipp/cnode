@@ -17,7 +17,6 @@
 #include "udp_ingress.hpp"
 #include "app/dns.hpp"
 #include "transport/datagram_socket.hpp"
-#include "transport/async_write_gate.hpp"
 #include "transport/tcp_stream.hpp"
 #include "transport/async_delay.hpp"
 #include "app/router.hpp"
@@ -114,7 +113,7 @@ struct app::Worker::ListenerSlot {
     app::DatagramSessionEnvironment datagram_environment;
     app::DatagramSessionEnvironment staged_environment;
     app::DatagramSessionEnvironment old_udp_environment;
-    app::UserStore::WorkerView old_udp_users;
+    std::optional<app::UserStore::WorkerViews> old_udp_users;
     const app::Publication* publication = nullptr;
     bool tcp_enabled = true;
     bool udp_enabled = true;
@@ -285,29 +284,6 @@ private:
         bool dual_stack);
 };
 
-// 冷路径变更异步串行门租约：同一时刻只允许一个冷变更，释放后唤醒排空等待者。
-class app::Worker::ColdMutation {
-public:
-    ColdMutation(transport::AsyncWriteGate::Lease lease, ListenerState& listeners) noexcept
-        : lease_(std::move(lease)), listeners_(&listeners) {}
-    ColdMutation(ColdMutation&& other) noexcept
-        : lease_(std::move(other.lease_))
-        , listeners_(std::exchange(other.listeners_, nullptr)) {}
-    ~ColdMutation() noexcept {
-        if (listeners_) {
-            lease_.Reset();
-            listeners_->NotifyCompletion();
-        }
-    }
-    ColdMutation(const ColdMutation&) = delete;
-    ColdMutation& operator=(const ColdMutation&) = delete;
-    ColdMutation& operator=(ColdMutation&&) = delete;
-
-private:
-    transport::AsyncWriteGate::Lease lease_;
-    ListenerState* listeners_ = nullptr;
-};
-
 // Worker-owned listeners, configuration publication and admission ledgers.
 // Every TCP, QUIC and native UDP request dispatches within its session domain.
 struct app::Worker::RuntimeState {
@@ -318,8 +294,7 @@ struct app::Worker::RuntimeState {
         : io_context(io_context)
         , startup_config(std::make_unique<app::WorkerRuntimeConfig>(runtime_config))
         , timeouts(runtime_config.timeouts)
-        , initial_user_view(app::UserStore::PrepareWorkerView(
-              app::UserStore::CaptureSnapshot()))
+        , user_views(app::UserStore::PrepareWorkerView(app::UserStore::CaptureSnapshot()))
         , stats(stats_ref)
         , request_load(runtime_config.pressure_threshold,
                        runtime_config.pressure_idle_timeout,
@@ -340,9 +315,8 @@ struct app::Worker::RuntimeState {
     // or copied to mirror the manager's live handler set.
     std::unique_ptr<const app::WorkerRuntimeConfig> startup_config;
     const infra::TimeoutsConfig timeouts;
-    app::UserStore::WorkerView initial_user_view;
+    app::UserStore::WorkerViews user_views;
     std::shared_ptr<const app::Publication> publication;
-    bool users_staged = false;
     app::StatsShard& stats;
     app::RequestLoadState request_load;
     app::DNSWorker& dns;
@@ -365,7 +339,6 @@ struct app::Worker::RuntimeState {
     std::unique_ptr<app::SessionTrackingState> session_tracking;
     std::shared_ptr<const app::Router> router;
     std::unique_ptr<common::DetectRulePolicy> detect_rule_policy;
-    transport::AsyncWriteGate cold_mutation_gate;
     bool started = false;
 };
 
@@ -424,10 +397,6 @@ void Worker::StartRuntime() {
         throw IoSystemError(net::error::operation_aborted);
     transport::DatagramSocket::BindActiveCountMirror(&runtime_->stats.udp_sockets);
     runtime_->Start(*this);
-    if (runtime_->initial_user_view) {
-        UserStore::InstallWorkerView(
-            std::move(runtime_->initial_user_view));
-    }
 }
 
 void Worker::SetFailureHandler(void* context, FailureHandler handler) noexcept {
@@ -440,29 +409,6 @@ void Worker::ThrowIfStopping() const {
         drain_requested_.load(std::memory_order_relaxed) ||
         !runtime_ || runtime_->listener_state->stopping)
         throw IoSystemError(net::error::operation_aborted);
-}
-
-Worker::ColdMutation Worker::TryBeginColdMutation(bool allow_while_stopping) {
-    if (!allow_while_stopping) ThrowIfStopping();
-    else if (!runtime_) throw IoSystemError(net::error::operation_aborted);
-    auto lease = runtime_->cold_mutation_gate.TryAcquire();
-    if (!lease) {
-        throw std::logic_error("synchronous cold mutation requires an uncontended Worker gate");
-    }
-    return ColdMutation(std::move(lease), *runtime_->listener_state);
-}
-
-net::awaitable<Worker::ColdMutation> Worker::AcquireColdMutation(bool allow_while_stopping) {
-    if (!allow_while_stopping) ThrowIfStopping();
-    else if (!runtime_) throw IoSystemError(net::error::operation_aborted);
-    if (auto lease = runtime_->cold_mutation_gate.TryAcquire()) {
-        co_return ColdMutation(std::move(lease), *runtime_->listener_state);
-    }
-    auto lease = co_await runtime_->cold_mutation_gate.Acquire(allow_while_stopping);
-    if (!lease) throw IoSystemError(net::error::operation_aborted);
-    if (!allow_while_stopping) ThrowIfStopping();
-    else if (!runtime_) throw IoSystemError(net::error::operation_aborted);
-    co_return ColdMutation(std::move(lease), *runtime_->listener_state);
 }
 
 void Worker::RunEventLoop() noexcept {
@@ -503,10 +449,6 @@ net::awaitable<void> Worker::DrainRuntimeTask() {
     if (!runtime_) co_return;
     BeginStopOnWorker();
     auto& listeners = *runtime_->listener_state;
-    while (runtime_->cold_mutation_gate.Busy()) {
-        IoErrorCode ec;
-        co_await listeners.changed.async_wait(net::redirect_error(net::use_awaitable, ec));
-    }
     while (listeners.retirement_tasks) {
         IoErrorCode ec;
         co_await listeners.changed.async_wait(net::redirect_error(net::use_awaitable, ec));
@@ -582,8 +524,6 @@ net::awaitable<void> Worker::StopRuntimeTask() {
         co_await runtime_->listener_state->changed.async_wait(
             net::redirect_error(net::use_awaitable, ec));
     }
-    // Cold mutation frames may hold slot references across UDP retirement.
-    // They must finish before traversing or destroying those stable slots.
     co_await mailbox_->AsyncJoinAccepted();
     co_await DrainRuntimeTask();
     runtime_->outbound_handlers.reset();
@@ -596,7 +536,6 @@ net::awaitable<void> Worker::StopRuntimeTask() {
     StopWorkerExtensionMeshes(io_context_);
     co_await JoinWorkerExtensionTasks(io_context_);
     co_await transport::TimeoutScheduler::AsyncReleaseForIoContext(io_context_);
-    UserStore::ClearWorkerView();
     runtime_.reset();
     group_coordinator_.reset();
 }
@@ -629,7 +568,7 @@ void Worker::RuntimeState::Start(Worker& worker) {
     detect_rule_policy = std::make_unique<common::DetectRulePolicy>();
     const auto* config = startup_config.get();
     online_users.emplace(*worker.group_coordinator_);
-    admission.emplace(*worker.group_coordinator_, *connection_limiter, *online_users, stats);
+    admission.emplace(*worker.group_coordinator_, *connection_limiter, *online_users, stats, user_views);
     inbound_handlers = std::make_unique<InboundHandlerRegistry>(*admission);
     router = config->router
         ? config->router
@@ -982,16 +921,15 @@ InboundInstallFailure Worker::PrepareInboundPublication(
         .handler = candidate_handler,
         .prepared = std::make_shared<const BuildRequest>(inbound.build_request),
     };
-    const bool tcp = binding.tcp_listener == TcpListenerMode::Required;
-    const bool quic = RegisteredDatagramTransport(inbound.build_request.protocol) ==
-        DatagramTransport::Quic;
+    const bool tcp = binding.listeners.RequiresTcp();
+    const bool quic = binding.listeners.datagram == transport::DatagramTransport::Quic;
+    const bool udp = binding.listeners.datagram == transport::DatagramTransport::Packet;
     DatagramHandlerBuildResult datagram;
-    if (!quic) {
+    if (udp) {
         datagram = runtime_->inbound_handlers->NewDatagramHandler(inbound.build_request);
-        if (datagram.status == DatagramHandlerBuildStatus::Failed)
+        if (datagram.status != DatagramHandlerBuildStatus::Ready)
             return InboundInstallFailure::UdpListen;
     }
-    const bool udp = datagram.status == DatagramHandlerBuildStatus::Ready;
 
     const bool same_socket = previous &&
         ((previous->tcp_binding && previous->tcp_binding->UsesSameSocket(binding)) ||
@@ -1006,6 +944,14 @@ InboundInstallFailure Worker::PrepareInboundPublication(
     nodes.emplace(binding.tag, slot);
     listeners.listener_slots.reserve(listeners.listener_slots.size() + 1);
     listeners.retired.reserve(listeners.retired.size() + 1);
+    UserStore::WorkerView retiring_users;
+    if (previous && previous->udp.active) {
+        const auto& request = *previous->datagram_environment.prepared;
+        if (const auto protocol = RegisteredUserProtocol(request.protocol)) {
+            const auto tag = previous->handler->Tag();
+            retiring_users = runtime_->user_views.Pin(*protocol, tag.empty() ? previous_tag : tag);
+        }
+    }
     auto& prepared = listeners.prepared.emplace(ListenerState::PreparedListener{
         .previous = previous,
         .candidate = nodes.extract(binding.tag),
@@ -1015,7 +961,7 @@ InboundInstallFailure Worker::PrepareInboundPublication(
         .had_quic = same_socket && previous->quic.active != nullptr,
         .tcp = tcp, .udp = udp, .quic = quic,
     });
-    if (previous && previous->udp.active) previous->old_udp_users = UserStore::PinWorkerView();
+    if (previous && previous->udp.active) previous->old_udp_users.emplace(std::move(retiring_users));
     if (previous && previous != slot) {
         previous->publication = &publication;
         previous->staged_tcp = false;
@@ -1055,9 +1001,8 @@ uint8_t Worker::PreparedQuicFamilies() const noexcept {
     return prepared && prepared->quic ? prepared->candidate.mapped()->quic_families : 0;
 }
 
-net::awaitable<void> Worker::FinishInboundPublication(bool commit) {
-    co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
-    if (!runtime_ || !runtime_->listener_state->prepared) co_return;
+void Worker::FinishInboundPublication(bool commit) {
+    if (!runtime_->listener_state->prepared) return;
     auto& listeners = *runtime_->listener_state;
     auto& staged = *listeners.prepared;
     const auto& slot = staged.candidate.mapped();
@@ -1076,22 +1021,24 @@ net::awaitable<void> Worker::FinishInboundPublication(bool commit) {
 
     if (!commit) {
         if (previous) previous->old_udp_users.reset();
-        slot->staged_environment = {};
         if (!staged.had_tcp) {
             slot->CloseTcpAcceptors();
             slot->tcp_binding.reset();
         }
         if (!staged.had_udp) slot->udp.BeginRetire("udp-candidate-retirement");
         if (!staged.had_quic) slot->quic.BeginRetire("quic-candidate-retirement");
-        co_await slot->udp.JoinRetired("udp-candidate-join");
-        co_await slot->quic.JoinRetired("quic-candidate-join");
-        if (!staged.had_udp && !staged.had_quic) {
-            slot->udp_binding.reset();
-            slot->quic_families = 0;
+        // 停止接入与等待原生任务结束分开。回滚不享有旧会话的排空窗口，
+        // 但入口仍由本 Worker 跟踪，不能在 receive/QUIC 完成前析构。
+        if (slot->udp.retiring || slot->quic.retiring) {
+            if (!reused) slot->handler = slot->staged_environment.handler;
+            listeners.DrainDatagramSlot(*this, slot, deadline, reused
+                ? ListenerState::DatagramRetirement::RemovedTransport
+                : ListenerState::DatagramRetirement::ReplacedEndpoint);
         }
+        slot->staged_environment = {};
         listeners.prepared.reset();
         runtime_->stats.OnColdChange();
-        co_return;
+        return;
     }
 
     if (previous && staged.previous_tag != staged.candidate.key()) {
@@ -1174,13 +1121,14 @@ void Worker::ListenerState::DrainDatagramSlot(
     }
 }
 
-PublicationPreparation Worker::PreparePublicationLocked(
+PublicationPreparation Worker::PreparePublication(
     const std::shared_ptr<const Publication>& publication,
     const WorkerPublication& candidate,
     UserStore::WorkerView users) {
-    if (runtime_->publication) {
-        throw std::logic_error("worker publication requires completed finalization");
-    }
+    ThrowIfStopping();
+    // 上一笔决定先于下一笔投递。即使收尾投递部分失败，也能在覆盖
+    // 唯一候选槽前应用上一笔决定；仍在准备的事务绝不能被当作回滚。
+    if (runtime_->publication) FinishPublication(*runtime_->publication);
     // Retain the gate before touching any stage; a failed stage is also
     // finalized, and worker shutdown may outlive the controller operation.
     runtime_->publication = publication;
@@ -1192,10 +1140,7 @@ PublicationPreparation Worker::PreparePublicationLocked(
     if (candidate.rules) {
         runtime_->detect_rule_policy->Prepare(candidate.tag, *candidate.rules);
     }
-    if (users) {
-        UserStore::StageWorkerView(std::move(users), *publication);
-        runtime_->users_staged = true;
-    }
+    if (users) runtime_->user_views.Stage(std::move(users), *publication);
     runtime_->dispatcher->SetPublication(publication.get());
     if (!candidate.inbound) return {};
     const auto failure = PrepareInboundPublication(
@@ -1203,34 +1148,18 @@ PublicationPreparation Worker::PreparePublicationLocked(
     return PublicationPreparation{failure, PreparedQuicFamilies()};
 }
 
-PublicationPreparation Worker::PreparePublication(
-    const std::shared_ptr<const Publication>& publication,
-    const WorkerPublication& candidate,
-    UserStore::WorkerView users) {
-    auto mutation = TryBeginColdMutation(false);
-    return PreparePublicationLocked(publication, candidate, std::move(users));
-}
-
-net::awaitable<PublicationPreparation> Worker::AsyncPreparePublication(
-    std::shared_ptr<const Publication> publication,
-    const WorkerPublication& candidate,
-    UserStore::WorkerView users) {
-    auto mutation = co_await AcquireColdMutation(false);
-    co_return PreparePublicationLocked(publication, candidate, std::move(users));
-}
-
-net::awaitable<void> Worker::FinishPublication(bool commit) {
-    co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
-    if (!runtime_ || !runtime_->publication) co_return;
-    auto mutation = co_await AcquireColdMutation(true);
-    if (!runtime_ || !runtime_->publication) co_return;
+void Worker::FinishPublication(const Publication& publication) {
+    if (!runtime_ || runtime_->listener_state->stopping ||
+        runtime_->publication.get() != &publication) return;
+    const auto outcome = publication.Outcome();
+    if (outcome == Publication::Decision::Preparing)
+        throw std::logic_error("worker publication has no decision");
+    const bool commit = outcome == Publication::Decision::Committed;
     runtime_->outbound_handlers->Finish(commit);
     runtime_->detect_rule_policy->Finish(commit);
-    if (std::exchange(runtime_->users_staged, false)) {
-        UserStore::FinishWorkerView(commit);
-    }
+    runtime_->user_views.Finish();
     runtime_->dispatcher->SetPublication(nullptr);
-    co_await FinishInboundPublication(commit);
+    FinishInboundPublication(commit);
     runtime_->publication.reset();
 }
 
@@ -1483,7 +1412,7 @@ net::awaitable<void> Worker::ListenerState::UdpReceiveLoop(
             .allow_new_sessions = enabled,
             .previous_environment = committed && enabled && listener_slot->datagram_environment.handler
                 && listener_slot->udp_enabled ? &listener_slot->datagram_environment : nullptr,
-            .retiring_users = listener_slot->old_udp_users ? &listener_slot->old_udp_users : nullptr,
+            .retiring_users = listener_slot->old_udp_users ? &*listener_slot->old_udp_users : nullptr,
         });
     };
     return transport::RunUdpReceiveLoop(

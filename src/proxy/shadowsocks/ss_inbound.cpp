@@ -182,6 +182,7 @@ tl::expected<void, common::ErrorCode> ParseInitialRequest(
 net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSession2022(
     transport::AsyncStream& stream,
     const SsCipherInfo& cipher_info,
+    const app::UserStore::WorkerViews& user_views,
     std::string_view tag,
     SsMatchedUserHint& matched_user) {
     try {
@@ -191,7 +192,7 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
         co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
     }
 
-    const auto users = app::UserStore::ShadowsocksUsers(tag);
+    const auto users = user_views.ShadowsocksUsers(tag);
     if (users.empty()) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_AUTH_FAILED);
     }
@@ -257,6 +258,7 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
 net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSessionClassic(
     transport::AsyncStream& stream,
     const SsCipherInfo& cipher_info,
+    const app::UserStore::WorkerViews& user_views,
     std::string_view tag,
     SsMatchedUserHint& matched_user) {
     try {
@@ -280,7 +282,7 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
         co_return tl::unexpected(read_res.error());
     }
 
-    const auto users = app::UserStore::ShadowsocksUsers(tag);
+    const auto users = user_views.ShadowsocksUsers(tag);
     if (users.empty()) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_AUTH_FAILED);
     }
@@ -353,12 +355,13 @@ net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSes
 net::awaitable<tl::expected<ReadTCPSessionResult, common::ErrorCode>> ReadTCPSession(
     transport::AsyncStream& stream,
     const SsCipherInfo& cipher_info,
+    const app::UserStore::WorkerViews& user_views,
     std::string_view tag,
     SsMatchedUserHint& matched_user) {
     if (Is2022Cipher(cipher_info.type)) {
-        return ReadTCPSession2022(stream, cipher_info, tag, matched_user);
+        return ReadTCPSession2022(stream, cipher_info, user_views, tag, matched_user);
     }
-    return ReadTCPSessionClassic(stream, cipher_info, tag, matched_user);
+    return ReadTCPSessionClassic(stream, cipher_info, user_views, tag, matched_user);
 }
 tl::expected<SsStreamWriter, common::ErrorCode> WriteTCPResponse(
     const app::UserStore::ShadowsocksCredential& user,
@@ -402,7 +405,7 @@ struct SsTcpSession {
                  InboundContext& context) {
         auto& ctx = context.session;
         auto session_result = co_await proxy::ReadTCPSession(
-            stream, cipher_info, ctx.inbound.tag, matched_user);
+            stream, cipher_info, context.admission.users, ctx.inbound.tag, matched_user);
         if (!session_result) {
             const common::ErrorCode error = session_result.error();
             if (error == common::ErrorCode::PROTOCOL_AUTH_FAILED) {
@@ -491,8 +494,8 @@ net::awaitable<InboundPrepared> SsTcpSession::Prepare(
             std::move(initial_payload)};
         // UoT connect mode carries one destination; otherwise each packet
         // names its own.
-        uot_request.udp_addressing = is_connect
-            ? routing::UdpAddressing::SingleLink : routing::UdpAddressing::PerPacket;
+        uot_request.udp_carrier = is_connect
+            ? routing::UdpCarrier::FixedTargetLink : routing::UdpCarrier::Association;
         co_return std::move(uot_request);
     }
     co_return routing::DispatchRequest{
@@ -516,9 +519,7 @@ proxy::SsInboundHandler::SsInboundHandler(
 tl::expected<::proxy::InboundDatagramResult, ::common::ErrorCode>
 proxy::SsPacketInboundHandler::Process(
     const proxy::InboundDatagramRequest& request) {
-    const auto tag = request.tag;
-
-    auto users = app::UserStore::ShadowsocksUsers(tag, request.pinned_users);
+    const auto users = request.users.ShadowsocksUsers(request.tag);
     if (users.empty()) {
         return tl::unexpected(common::ErrorCode::PROTOCOL_AUTH_FAILED);
     }
@@ -600,9 +601,7 @@ namespace {
 void RegisterShadowsocksInbound() {
     ::app::ProxyRegistration reg;
     reg.user_protocol = ::app::UserProtocol::Shadowsocks;
-    reg.datagram_transport =
-        ::app::DatagramTransport::Packet;
-
+    reg.listeners.datagram = ::transport::DatagramTransport::Packet;
 
     reg.create_tcp_handler =
         [](const ::app::AdmissionEnvironment& environment,

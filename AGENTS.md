@@ -38,7 +38,9 @@ flowchart TD
     A -->|"Native UDP Association"| C["routing::Dispatcher::Dispatch"]
     B -->|"DispatchRequest"| C
     B -->|"SubstreamDriver (Mux / AnyTLS)"| A
-    C -->|"TCP / SingleLink UDP 直达；PerPacket UDP 经 UdpFlowDemuxer 拆流"| D["DispatchFlow（嗅探 -> 策略 -> 路由）"]
+    C -->|"TCP / 无需拆流的固定目标 UDP"| D["DispatchFlow（嗅探 -> 策略 -> 路由）"]
+    C -->|"逐包寻址或固定目标需要 QUIC 分流"| U["UDP 分流器"]
+    U --> D
     D --> E["proxyman 出站 Handler"]
     E --> F["proxy::Outbound::Process（产出对称 transport::Link）"]
     F --> G["relay（Link 双向转发）"]
@@ -47,7 +49,7 @@ flowchart TD
 - **对象模型**：新增或重构主链路组件先对照 Xray-core 对应类型（`proxyman/inbound.Handler`、`proxy.Inbound`、`routing.Dispatcher`、`common/udp.Dispatcher`、`proxyman/outbound.Handler`、`proxy.Outbound`、`transport.Link`），不发明平行对象模型；保留 C++ 值所有权与单次分派。显式区分物理承载（Carrier：TCP 连接、QUIC 会话、原生 UDP 关联、物理复用会话）与逻辑请求（Flow：单条流或 UDP 会话）。入站 Handler 构造 session context 并统一管理准入与异常边界；出站 Handler 是具体类，持有 `proxy::Outbound`、会话池/mux、sendThrough/流设置，并作为该出站唯一的 Dial 提供者。
 - **统一准入**：准入原语归属 `app` 层唯一公开入口，提供正交的物理承载准入（Carrier）、子流准入（Substream）与键控凭据校验；认证后的连接准入、IP 封禁计数、用户上下文、在线设备占位、连接统计与失败收尾不得复制、分散手写或跳过，禁止 `app`/`transport` 反向包含 `proxy` 私有头。物理承载认证成功后仅占位一次，传输层或协议内逻辑子流统一经唯一子流入口继承上下文与配额，不随分发重复占位；原生 UDP 关联同样经入站 Handler 统一准入后进入 `Dispatcher`，不得绕过入站 Handler 直连分发。
 - **对称端点与传输边界**：入站交付 `Dispatcher` 与出站 `Prepare` 产出共用对称的 `transport::Link`（`reader` + `writer` + 窄 `control`），`relay` 直接对对称 `Link` 搬运，禁止以 `void*` 手工虚表或鸭子类型适配器桥接已知端点。区分纯字节流、物理控制面与消息/数据报会话：字节流不绑死 `TcpStream` 或强撑不支持的物理接口；消息会话（如 Hysteria UDP）直接构成 `transport::Link` 进入主链，不伪装成字节流抛 `NOT_SUPPORTED`；池化或复用逻辑端点的 `control` 与共享物理连接隔离，单请求 relay 超时与取消不得改写或污染共享物理连接。传输层构建结果以显式 `variant` 表达（单流 / 多路复用接管 / 回落完成），禁用“返回空指针表示成功已消费”。Hysteria 的 QUIC、HTTP/3 认证、流/数据报会话按 Xray `transport/internet/hysteria` 归传输层，通过入站 Handler 注入的窄认证回调委派准入，传输层不得直接访问用户库、限流、在线设备或统计。REALITY dest 回落留在传输层，经注入的窄回落转发回调复用公共拨号、转发、准入与统计，传输层不反向依赖 `app`/`proxy`。原生 datagram、UDP-over-TCP、Mux/子流和回落仅作窄 helper，不承载协议私有架构、panel 字段、选路或第二条请求链路，不自行拨号/转发或绕过限速与统计。
-- **单向分发**：`Dispatcher` 采用严格单向两级结构，禁止 `Dispatch` 与 UDP 拆流层双向递归或 `friend` 回环。`TCP` 与 `SingleLink` UDP 直达单一流级管线 `DispatchFlow`（嗅探、策略、路由、出站），不经多余 UDP 拆流与子协程；仅 `PerPacket` UDP 经独立 UDP 分流器（对齐 Xray `common/udp.Dispatcher`）按目标拆为 `SingleLink` 子流后单向进入 `DispatchFlow`。
+- **单向分发**：`Dispatcher` 采用严格单向两级结构，禁止 `Dispatch` 与 UDP 拆流层双向递归或 `friend` 回环。UDP 寻址、分流依据和子流失败后的载体寿命分别表达。`TCP` 与无需独立 QUIC 选路的固定目标 UDP 直达 `DispatchFlow`，不经多余 UDP 拆流与子协程；逐包寻址按原始目标拆流，固定目标需要独立 QUIC 选路时也须区分普通 UDP 与各 QUIC 连接。所有子流单向进入同一 `DispatchFlow`。
 - **单次分派**：协议与出站边界各只允许一次虚调用或无捕获函数指针分派，不叠加 wrapper、adapter、代理 handler、多层虚接口或 `shared_ptr` 句柄转发。注册和绑定只在启动/配置准备期发生。
 - **主链路骨架**：`proxy::Inbound::Process` 与 `proxy::Outbound::Process` 是不可覆盖的公共执行入口，只在冷路径绑定类型化协议状态，公共骨架不得前向声明或按具体协议类型分支，不得包含具体协议子模块头。入站以协议无关的声明式能力契约（认证模式 Trait + 统一计划 `variant`：单次 `DispatchRequest`、经唯一子流入口回流的受限 `SubstreamDriver`、合法空关闭）交出结果；仅单协议使用的原生包数据报契约独立拆分，不渗入通用流式 `proxy::Inbound` 基类。出站交出对称 `transport::Link` 或显式拒绝（冷路径拒绝写回不膨胀公共模板帧）；分发、relay 与必要收尾由公共骨架执行，不接受任意最终结果协程。出站准备阶段不得取得客户端读写端、首包或转发回调。
 - **热路径禁项**：不得新增阻塞 I/O、同步锁等待、自旋忙等、mutex/rwlock/spinlock、共享原子争用、`std::function` 链、多余 `shared_ptr`/`weak_ptr` 分配或 `void*`/`shared_ptr<void>` 类型擦除；不得运行期解析配置、读取 panel 原始字段、动态拼键/规则名、逐字节 `AsyncRead`、全表统计扫描、每次握手重建密码学/TLS 上下文、执行回溯型 `std::regex`，或前后端定时业务轮询。
@@ -58,12 +60,12 @@ flowchart TD
 | 层级 | 负责 | 不负责 |
 | --- | --- | --- |
 | inbound | 认证、协议/目标解析、用户识别、session metadata、交出统一请求/子流计划 | 路由、出站连接、转发、访问出站内部、协议私有长期大缓冲、自建子流准入 |
-| dispatcher | 单向两级分发（PerPacket 拆流与单流嗅探/策略/路由编排）、强制出口、显式 fallback、放行/拒绝、调用 outbound | 协议解析/特判、具体协议/receiver/面板策略类型、转发、panel 字段、双向递归拆流、伪装路由命中、隐式默认出口 |
+| dispatcher | 单向两级分发（UDP 分流与单流嗅探/策略/路由编排）、强制出口、显式 fallback、放行/拒绝、调用 outbound | 协议解析/特判、具体协议/receiver/面板策略类型、转发、panel 字段、双向递归拆流、伪装路由命中、隐式默认出口 |
 | router | 仅在规则真实命中时返回 outbound tag | 连接、转发、协议、强制出口、fallback、隐式默认出口 |
 | request policy | 对统一 session 返回 allow / block | 选路、查找 outbound、协议解析、向分发层暴露面板规则类型 |
 | outbound | 拨号/下一跳、出站握手与编码、交出对称 `transport::Link` | 路由、panel 原始配置、绕过分发、自建拨号目标编排、污染共享物理流超时 |
 | relay | 对称搬运 `Link <-> Link` 数据、流量打点 | 协议解析、选 outbound、panel、连接级大 scratch、`void*` 适配器包装 |
-| Worker | 事件循环、accept、本执行器能力、冷路径串行门与扩展生命周期 | 协议校验器、具体协议/传输私有头依赖、路由决策、panel 同步 |
+| Worker | 事件循环、accept、本执行器能力、冷路径本地切换与扩展生命周期 | 协议校验器、具体协议/传输私有头依赖、路由决策、panel 同步 |
 | proxyman | 按 tag 持有准备好的 handler、统一 Carrier/Substream 准入与异常边界；receiver 只带不可变窄策略 | 协议/panel 解析、自行选路或转发、跨 Worker 可变 handler |
 | transport | 字节/流/消息传输及上述传输层协议职责，以注入窄回调对接认证与回落 | 代理协议解析、用户库/限流/在线设备/统计、选 outbound、panel 配置、协议私有长期 pool |
 | control plane | 拉节点/用户/规则、归一化、构建 runtime、原子发布、按面板语义上报 | 进入热路径、改 live handler、访问 Worker 可变运行态、按协议构建认证凭据 |
@@ -72,7 +74,7 @@ flowchart TD
 
 - **运行拓扑**：一个主线程主控事件循环运行面板、监控、证书自动续期、DNSWorker 和全局准入协调器，不接受/转发代理连接；不在主控事件循环、固定数据 Worker 与受控常驻线程池外私建隐式后台调度线程或寄生数据 Worker。数据 Worker 数量启动时固定，运行期不得增删，存活至进程退出。
 - **完全同构**：每个数据 Worker 一个线程、一个原生 `io_context`、一组 `SO_REUSEPORT` 监听，使用相同 runtime、监听、入站、出站和路由契约；无 leader、主从或下标专属服务，监听数量不得乘增 Worker 或数据资源。live 能力统一构造、启动、暴露和关闭，同一能力不得有两套实例、查找表或发布路径；跨 Worker 扩展能力通过通用扩展生命周期注册挂载与停机，不硬编码进 `Worker` 或启动器。
-- **本地独占**：每个 Worker 独占入站、出站、路由、分发、策略、连接跟踪、流量计数、限速桶、连接/会话、出站池、定时器、只读用户视图与数据面对象；本地视图由 Worker 运行态显式持有并传递，不用全局 `thread_local` 静态单例隐藏所有权。会话终生固定于 Origin Worker；使用、取消、析构均在所属 Worker，私有指针、引用及阶段存储不得跨 Worker 逃逸。禁止跨 Worker 搬迁活跃协程/会话/I/O/分配域/已拨号资源；跨 Worker 交互（含业务包与流载荷）经共享的有界无锁 SPSC 队列按值转交所有权，外部输入驱动的发送积压同样必须有界。Worker 冷路径变更通过异步串行门协调，不以 `bool` 冲突直接抛 `EBUSY`。
+- **本地独占**：每个 Worker 独占入站、出站、路由、分发、策略、连接跟踪、流量计数、限速桶、连接/会话、出站池、定时器、只读用户视图与数据面对象；本地视图由 Worker 运行态显式持有并传递，不用全局 `thread_local` 静态单例隐藏所有权。会话终生固定于 Origin Worker；使用、取消、析构均在所属 Worker，私有指针、引用及阶段存储不得跨 Worker 逃逸。禁止跨 Worker 搬迁活跃协程/会话/I/O/分配域/已拨号资源；跨 Worker 交互（含业务包与流载荷）经共享的有界无锁 SPSC 队列按值转交所有权，外部输入驱动的发送积压同样必须有界。涉及多个 Worker 的发布由控制面异步串行门协调；各 Worker 在一次执行器回调内切换本地状态，按发布身份收尾，耗时退役独立跟踪并收束。
 - **共享白名单**：仅允许启动后只读数据、冷路径发布的不可变快照、仅所属执行器写入的统计分片（监控采样直读分片原子状态，不定时跨线程唤醒空闲 Worker）、控制面/准入协调/握手静止边界单次 `fd` 移交的有界邮箱，以及 Worker 间有界无锁 SPSC 队列。此外不走跨线程写队列、共享缓冲或多态写节点；不得用原子或共享引用计数共享 live handler、连接、缓冲池或绕过所有权。
 - **全进程 owner**：数据 Worker 所需的全进程可变服务仅由 DNSWorker 与全局准入协调器持有，均经有界投递或预留操作按值交互，门铃唤醒（含 `eventfd`）须做空到非空抑制以防断连 syscall 风暴。协调器以强类型成员直接持有已知服务，不滥用空的 `execution_context` 作动态 Service Locator；无限制配额（如 `device_limit == 0`）或零活跃封禁常态下本地短路，不无条件跨线程往返。DNSWorker 独占 DNS 查询、在途请求、socket、缓存和超时；协调器独占全局/按 IP 连接配额、认证失败封禁、按用户设备配额、SS2022 TCP salt 重放池及跨连接入口目录。Worker 本地只留展示/上报镜像；不得绕过有界入口访问 owner 内部。
 - **禁止虚拟执行域**：不在原生事件循环上叠加 `ExecutionDomain`、跨 Worker 会话合组、Socket readiness 拆包层（`NativeSocketHandoff`）或 remote-free 队列。

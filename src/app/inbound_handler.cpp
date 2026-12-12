@@ -446,7 +446,8 @@ InboundHandler::AdmitHysteriaCarrier(
         count_error(*credential_check);
         co_return make_rejected(PreAuthenticatedCarrierStatus::Limited);
     }
-    const auto* user = UserStore::FindHysteriaUserBorrowed(receiver_.inbound_tag, credential_hash);
+    const auto* user = environment_.users.FindHysteriaUserBorrowed(
+        receiver_.inbound_tag, credential_hash);
     const auto profile = user ? std::optional<common::UserProfile>(user->profile) : std::nullopt;
     if (!profile) {
         const auto error = co_await (*authentication)->RejectCredential("no matching credential");
@@ -512,7 +513,7 @@ net::awaitable<void> InboundHandler::DispatchNativeAssociation(
         }
         // Every native datagram names its destination.
         routing::DispatchRequest dispatch{association_link};
-        dispatch.udp_addressing = routing::UdpAddressing::PerPacket;
+        dispatch.udp_carrier = routing::UdpCarrier::Association;
         const common::RelayResult result = co_await DispatchAuthenticatedInbound(
             dispatcher, io_context, policy, std::move(dispatch),
             ctx, admission.stats, timeouts);
@@ -617,7 +618,7 @@ net::awaitable<void> InboundHandler::ProcessLogicalMessageChannel(
 
     try {
         routing::DispatchRequest request{channel->AsLink()};
-        request.udp_addressing = routing::UdpAddressing::PerPacket;
+        request.udp_carrier = routing::UdpCarrier::Association;
         (void)co_await DispatchAdmittedSubstream(
             environment_, dispatcher, io_context, receiver_.dispatch_policy,
             std::move(request), ctx, stats, timeouts);
@@ -654,19 +655,13 @@ void RegisterProxy(
     ProxyRegistration registration) {
     const bool has_user_builders = registration.build_users != nullptr;
     const bool has_tcp = registration.create_tcp_handler != nullptr;
-    const bool has_packet_datagrams =
-        registration.create_datagram_handler != nullptr;
-    const bool transport_consistent =
-        (registration.datagram_transport == DatagramTransport::Packet) ==
-            has_packet_datagrams;
-    const bool has_quic = registration.create_quic_listener != nullptr;
-    const bool tcp_mode_consistent =
-        registration.datagram_transport == DatagramTransport::Quic
-            ? registration.tcp_listener != TcpListenerMode::Required
-            : registration.tcp_listener == TcpListenerMode::Required;
+    const auto listeners = registration.listeners;
+    const bool packet = listeners.datagram == transport::DatagramTransport::Packet;
+    const bool quic = listeners.datagram == transport::DatagramTransport::Quic;
     if (protocol.empty() || !has_tcp ||
-        !transport_consistent || !tcp_mode_consistent ||
-        (registration.datagram_transport == DatagramTransport::Quic) != has_quic ||
+        packet != (registration.create_datagram_handler != nullptr) ||
+        quic != (registration.create_quic_listener != nullptr) ||
+        listeners.RequiresTcp() == quic ||
         has_user_builders != registration.user_protocol.has_value()) {
         throw std::invalid_argument(
             "invalid inbound protocol registration for '" +
@@ -680,26 +675,17 @@ void RegisterProxy(
     }
 }
 
-bool HasProxy(std::string_view protocol) {
-    return FindRegistration(protocol) != nullptr;
+std::optional<transport::ListenerCapabilities> RegisteredListeners(
+    std::string_view protocol) noexcept {
+    const auto* registration = FindRegistration(protocol);
+    if (!registration) return std::nullopt;
+    return registration->listeners;
 }
 
 std::optional<UserProtocol> RegisteredUserProtocol(
     std::string_view protocol) {
     const auto* registration = FindRegistration(protocol);
     return registration ? registration->user_protocol : std::nullopt;
-}
-
-DatagramTransport RegisteredDatagramTransport(
-    std::string_view protocol) {
-    const auto* registration = FindRegistration(protocol);
-    return registration ? registration->datagram_transport : DatagramTransport::None;
-}
-
-TcpListenerMode RegisteredTcpListenerMode(
-    std::string_view protocol) {
-    const auto* registration = FindRegistration(protocol);
-    return registration ? registration->tcp_listener : TcpListenerMode::Required;
 }
 
 InboundProtocolTraits RegisteredProtocolTraits(std::string_view protocol) {

@@ -173,13 +173,14 @@ struct DatagramSource {
     ::app::UserOnlineTracker online_users;
     DatagramDispatcher dispatcher;
     ::app::StatsShard stats;
+    const ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment admission{
-        *coordinator.Get(), *limiter, online_users, stats};
+        *coordinator.Get(), *limiter, online_users, stats, user_views};
     ::app::RequestLoadState request_load{1024, 0};
     ::app::ReceiverSettings receiver{
         .inbound_tag = {}, .inbound_tags = {}, .protocol = {},
         .stream_settings = {},
-        .dispatch_policy = {.sniffing = {}, .outbound = ::routing::ForceOutbound{"loopback"}}};
+        .dispatch_policy = {{}, ::routing::ForceOutbound{"loopback"}}};
 
     void Send(UdpSocketFixtures& sockets, Ingress& ingress, ::net::io_context& io, std::string_view,
               ::udp::socket* sock, uint16_t client_port,

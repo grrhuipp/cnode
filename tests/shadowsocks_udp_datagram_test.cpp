@@ -168,11 +168,9 @@ void Check2022(const common::TargetAddress& target,
     const auto prepare_view = [](const app::PreparedShadowsocksUsers& prepared) {
         using app::UserStore;
         constexpr std::string_view tag = "ss-udp-datagram-test";
-        UserStore::InstallWorkerView(UserStore::PrepareWorkerView(
+        const UserStore::WorkerViews views(UserStore::PrepareWorkerView(
             UserStore::PrepareUsers(tag, app::UserSet{prepared})));
-        auto view = UserStore::ShadowsocksUsers(tag);
-        UserStore::ClearWorkerView();
-        return view;
+        return views.ShadowsocksUsers(tag);
     };
     const auto users = prepare_view(prepared_users);
     if (identity) {

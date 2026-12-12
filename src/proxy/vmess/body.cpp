@@ -1367,6 +1367,7 @@ ServerSession::ServerSession(std::string_view tag, VmessHotUserCache* hot_cache)
     : tag_(tag), hot_cache_(hot_cache), state_(Pending{}) {}
 
 std::pair<std::optional<VMessRequest>, size_t> ServerSession::DecodeRequestHeader(
+    const app::UserStore::WorkerViews& users,
     const uint8_t* data, size_t len, uint64_t trace_conn_id) {
     auto* pending_ptr = std::get_if<Pending>(&state_);
     if (!pending_ptr) return {std::nullopt, 0};
@@ -1377,7 +1378,7 @@ std::pair<std::optional<VMessRequest>, size_t> ServerSession::DecodeRequestHeade
     }
     const std::span<const uint8_t, 16> auth_id(data, 16);
     if (!pending.user) {
-        pending.user = FindByAuthIDForTag(tag_, auth_id.data(), nullptr, hot_cache_);
+        pending.user = FindByAuthIDForTag(users, tag_, auth_id.data(), nullptr, hot_cache_);
         if (!pending.user) {
             header_failure_reason_ = "authentication failed: no acceptable AuthID";
             required_header_bytes_ = 0;
@@ -1513,6 +1514,7 @@ struct HistoryService final : app::CoordinatorService {
 
 std::shared_ptr<const app::UserStore::VmessCredential>
 FindByAuthIDForTag(
+    const app::UserStore::WorkerViews& users,
     std::string_view tag,
     const uint8_t* auth_id,
     int64_t* out_timestamp,
@@ -1551,7 +1553,7 @@ FindByAuthIDForTag(
         return false;
     };
 
-    auto view = app::UserStore::VmessUsers(tag);
+    const auto view = users.VmessUsers(tag);
     const uint64_t revision = view.revision;
     if (hot_cache) {
         if (revision == 0 ||

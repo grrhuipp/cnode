@@ -224,12 +224,14 @@ void ExerciseDispatch(Case which, bool controlled, common::ErrorCode reason = co
     outbound.state.return_cancelled = which == Case::RelayCancelled;
     outbound.target_state.payload_size = 13;
     if (which == Case::RelayFailure) outbound.target_state.read_error = common::ErrorCode::SOCKET_READ_FAILED;
-    routing::DispatchPolicy policy{routing::SniffConfig{}, routing::ForceOutbound{"direct"}};
+    routing::OutboundSelectionPolicy selection = routing::ForceOutbound{"direct"};
     if (which == Case::RoutedFallback || which == Case::RuleMatch ||
-        which == Case::PolicyBlockedRoute) {
-        policy.outbound = routing::RouteWithFallback{"direct"};
+        which == Case::PolicyBlockedRoute || which == Case::RoutingDns) {
+        selection = routing::RouteWithFallback{"direct"};
     }
-    policy.sniffing.enabled = which == Case::Sniff || which == Case::SniffMemory || which == Case::SniffLinkError;
+    routing::SniffConfig sniffing;
+    sniffing.enabled = which == Case::Sniff || which == Case::SniffMemory || which == Case::SniffLinkError;
+    const routing::DispatchPolicy policy{std::move(sniffing), std::move(selection)};
     common::Context ctx;
     ctx.conn_id = 1;
     ctx.inbound.tag = "dispatcher-test";
@@ -247,7 +249,6 @@ void ExerciseDispatch(Case which, bool controlled, common::ErrorCode reason = co
         .timeout_sec = 2,
     };
     if (which == Case::RoutingDns) {
-        policy.outbound = routing::RouteWithFallback{"direct"};
         ctx.outbound.target = common::TargetAddress("dispatcher-cancellation.example", 443);
         ctx.outbound.original_target = ctx.outbound.target;
     }
@@ -567,6 +568,10 @@ TEST_P(DispatcherOwnership, ParentCancellationJoinsHandshake) {
 
 TEST_P(DispatcherOwnership, PendingCancellationJoinsHandshake) {
     ExerciseDispatch(Case::Pending, GetParam());
+}
+
+TEST_P(DispatcherOwnership, PendingCancellationPreservesReaderFailure) {
+    ExerciseDispatch(Case::Pending, GetParam(), common::ErrorCode::RESOURCE_EXHAUSTED);
 }
 
 TEST_P(DispatcherOwnership, SuccessfulOutboundReleasesRequestResources) {

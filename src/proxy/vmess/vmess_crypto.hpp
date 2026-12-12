@@ -13,7 +13,7 @@
 #include "common/target_address.hpp"
 #include <openssl/mem.h>
 #include <openssl/aes.h>
-#include <openssl/ossl_typ.h>
+#include <openssl/digest.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>

@@ -64,68 +64,42 @@ struct NodeSnapshot {
     std::string config_etag;
     std::shared_ptr<const std::vector<common::DetectRule>> rules;
     std::string tag;
-    // Prepared by the shared inbound builder; pre-indexed users release raw UserSet early.
     std::shared_ptr<const app::PreparedInbound> inbound;
     std::shared_ptr<const app::PreparedOutboundConfig> outbound;
-    std::optional<app::UserProtocol> user_protocol;
-    uint64_t users_token = 0;
-    bool has_preindexed_users = false;
-    mutable std::shared_ptr<const app::UserStore::PreparedTagUsers> preindexed_users;
+    app::UserProtocol user_protocol;
+};
 
-    void ReleasePreindexedUsers() const noexcept {
-        preindexed_users.reset();
-    }
+struct NodeCandidate {
+    std::shared_ptr<const NodeSnapshot> snapshot;
+    // 未构建表示不修改；已构建的空索引表示清空。两者都不进入已提交快照。
+    app::UserStore::PreparedTagUsers users;
 };
 
 struct PendingNodePublication {
     std::shared_ptr<const NodeSnapshot> previous;
     std::shared_ptr<const NodeSnapshot> candidate;
     std::shared_ptr<app::Publication> gate;
-    bool inbound_changed;
     uint8_t quic_families = 0;
-};
 
-class NodeMutationGate;
+    [[nodiscard]] bool InboundChanged() const noexcept {
+        return !previous || previous->inbound != candidate->inbound;
+    }
+};
 
 struct NodeState {
     std::shared_ptr<const NodeSnapshot> committed;
     std::optional<PendingNodePublication> pending;
-    void (*on_cleaned)(void*) noexcept = nullptr;
-    void* on_cleaned_ctx = nullptr;
 
     [[nodiscard]] bool HasPendingCleanup() const noexcept { return pending.has_value(); }
 
-    void ClearPending() noexcept {
-        pending.reset();
-        if (on_cleaned) on_cleaned(on_cleaned_ctx);
-    }
-
-    [[nodiscard]] bool ReservesPort(uint16_t port) const noexcept {
-        return (committed && committed->config.Port == port)
-            || (pending && pending->inbound_changed &&
-                (pending->candidate->config.Port == port ||
-                 (pending->previous && pending->previous->config.Port == port)));
-    }
-
     [[nodiscard]] bool ConflictsWithEndpoint(
-        const transport::InboundListen& listen,
         const transport::EndpointClaim& candidate) const noexcept {
-        const auto conflicts = [&](const std::shared_ptr<const NodeSnapshot>& snap) noexcept {
-            if (!snap) return false;
-            return transport::EndpointClaim::ForProtocol(
-                snap->config.Port, listen, snap->config.NodeType).ConflictsWith(candidate);
-        };
-        return conflicts(committed) ||
-            (pending && pending->inbound_changed &&
-             (conflicts(pending->candidate) || conflicts(pending->previous)));
+        // 直到本节点完成清理，未提交的候选或已退役的旧端点仍然保留。
+        if (committed && committed->inbound->binding.Claim().ConflictsWith(candidate)) return true;
+        if (!pending || !pending->InboundChanged()) return false;
+        const auto& other = pending->candidate == committed ? pending->previous : pending->candidate;
+        return other && other->inbound->binding.Claim().ConflictsWith(candidate);
     }
-};
-
-struct NodePublicationChange {
-    bool inbound;
-    bool outbound;
-    bool users;
-    bool rules;
 };
 
 [[nodiscard]] inline bool NodeConfigChanged(
@@ -187,8 +161,8 @@ BuildOnlineSnapshot(std::vector<app::OnlineDevice> devices) {
     return result;
 }
 
-// Serialize the local publication and its finalization across all panels.
-// An incomplete cleanup keeps its place ahead of new staging operations.
+// FIFO 只覆盖端点预留、合并最新用户快照、Worker 准备和发布决定。
+// 每个节点由自己的 pull 循环收尾，失败重试不占用全局发布权。
 class NodeMutationGate {
 public:
     NodeMutationGate() = default;
@@ -197,25 +171,11 @@ public:
 
     class Participant {
     public:
-        Participant(NodeMutationGate& gate, net::any_io_executor executor,
-                    NodeState& state)
-            : gate_(gate), state_(state),
-              ready_(std::move(executor), net::steady_timer::time_point::max()) {
+        Participant(NodeMutationGate& gate, net::any_io_executor executor)
+            : gate_(gate), ready_(std::move(executor), net::steady_timer::time_point::max()) {
             if (gate_.sealed_) {
                 throw std::logic_error("node mutation participants are fixed at startup");
             }
-            state_.on_cleaned_ctx = this;
-            state_.on_cleaned = +[](void* ctx) noexcept {
-                auto* self = static_cast<Participant*>(ctx);
-                self->gate_.NotifyCleaned(*self);
-            };
-        }
-        ~Participant() noexcept {
-            if (state_.on_cleaned_ctx == this) {
-                state_.on_cleaned = nullptr;
-                state_.on_cleaned_ctx = nullptr;
-            }
-            gate_.Abandon(*this);
         }
         Participant(const Participant&) = delete;
         Participant& operator=(const Participant&) = delete;
@@ -223,7 +183,6 @@ public:
     private:
         friend class NodeMutationGate;
         NodeMutationGate& gate_;
-        NodeState& state_;
         net::steady_timer ready_;
         Participant* next_ = nullptr;
         bool queued_ = false;
@@ -234,8 +193,9 @@ public:
         Lease(Lease&& other) noexcept
             : gate_(std::exchange(other.gate_, nullptr)),
               participant_(other.participant_) {}
-        ~Lease() {
-            if (gate_) gate_->Release(*participant_);
+        ~Lease() { Reset(); }
+        void Reset() noexcept {
+            if (auto* gate = std::exchange(gate_, nullptr)) gate->Release(*participant_);
         }
         Lease(const Lease&) = delete;
         Lease& operator=(const Lease&) = delete;
@@ -253,7 +213,6 @@ public:
 
     void Close() noexcept {
         closed_ = true;
-        recovery_owner_ = nullptr;
         while (head_) {
             auto* participant = head_;
             head_ = participant->next_;
@@ -262,26 +221,6 @@ public:
             Wake(*participant);
         }
         tail_ = nullptr;
-    }
-
-    void NotifyCleaned(Participant& participant) noexcept {
-        if (recovery_owner_ == &participant && !participant.state_.HasPendingCleanup()) {
-            recovery_owner_ = nullptr;
-            GrantNext();
-        }
-    }
-
-    void Abandon(Participant& participant) noexcept {
-        if (participant.queued_) {
-            Unqueue(participant);
-        }
-        if (active_ == &participant) {
-            active_ = nullptr;
-        }
-        if (recovery_owner_ == &participant) {
-            recovery_owner_ = nullptr;
-        }
-        GrantNext();
     }
 
     net::awaitable<Lease> Acquire(Participant& participant) {
@@ -333,19 +272,13 @@ private:
 
     void GrantNext() noexcept {
         if (closed_ || active_ || !head_) return;
-        if (recovery_owner_ && !recovery_owner_->state_.HasPendingCleanup()) {
-            recovery_owner_ = nullptr;
-        }
-        auto* participant = recovery_owner_ ? recovery_owner_ : head_;
-        if (!participant->queued_) return;
-        Unqueue(*participant);
-        active_ = participant;
-        Wake(*participant);
+        active_ = head_;
+        Unqueue(*active_);
+        Wake(*active_);
     }
 
     void Release(Participant& participant) noexcept {
         if (active_ == &participant) {
-            recovery_owner_ = participant.state_.HasPendingCleanup() ? &participant : nullptr;
             active_ = nullptr;
         } else if (participant.queued_) {
             Unqueue(participant);
@@ -356,7 +289,6 @@ private:
     Participant* head_ = nullptr;
     Participant* tail_ = nullptr;
     Participant* active_ = nullptr;
-    Participant* recovery_owner_ = nullptr;
     bool sealed_ = false;
     bool closed_ = false;
 };
@@ -365,7 +297,7 @@ template <typename Runtime>
 net::awaitable<void> CleanPendingNodeRuntime(Runtime& runtime, NodeState& state) {
     if (!state.pending) co_return;
     co_await runtime.Finish(*state.pending);
-    state.ClearPending();
+    state.pending.reset();
 }
 
 // Node-local staging ledger for destructive per-Worker traffic takes. Partial
@@ -412,28 +344,26 @@ private:
 
 template <typename Runtime>
 net::awaitable<void> ApplyNodeChange(
-    Runtime& runtime, NodeState& state, std::shared_ptr<const NodeSnapshot> next) {
-    co_await CleanPendingNodeRuntime(runtime, state);
-    const auto old = state.committed;
-    if (!next || !next->inbound || !next->outbound ||
-        (!next->inbound->users && !next->has_preindexed_users)) {
-        throw std::logic_error("node change requires complete prepared runtime snapshots");
+    Runtime& runtime, NodeState& state, NodeCandidate change, NodeMutationGate::Lease lease) {
+    auto& next = change.snapshot;
+    const auto& old = state.committed;
+    if (state.pending || !next || !next->inbound || !next->outbound ||
+        ((!old || old->inbound != next->inbound || old->users != next->users) && !change.users)) {
+        throw std::logic_error("node change requires a complete candidate and no unfinished publication");
     }
-    const bool different_tag = !old || old->tag != next->tag;
-    const bool users_changed = next->has_preindexed_users
-        ? (!old || !old->has_preindexed_users || old->users_token != next->users_token)
-        : (!old || old->inbound->users != next->inbound->users);
-    const NodePublicationChange changed{
-        .inbound = !old || NodeConfigChanged(old->config, next->config),
-        .outbound = different_tag || old->outbound != next->outbound,
-        .users = different_tag || users_changed,
-        .rules = different_tag || old->rules != next->rules,
-    };
     const auto cancellation = co_await net::this_coro::cancellation_state;
     if (runtime.IsStopping() || cancellation.cancelled() != net::cancellation_type::none) {
         throw IoSystemError(net::error::operation_aborted);
     }
-    if (!changed.inbound && !changed.outbound && !changed.users && !changed.rules) {
+    const bool different_tag = !old || old->tag != next->tag;
+    const app::WorkerPublication plan{
+        .tag = next->tag,
+        .previous_tag = old ? std::string_view(old->tag) : std::string_view{},
+        .inbound = !old || old->inbound != next->inbound ? next->inbound.get() : nullptr,
+        .outbound = different_tag || old->outbound != next->outbound ? next->outbound.get() : nullptr,
+        .rules = different_tag || old->rules != next->rules ? std::optional{next->rules} : std::nullopt,
+    };
+    if (!plan.inbound && !plan.outbound && !change.users && !plan.rules) {
         state.committed = std::move(next);
         co_return;
     }
@@ -442,22 +372,23 @@ net::awaitable<void> ApplyNodeChange(
         .previous = old,
         .candidate = next,
         .gate = std::make_shared<app::Publication>(),
-        .inbound_changed = changed.inbound,
     });
     std::exception_ptr failure;
     try {
-        auto users = co_await runtime.Prepare(*state.pending, changed);
+        auto users = co_await runtime.Prepare(*state.pending, plan, change.users);
         if (runtime.IsStopping() || cancellation.cancelled() != net::cancellation_type::none) {
             throw IoSystemError(net::error::operation_aborted);
         }
         // No suspension or throwing operations split the data-plane gate and
         // the last committed panel snapshot, including both validators.
         state.pending->gate->Commit(std::move(users));
-        next->ReleasePreindexedUsers();
         state.committed = std::move(next);
     } catch (...) {
+        state.pending->gate->Rollback();
         failure = std::current_exception();
     }
+    lease.Reset();
+    change.users = {};
 
     if (!runtime.IsStopping()) {
         // Cancellation before the gate rolls back; after it, only retirement

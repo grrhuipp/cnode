@@ -106,13 +106,29 @@ public:
         std::array<Bucket*, kBuckets> edited_{};
     };
 
-    const Entry* Find(std::string_view tag) const noexcept {
-        if (!directory_) return nullptr;
-        const TaggedLookup lookup(tag);
-        const auto& bucket = directory_->buckets[BucketIndex(lookup)];
-        if (!bucket) return nullptr;
-        const auto entry = bucket->find(lookup);
-        return entry == bucket->end() ? nullptr : &entry->second;
+    using WorkerIndex = std::unordered_map<std::string, Entry,
+        common::TransparentStringHash, common::TransparentStringEq>;
+
+    // Cold path only. A worker-local control block owns one immutable table
+    // reference. Neither a lookup nor a session alias touches its global count.
+    WorkerIndex PrepareWorkerIndex() const {
+        WorkerIndex index;
+        if (!directory_) return index;
+        size_t count = 0;
+        for (const auto& bucket : directory_->buckets) {
+            if (bucket) count += bucket->size();
+        }
+        index.reserve(count);
+        for (const auto& bucket : directory_->buckets) {
+            if (!bucket) continue;
+            for (const auto& [tag, entry] : *bucket) {
+                auto owner = std::make_shared<const std::shared_ptr<const Users>>(entry.users);
+                index.emplace(tag, Entry{
+                    std::shared_ptr<const Users>(std::move(owner), entry.users.get()),
+                    entry.revision});
+            }
+        }
+        return index;
     }
 
     size_t Size() const noexcept { return directory_ ? directory_->user_count : 0; }
@@ -121,15 +137,15 @@ private:
     std::shared_ptr<const Directory> directory_;
 };
 
-template <typename Indexes, typename Visit>
-decltype(auto) VisitProtocol(Indexes& indexes, UserProtocol protocol, Visit visit) {
+template <typename Indexes, typename Visit, typename... Others>
+decltype(auto) VisitProtocol(Indexes& indexes, UserProtocol protocol, Visit visit, Others&... others) {
     switch (protocol) {
-        case UserProtocol::Vmess: return visit(indexes.vmess);
-        case UserProtocol::Vless: return visit(indexes.vless);
-        case UserProtocol::Trojan: return visit(indexes.trojan);
-        case UserProtocol::Shadowsocks: return visit(indexes.shadowsocks);
-        case UserProtocol::AnyTls: return visit(indexes.anytls);
-        case UserProtocol::Hysteria: return visit(indexes.hysteria);
+        case UserProtocol::Vmess: return visit(indexes.vmess, others.vmess...);
+        case UserProtocol::Vless: return visit(indexes.vless, others.vless...);
+        case UserProtocol::Trojan: return visit(indexes.trojan, others.trojan...);
+        case UserProtocol::Shadowsocks: return visit(indexes.shadowsocks, others.shadowsocks...);
+        case UserProtocol::AnyTls: return visit(indexes.anytls, others.anytls...);
+        case UserProtocol::Hysteria: return visit(indexes.hysteria, others.hysteria...);
     }
     std::terminate();
 }
@@ -146,7 +162,21 @@ struct UserStore::Snapshot {
 };
 
 struct UserStore::WorkerLease {
-    PublishedSnapshot snapshot;
+    WorkerLease() = default;
+    explicit WorkerLease(const Snapshot& snapshot)
+        : vmess(snapshot.vmess.PrepareWorkerIndex()),
+          vless(snapshot.vless.PrepareWorkerIndex()),
+          trojan(snapshot.trojan.PrepareWorkerIndex()),
+          shadowsocks(snapshot.shadowsocks.PrepareWorkerIndex()),
+          anytls(snapshot.anytls.PrepareWorkerIndex()),
+          hysteria(snapshot.hysteria.PrepareWorkerIndex()) {}
+
+    TagIndex<VmessUserMap>::WorkerIndex vmess;
+    TagIndex<VlessUserMap>::WorkerIndex vless;
+    TagIndex<TrojanUserMap>::WorkerIndex trojan;
+    TagIndex<ShadowsocksUserList>::WorkerIndex shadowsocks;
+    TagIndex<AnyTlsUserMap>::WorkerIndex anytls;
+    TagIndex<HysteriaUserMap>::WorkerIndex hysteria;
 };
 
 namespace {
@@ -170,23 +200,6 @@ std::atomic<UserStore::PublishedSnapshot>& GlobalSnapshot() {
         std::make_shared<const UserStore::Snapshot>()};
     return snapshot;
 }
-
-struct WorkerViews {
-    UserStore::WorkerView current;
-    UserStore::WorkerView candidate;
-    const Publication* publication = nullptr;
-};
-
-WorkerViews& LocalViews() noexcept {
-    static thread_local WorkerViews views;
-    return views;
-}
-
-const UserStore::WorkerView& LocalView() noexcept {
-    const auto& views = LocalViews();
-    return views.publication && views.publication->Committed() ? views.candidate : views.current;
-}
-
 
 // Two users deriving one credential would let authentication pick an
 // arbitrary owner for traffic, limits and online devices; reject the update.
@@ -286,31 +299,28 @@ uint64_t NextCredentialRevision() {
     return next++;
 }
 
-template <typename Credential, typename Users, typename Key>
-const Credential*
-FindKeyedUserBorrowed(const TagIndex<Users> UserStore::Snapshot::* member,
-                      std::string_view tag,
-                      const Key& key) noexcept {
-    const auto& view = LocalView();
-    if (!view || !view->snapshot) return nullptr;
-    const auto* entry = ((*view->snapshot).*member).Find(tag);
-    if (!entry) return nullptr;
-    auto user_it = entry->users->find(key);
-    return user_it == entry->users->end() ? nullptr : &user_it->second;
+template <typename Index>
+const typename Index::mapped_type* FindTable(
+    const UserStore::WorkerLease* view, Index UserStore::WorkerLease::* member,
+    std::string_view tag) noexcept {
+    if (!view) return nullptr;
+    const auto& index = view->*member;
+    const auto it = index.find(tag);
+    return it == index.end() ? nullptr : &it->second;
 }
 
-template <typename Credential, typename Users, typename Key>
-std::shared_ptr<const Credential>
-FindKeyedUser(const TagIndex<Users> UserStore::Snapshot::* member,
-              std::string_view tag,
-              const Key& key) {
-    const auto& view = LocalView();
-    if (!view || !view->snapshot) return nullptr;
-    const auto* entry = ((*view->snapshot).*member).Find(tag);
+template <typename Credential, typename Entry, typename Key>
+const Credential* FindKeyedUserBorrowed(const Entry* entry, const Key& key) noexcept {
     if (!entry) return nullptr;
-    auto user_it = entry->users->find(key);
-    if (user_it == entry->users->end()) return nullptr;
-    return std::shared_ptr<const Credential>(view, &user_it->second);
+    const auto it = entry->users->find(key);
+    return it == entry->users->end() ? nullptr : &it->second;
+}
+
+template <typename Credential, typename Entry, typename Key>
+std::shared_ptr<const Credential> FindKeyedUser(const Entry* entry, const Key& key) noexcept {
+    const auto* user = FindKeyedUserBorrowed<Credential>(entry, key);
+    if (!user) return {};
+    return std::shared_ptr<const Credential>(entry->users, user);
 }
 }  // namespace
 
@@ -344,42 +354,45 @@ UserStore::PublishedSnapshot UserStore::CaptureSnapshot() {
 }
 
 UserStore::WorkerView UserStore::PrepareWorkerView(PublishedSnapshot snapshot) {
-    return std::make_shared<const WorkerLease>(WorkerLease{std::move(snapshot)});
+    return snapshot ? std::make_shared<const WorkerLease>(*snapshot)
+                    : std::make_shared<const WorkerLease>();
 }
 
-void UserStore::InstallWorkerView(WorkerView view) noexcept {
-    LocalViews() = WorkerViews{.current = std::move(view), .candidate = {}};
+void UserStore::WorkerViews::Stage(WorkerView candidate, const Publication& publication) noexcept {
+    candidate_ = std::move(candidate);
+    publication_ = &publication;
 }
 
-void UserStore::StageWorkerView(WorkerView view, const Publication& publication) noexcept {
-    auto& views = LocalViews();
-    views.candidate = std::move(view);
-    views.publication = &publication;
+void UserStore::WorkerViews::Finish() noexcept {
+    if (!publication_) return;
+    if (publication_->Committed()) current_ = std::move(candidate_);
+    else candidate_.reset();
+    publication_ = nullptr;
 }
 
-void UserStore::FinishWorkerView(bool commit) noexcept {
-    auto& views = LocalViews();
-    if (!views.publication) return;
-    views.publication = nullptr;
-    if (commit) views.current = std::move(views.candidate);
-    else views.candidate.reset();
+const UserStore::WorkerLease* UserStore::WorkerViews::Visible() const noexcept {
+    return publication_ && publication_->Committed() ? candidate_.get() : current_.get();
 }
 
-UserStore::WorkerView UserStore::PinWorkerView() noexcept {
-    return LocalView();
+UserStore::WorkerView UserStore::WorkerViews::Pin(
+    UserProtocol protocol, std::string_view tag) const {
+    const auto* view = Visible();
+    if (!view) return {};
+    auto pinned = std::make_shared<WorkerLease>();
+    VisitProtocol(*pinned, protocol, [tag](auto& target, const auto& source) {
+        const auto it = source.find(tag);
+        if (it != source.end()) target.insert(*it);
+    }, *view);
+    return pinned;
 }
 
-void UserStore::ClearWorkerView() noexcept {
-    InstallWorkerView({});
-}
-
-uint64_t UserStore::CredentialRevision(
-    UserProtocol protocol, std::string_view tag) noexcept {
-    const auto& view = LocalView();
-    if (!view || !view->snapshot) return 0;
-    return VisitProtocol(*view->snapshot, protocol, [tag](const auto& index) -> uint64_t {
-        const auto* entry = index.Find(tag);
-        return entry ? entry->revision : 0;
+uint64_t UserStore::WorkerViews::CredentialRevision(
+    UserProtocol protocol, std::string_view tag) const noexcept {
+    const auto* view = Visible();
+    if (!view) return 0;
+    return VisitProtocol(*view, protocol, [tag](const auto& index) -> uint64_t {
+        const auto it = index.find(tag);
+        return it == index.end() ? 0 : it->second.revision;
     });
 }
 
@@ -488,43 +501,42 @@ UserStore::PublishedSnapshot UserStore::PrepareClearUsers(
     return PrepareUsers({}, UserRemoval{protocol, tag});
 }
 
-UserStore::VmessUsersView UserStore::VmessUsers(std::string_view tag) {
-    const auto& view = LocalView();
-    if (!view || !view->snapshot) return {};
-    const auto* entry = view->snapshot->vmess.Find(tag);
-    return {entry ? std::shared_ptr<const VmessUserMap>(view, entry->users.get()) : nullptr,
-            entry ? entry->revision : 0};
+UserStore::VmessUsersView UserStore::WorkerViews::VmessUsers(std::string_view tag) const noexcept {
+    const auto* entry = FindTable(Visible(), &WorkerLease::vmess, tag);
+    return entry ? VmessUsersView{entry->users, entry->revision} : VmessUsersView{};
 }
 
 std::shared_ptr<const UserStore::VlessCredential>
-UserStore::FindVlessUser(std::string_view tag,
-                         const std::array<uint8_t, 16>& uuid_bytes) {
-    return FindKeyedUser<VlessCredential>(&Snapshot::vless, tag, uuid_bytes);
+UserStore::WorkerViews::FindVlessUser(
+    std::string_view tag, const std::array<uint8_t, 16>& uuid_bytes) const noexcept {
+    return FindKeyedUser<VlessCredential>(FindTable(Visible(), &WorkerLease::vless, tag), uuid_bytes);
 }
 
 const UserStore::VlessCredential*
-UserStore::FindVlessUserBorrowed(std::string_view tag,
-                                 const std::array<uint8_t, 16>& uuid_bytes) noexcept {
-    return FindKeyedUserBorrowed<VlessCredential>(&Snapshot::vless, tag, uuid_bytes);
+UserStore::WorkerViews::FindVlessUserBorrowed(
+    std::string_view tag, const std::array<uint8_t, 16>& uuid_bytes) const noexcept {
+    return FindKeyedUserBorrowed<VlessCredential>(
+        FindTable(Visible(), &WorkerLease::vless, tag), uuid_bytes);
 }
 
 std::shared_ptr<const UserStore::TrojanCredential>
-UserStore::FindTrojanUser(std::string_view tag, std::string_view password_hash) {
-    return FindKeyedUser<TrojanCredential>(&Snapshot::trojan, tag, password_hash);
+UserStore::WorkerViews::FindTrojanUser(
+    std::string_view tag, std::string_view password_hash) const noexcept {
+    return FindKeyedUser<TrojanCredential>(
+        FindTable(Visible(), &WorkerLease::trojan, tag), password_hash);
 }
 
 const UserStore::TrojanCredential*
-UserStore::FindTrojanUserBorrowed(std::string_view tag,
-                                  std::string_view password_hash) noexcept {
-    return FindKeyedUserBorrowed<TrojanCredential>(&Snapshot::trojan, tag, password_hash);
+UserStore::WorkerViews::FindTrojanUserBorrowed(
+    std::string_view tag, std::string_view password_hash) const noexcept {
+    return FindKeyedUserBorrowed<TrojanCredential>(
+        FindTable(Visible(), &WorkerLease::trojan, tag), password_hash);
 }
 
-UserStore::ShadowsocksUsersView UserStore::ShadowsocksUsers(
-    std::string_view tag, const WorkerView* pinned) {
-    const auto& view = pinned ? *pinned : LocalView();
-    if (!view || !view->snapshot) return {};
-    const auto* entry = view->snapshot->shadowsocks.Find(tag);
-    return {entry ? std::shared_ptr<const ShadowsocksUserList>(view, entry->users.get()) : nullptr};
+UserStore::ShadowsocksUsersView UserStore::WorkerViews::ShadowsocksUsers(
+    std::string_view tag) const noexcept {
+    const auto* entry = FindTable(Visible(), &WorkerLease::shadowsocks, tag);
+    return {entry ? entry->users : nullptr};
 }
 
 size_t UserStore::ShadowsocksUsersView::IdentityGroupEnd(size_t begin) const noexcept {
@@ -549,29 +561,31 @@ size_t UserStore::ShadowsocksUsersView::IdentityHashLowerBound(
 }
 
 std::shared_ptr<const UserStore::AnyTlsCredential>
-UserStore::FindAnyTlsUser(std::string_view tag,
-                          const std::array<uint8_t, 32>& password_hash) {
-    return FindKeyedUser<AnyTlsCredential>(&Snapshot::anytls, tag, password_hash);
+UserStore::WorkerViews::FindAnyTlsUser(
+    std::string_view tag, const std::array<uint8_t, 32>& password_hash) const noexcept {
+    return FindKeyedUser<AnyTlsCredential>(
+        FindTable(Visible(), &WorkerLease::anytls, tag), password_hash);
 }
 
 const UserStore::AnyTlsCredential*
-UserStore::FindAnyTlsUserBorrowed(std::string_view tag,
-                                  const std::array<uint8_t, 32>& password_hash) noexcept {
-    return FindKeyedUserBorrowed<AnyTlsCredential>(&Snapshot::anytls, tag, password_hash);
+UserStore::WorkerViews::FindAnyTlsUserBorrowed(
+    std::string_view tag, const std::array<uint8_t, 32>& password_hash) const noexcept {
+    return FindKeyedUserBorrowed<AnyTlsCredential>(
+        FindTable(Visible(), &WorkerLease::anytls, tag), password_hash);
 }
 
 std::shared_ptr<const UserStore::HysteriaCredential>
-UserStore::FindHysteriaUser(
-    std::string_view tag,
-    const std::array<uint8_t, 32>& credential_hash) {
-    return FindKeyedUser<HysteriaCredential>(&Snapshot::hysteria, tag, credential_hash);
+UserStore::WorkerViews::FindHysteriaUser(
+    std::string_view tag, const std::array<uint8_t, 32>& credential_hash) const noexcept {
+    return FindKeyedUser<HysteriaCredential>(
+        FindTable(Visible(), &WorkerLease::hysteria, tag), credential_hash);
 }
 
 const UserStore::HysteriaCredential*
-UserStore::FindHysteriaUserBorrowed(
-    std::string_view tag,
-    const std::array<uint8_t, 32>& credential_hash) noexcept {
-    return FindKeyedUserBorrowed<HysteriaCredential>(&Snapshot::hysteria, tag, credential_hash);
+UserStore::WorkerViews::FindHysteriaUserBorrowed(
+    std::string_view tag, const std::array<uint8_t, 32>& credential_hash) const noexcept {
+    return FindKeyedUserBorrowed<HysteriaCredential>(
+        FindTable(Visible(), &WorkerLease::hysteria, tag), credential_hash);
 }
 
 size_t UserStore::TotalUsers() {

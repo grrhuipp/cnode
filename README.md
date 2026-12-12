@@ -108,9 +108,11 @@ Inbound Handler::Process
 
 每个数据 Worker 独立绑定同一组 `SO_REUSEPORT` 数据端口；连接与有状态会话一生固定在创建它的 Worker 上。Hysteria2 QUIC 连接通过内核态 CID 分流固定到原 Worker，客户端路径迁移后仍由原 Worker 服务。Hysteria2 只提供配置的服务端 UDP 端口，不实现端口跳跃；主事件循环仅在 QUIC 已就绪的地址上尝试独占同端口 TCP 进行 TCPing（`accept` 后不发送字节并立即关闭）。端点已被占用则跳过探针，必需 TCP 入站优先，UDP 不受影响。XHTTP 会话归下行（GET）所在的 Worker，下行数据不跨 Worker；同一会话的上传无论落在哪个 Worker 的哪条连接上，都在该 Worker 完成解析，再经 Worker 间无锁 SPSC 队列交给会话，连接本身不迁移。SS2022 UDP 会话与 XUDP 流（Global ID 非零的 Mux UDP 子会话）归创建它的 Worker：客户端 NAT 重绑定后，或换一条连接续用同一 Global ID 时，数据报无论落到哪个 Worker 都在当地解密，再经 SPSC 队列交给原 Worker，出站 socket 与回包来源端口保持不变。主线程运行唯一主控事件循环，承载面板同步、监控、DNS、全局准入和 TCPing 探针。
 
-一个已认证 UDP association 只保留协议认证、重放保护和回包路径；Dispatcher 按原始目标拆分独立路由子流。普通 UDP 以完整目标为键，QUIC 以目标、版本和 Initial DCID 为键并跟踪后续 CID；每个子流独立嗅探、选路、出站、统计和访问日志。回包始终恢复该子流的原始目标，因此不同 FakeIP 即使解析到同一真实 IP，也不会共用路由或回包地址。UDP 载体按寻址方式区分：Trojan、Shadowsocks、原生 UDP、Hysteria 与 UoT 非 connect 模式逐包寻址，某个目标的路由、解析或拨号失败只结束该目标的子流，后续数据报重新建流（同 Xray udp.Dispatcher）；VLESS/VMess UDP、Mux 与 XUDP 子会话及 UoT connect 模式为单链路，最后一个子流失败即结束该请求。
+UDP 寻址与路由分流相互独立。Trojan、Shadowsocks、原生 UDP、Hysteria 与 UoT 非 connect 模式逐包寻址，按原始目标分流；某个目标的路由、解析或拨号失败只结束该子流，后续数据报可以重新建流。VLESS/VMess UDP、Mux 与 XUDP 子会话及 UoT connect 模式使用固定目标，通常直接转发；启用 QUIC 内容嗅探并需要选路时，同一目标上的普通 UDP 和不同 QUIC 连接仍可独立选路，最后一个子流失败即结束该请求。
 
-控制面从面板拉取节点、用户和规则，归一化为不可变运行时快照后原子发布到各 Worker。用户或规则的局部更新保留未变更的监听和资源，成功应用后才确认同步验证器；失败保留最后提交的配置。用户列表解码、凭据派生、入站与 TLS 准备及用户快照构建在控制面常驻的单线程上执行，主控事件循环只负责网络 I/O 与发布。回滚失败遗留的资源清理完成后，节点立即按最后提交的快照在本地重建，不等待面板应答。分层职责与边界规则见 [`AGENTS.md`](AGENTS.md)。
+分流时普通 UDP 以完整目标为键，QUIC 以目标、版本和 Initial DCID 为键并跟踪后续 CID。每个子流独立嗅探、选路、出站、统计和记录访问日志。回包恢复该子流的原始目标，不同 FakeIP 即使解析到同一真实 IP，也不会共用路由或回包地址。
+
+控制面从面板拉取节点、用户和规则，归一化为不可变运行时快照后原子发布到各 Worker。用户或规则的局部更新保留未变更的监听和资源，成功应用后才确认同步验证器；准备失败保留最后提交的配置。节点独立重试回滚或退役清理，期间仍保留相关端点，不阻塞其他节点发布不冲突的更新。用户列表解码、凭据派生、入站与 TLS 准备及用户索引构建在控制面常驻的单线程上执行。分层职责与边界规则见 [`AGENTS.md`](AGENTS.md)。
 
 ## 部署
 

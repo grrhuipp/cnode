@@ -1,4 +1,5 @@
 #include "app/relay.hpp"
+#include "app/stats.hpp"
 #include "token_bucket.hpp"
 #include "common/session.hpp"
 
@@ -330,13 +331,19 @@ void CloseLinkAbortive(transport::LinkControl* control) noexcept {
     try { control->CloseAbortive(); } catch (...) {}
 }
 
-void PrepareOutboundLinkControl(
+void SetRelayTimeouts(
     transport::LinkControl* control,
     const RelayConfig& config) noexcept {
     if (!control) return;
     try { control->SetIdleTimeout(config.idle_timeout); } catch (...) {}
     try { control->SetWriteTimeout(config.write_timeout); } catch (...) {}
-    control->ClearPhaseDeadline();
+}
+
+void PrepareOutboundLinkControl(
+    transport::LinkControl* control,
+    const RelayConfig& config) noexcept {
+    SetRelayTimeouts(control, config);
+    ClearLinkPhaseDeadline(control);
 }
 
 net::awaitable<common::RelayResult> DoRelayLink(

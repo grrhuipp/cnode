@@ -8,6 +8,7 @@
 #include "infra/runtime_config_types.hpp"
 #include "proxy/inbound.hpp"
 #include "proxy/packet_inbound.hpp"
+#include "transport/inbound_listen.hpp"
 #include "transport/proxy_protocol.hpp"
 #include "transport/stream_settings.hpp"
 #include "transport/transport_security.hpp"
@@ -93,10 +94,7 @@ struct ReceiverSettings {
         .protocol = std::move(protocol),
         .accounting_key = std::move(accounting_key),
         .stream_settings = std::move(stream_settings),
-        .dispatch_policy = {
-            .sniffing = std::move(sniff_config),
-            .outbound = std::move(outbound_policy),
-        },
+        .dispatch_policy = {std::move(sniff_config), std::move(outbound_policy)},
         .proxy_protocol = proxy_protocol,
     };
 }
@@ -105,18 +103,6 @@ enum class DatagramHandlerBuildStatus : uint8_t {
     Unsupported,
     Failed,
     Ready,
-};
-
-enum class DatagramTransport : uint8_t {
-    None,
-    Packet,
-    Quic,
-};
-
-enum class TcpListenerMode : uint8_t {
-    Required,
-    None,
-    AcceptClose,
 };
 
 struct DatagramHandlerBuildResult {
@@ -131,6 +117,7 @@ struct AdmissionEnvironment final {
     app::ConnectionLimiter& limiter;
     UserOnlineTracker& online_users;
     app::StatsShard& stats;
+    const UserStore::WorkerViews& users;
 };
 
 enum class PreAuthenticatedCarrierStatus : uint8_t {
@@ -171,8 +158,7 @@ struct ProxyRegistration {
     // Required when either user builder is present. This maps arbitrary
     // registration names to one concrete UserStore partition.
     std::optional<UserProtocol> user_protocol;
-    DatagramTransport datagram_transport = DatagramTransport::None;
-    TcpListenerMode tcp_listener = TcpListenerMode::Required;
+    transport::ListenerCapabilities listeners{};
 
     InboundProtocolTraits traits{};
 
@@ -208,15 +194,10 @@ struct ProxyRegistration {
 // therefore fail fast instead of returning an ignorable status.
 void RegisterProxy(std::string_view protocol, ProxyRegistration registration);
 
-[[nodiscard]] bool HasProxy(std::string_view protocol);
+[[nodiscard]] std::optional<transport::ListenerCapabilities> RegisteredListeners(
+    std::string_view protocol) noexcept;
 
 [[nodiscard]] std::optional<UserProtocol> RegisteredUserProtocol(
-    std::string_view protocol);
-
-[[nodiscard]] DatagramTransport RegisteredDatagramTransport(
-    std::string_view protocol);
-
-[[nodiscard]] TcpListenerMode RegisteredTcpListenerMode(
     std::string_view protocol);
 
 [[nodiscard]] InboundProtocolTraits RegisteredProtocolTraits(std::string_view protocol);

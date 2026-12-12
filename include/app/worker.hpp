@@ -30,6 +30,7 @@ class DNSWorker;
 class Router;
 struct PortBinding;
 struct StatsShard;
+struct UserTrafficCounters;
 class Publication;
 struct PublicationPreparation;
 struct WorkerPublication;
@@ -80,10 +81,6 @@ public:
     net::awaitable<T> PostTask(net::awaitable<T> task) {
         return mailbox_->Post(std::move(task));
     }
-    template <typename T>
-    net::awaitable<T> PostControlTask(net::awaitable<T> task) {
-        return mailbox_->PostControl(std::move(task));
-    }
     template <typename Fn>
     auto PostCall(Fn fn) {
         return mailbox_->PostCall(std::move(fn));
@@ -114,17 +111,13 @@ public:
     // global cancellation, and keeps driving completion until live teardown.
     void RunEventLoop() noexcept;
 
-    // ── 冷路径变更：必须在所属 Worker executor 上执行（跨线程经 PostCall/PostTask）──
+    // 控制面按发布顺序投递；Worker 在一次执行器回调内切换全部本地槽位。
 
     [[nodiscard]] PublicationPreparation PreparePublication(
         const std::shared_ptr<const Publication>& publication,
         const WorkerPublication& candidate,
         UserStore::WorkerView users);
-    [[nodiscard]] net::awaitable<PublicationPreparation> AsyncPreparePublication(
-        std::shared_ptr<const Publication> publication,
-        const WorkerPublication& candidate,
-        UserStore::WorkerView users);
-    net::awaitable<void> FinishPublication(bool commit);
+    void FinishPublication(const Publication& publication);
 
     // ── 数据收集（在所属 Worker 线程执行，无竞争）──
 
@@ -142,22 +135,14 @@ private:
     struct ListenerSlot;
     struct ListenerState;
     struct RuntimeState;
-    class ColdMutation;
-    // 冷路径变更统一前导：停机/排空中拒绝（operation_aborted），经异步串行门排队。
     void ThrowIfStopping() const;
-    [[nodiscard]] ColdMutation TryBeginColdMutation(bool allow_while_stopping = false);
-    [[nodiscard]] net::awaitable<ColdMutation> AcquireColdMutation(bool allow_while_stopping = false);
-    [[nodiscard]] PublicationPreparation PreparePublicationLocked(
-        const std::shared_ptr<const Publication>& publication,
-        const WorkerPublication& candidate,
-        UserStore::WorkerView users);
     void BeginStopOnWorker() noexcept;
     net::awaitable<void> StopRuntimeTask();
     net::awaitable<void> DrainRuntimeTask();
     [[nodiscard]] InboundInstallFailure PrepareInboundPublication(
         const PreparedInbound& inbound, std::string_view previous_tag,
         const Publication& publication);
-    net::awaitable<void> FinishInboundPublication(bool commit);
+    void FinishInboundPublication(bool commit);
     [[nodiscard]] uint8_t PreparedQuicFamilies() const noexcept;
     void ReleaseRetiredPublication(std::string_view tag) noexcept;
     void ReportFailure(std::exception_ptr error) noexcept;

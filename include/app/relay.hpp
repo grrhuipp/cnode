@@ -4,10 +4,10 @@
 #include "common/multi_buffer.hpp"
 #include "common/relay_result.hpp"
 #include "transport/link.hpp"
-#include "app/stats.hpp"
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 
 // ============================================================================
 // Relay 配置
@@ -19,6 +19,7 @@ struct Context;
 namespace app {
 
 class SharedRelayRateBuckets;
+struct StatsShard;
 
 [[nodiscard]] std::shared_ptr<SharedRelayRateBuckets> AllocateSharedRelayRateBuckets(
     uint64_t speed_limit);
@@ -34,8 +35,11 @@ struct RelayConfig {
 
 inline constexpr auto kRelayCloseGraceTimeout = std::chrono::seconds(1);
 
-// Applies steady-state relay timeouts to a link's control plane and
-// clears any remaining handshake phase deadline.
+// The inbound deadline ends at authentication, before sniffing. Outbounds
+// transition directly from their handshake into steady-state timeouts.
+void SetRelayTimeouts(
+    transport::LinkControl* control,
+    const RelayConfig& config) noexcept;
 void PrepareOutboundLinkControl(
     transport::LinkControl* control,
     const RelayConfig& config) noexcept;

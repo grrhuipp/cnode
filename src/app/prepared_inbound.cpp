@@ -31,7 +31,8 @@ std::shared_ptr<const UserSet> PrepareInboundUsers(
 }
 
 PreparedInbound PrepareInbound(const infra::InboundSpec& spec) {
-    if (!HasProxy(spec.protocol)) {
+    const auto listeners = RegisteredListeners(spec.protocol);
+    if (!listeners) {
         throw std::invalid_argument(
             "inbound '" + spec.tag + "' has unsupported protocol '" +
             spec.protocol + "'");
@@ -45,7 +46,7 @@ PreparedInbound PrepareInbound(const infra::InboundSpec& spec) {
     }
     auto users = PrepareInboundUsers(*build_request, spec.users);
 
-    if (RegisteredDatagramTransport(spec.protocol) != DatagramTransport::Quic) {
+    if (listeners->datagram != transport::DatagramTransport::Quic) {
         transport::TransportSecurity::Prepare(stream_settings, transport::StreamEndpointRole::Inbound);
     }
     // XHTTP 会话命名空间按入站 tag 隔离，配置准备期一次推导，Worker 只读。
@@ -65,7 +66,7 @@ PreparedInbound PrepareInbound(const infra::InboundSpec& spec) {
             .protocol = spec.protocol,
             .tag = spec.tag,
             .listen = spec.listen,
-            .tcp_listener = RegisteredTcpListenerMode(spec.protocol),
+            .listeners = *listeners,
         },
         .receiver = MakeReceiverSettings(
             spec.tag,
@@ -105,15 +106,16 @@ net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
             views.push_back(UserStore::PrepareWorkerView(users));
         }
     }
-    if (!candidate.inbound) {
-        auto executor = co_await net::this_coro::executor;
+    const auto prepare = [&](Worker& worker, size_t i) {
+        auto view = users ? std::move(views[i]) : UserStore::WorkerView{};
+        return worker.PostCall([&worker, &publication, &candidate, view = std::move(view)]() mutable {
+            return worker.PreparePublication(publication, candidate, std::move(view));
+        });
+    };
+    if (!candidate.inbound ||
+        candidate.inbound->binding.listeners.datagram != transport::DatagramTransport::Quic) {
         auto results = co_await PostToEachWorker(
-            std::move(executor), workers, stopping,
-            [&](Worker& worker, size_t i) {
-                auto view = users ? std::move(views[i]) : UserStore::WorkerView{};
-                return worker.PostTask(
-                    worker.AsyncPreparePublication(publication, candidate, std::move(view)));
-            });
+            co_await net::this_coro::executor, workers, stopping, prepare);
         for (const auto& result : results) {
             if (result.failure != InboundInstallFailure::None) co_return result;
         }
@@ -122,10 +124,7 @@ net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
     PublicationPreparation prepared;
     for (size_t i = 0; i < workers.size(); ++i) {
         ThrowIfStopping(stopping);
-        auto& worker = *workers[i];
-        auto view = users ? std::move(views[i]) : UserStore::WorkerView{};
-        const auto result = co_await worker.PostTask(
-            worker.AsyncPreparePublication(publication, candidate, std::move(view)));
+        const auto result = co_await prepare(*workers[i], i);
         if (result.failure != InboundInstallFailure::None) co_return result;
         if (i != 0 && result.quic_families != prepared.quic_families) {
             co_return PublicationPreparation{InboundInstallFailure::UdpListen};
@@ -138,11 +137,13 @@ net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
 net::awaitable<void> FinishPublicationOnWorkers(
     net::any_io_executor executor,
     std::span<const std::unique_ptr<Worker>> workers,
-    bool commit,
+    const Publication& publication,
     const bool& stopping) {
     co_await PostToEachWorker(std::move(executor), workers, stopping,
-        [commit](Worker& worker, size_t) {
-            return worker.PostControlTask(worker.FinishPublication(commit));
+        [&publication](Worker& worker, size_t) {
+            return worker.PostControlCall([&worker, &publication] {
+                worker.FinishPublication(publication);
+            });
         });
 }
 

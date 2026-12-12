@@ -2,7 +2,7 @@
 
 #include "transport/async_stream.hpp"
 #include "transport/async_write_gate.hpp"
-#include "transport/tcp_stream.hpp"
+#include "transport/link.hpp"
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
 #include <cstdint>
@@ -25,6 +25,7 @@ struct RealityConfig;
 struct TlsConfig;
 struct KtlsState;
 class AutoSignContextRenewal;
+class TcpStream;
 enum class TlsServerTransport;
 
 // Main-control-loop host for auto-signed TLS certificate renewal.

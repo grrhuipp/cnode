@@ -167,9 +167,7 @@ TEST(ShadowsocksUdpIdentityBenchmark, AuthenticationMatrix) {
     }();
     const size_t idle_rss = benchmark::ResidentBytes();
     {
-        struct ClearView {
-            ~ClearView() { UserStore::ClearWorkerView(); }
-        } clear_view;
+        UserStore::WorkerViews views;
         // 112 identity + 16 no-identity rows. This is codec/authentication
         // work, NOT full UDP ingress: rows exclude directory/association
         // replay commit, routing and network I/O.
@@ -179,8 +177,8 @@ TEST(ShadowsocksUdpIdentityBenchmark, AuthenticationMatrix) {
             for (size_t count : {1u, 16u, 256u, 4096u}) {
                 for (size_t groups : {0u, 1u, 4u, 16u}) {
                     if (groups > count || (groups == 0 && count != 1 && count != 256)) continue;
-                    Install(Users(count, *cipher, groups));
-                    const auto users = UserStore::ShadowsocksUsers(kTag);
+                    Install(views, Users(count, *cipher, groups));
+                    const auto users = views.ShadowsocksUsers(kTag);
                     ASSERT_EQ(users.size(), count);
                     std::array<size_t, 3> positions{0, count / 2, count - 1};
                     const auto end = std::unique(positions.begin(), positions.end());
@@ -192,7 +190,7 @@ TEST(ShadowsocksUdpIdentityBenchmark, AuthenticationMatrix) {
                                     payload_size, iterations, idle_rss);
                         }
                     }
-                    UserStore::ClearWorkerView();
+                    views.Install({});
                 }
             }
         }

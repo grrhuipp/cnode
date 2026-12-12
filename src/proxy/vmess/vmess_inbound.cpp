@@ -36,6 +36,7 @@ net::awaitable<tl::expected<DecodedVMessHeader, common::ErrorCode>>
 ReadVMessHandshakeHeader(transport::BufferedStreamReader& reader,
                          transport::AsyncStream& stream,
                          ::proxy::ServerSession& vmess_session,
+                         const app::UserStore::WorkerViews& users,
                          uint64_t conn_id) {
     std::array<uint8_t, ::proxy::kMaxRequestHeaderWireSize> header_buf{};
     common::ScopedCleanse cleanse_header{header_buf};
@@ -55,7 +56,7 @@ ReadVMessHandshakeHeader(transport::BufferedStreamReader& reader,
         if (!read) co_return tl::unexpected(read.error());
         total_read = required;
         auto decoded = vmess_session.DecodeRequestHeader(
-            header_buf.data(), total_read, conn_id);
+            users, header_buf.data(), total_read, conn_id);
         out.request = std::move(decoded.first);
         out.consumed = decoded.second;
         if (!out.request && vmess_session.RequiredHeaderBytes() == 0) {
@@ -91,7 +92,7 @@ struct VmessSession {
         protocol_reader.emplace(stream);
         auto& vmess_session = state.emplace<::proxy::ServerSession>(ctx.inbound.tag, hot_cache);
         auto header = co_await ReadVMessHandshakeHeader(
-            *protocol_reader, stream, vmess_session, ctx.conn_id);
+            *protocol_reader, stream, vmess_session, context.admission.users, ctx.conn_id);
         if (!header) {
             co_return tl::unexpected(header.error());
         }
@@ -156,7 +157,7 @@ struct VmessSession {
             std::move(stream),
             transport::Link{&prepared.request_reader, &prepared.response_writer}};
         // VMess UDP is one Xray link to its request target.
-        request.udp_addressing = routing::UdpAddressing::SingleLink;
+        request.udp_carrier = routing::UdpCarrier::FixedTargetLink;
         return request;
     }
 };

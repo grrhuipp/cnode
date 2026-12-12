@@ -40,7 +40,11 @@ struct PortBinding {
     std::string protocol;           // "vmess" / "trojan"
     std::string tag;                // inbound tag
     transport::InboundListen listen;
-    TcpListenerMode tcp_listener = TcpListenerMode::Required;
+    transport::ListenerCapabilities listeners{};
+
+    [[nodiscard]] transport::EndpointClaim Claim() const noexcept {
+        return listeners.Claim(port, listen);
+    }
 };
 
 // Cold-path result shared by static and panel sources. Every field is
@@ -75,8 +79,14 @@ struct PreparedInbound {
 // published resources are the sole steady-state read path.
 class Publication final : public transport::QuicPublicationGate {
 public:
+    enum class Decision : uint8_t { Preparing, Committed, RolledBack };
+
+    // 只有控制面写一次终态；Worker 取得决定后即可收尾，不必等这次通知先到。
+    [[nodiscard]] Decision Outcome() const noexcept {
+        return decision_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool Committed() const noexcept override {
-        return committed_.load(std::memory_order_acquire);
+        return Outcome() == Decision::Committed;
     }
     // Read only after an acquire observation of Committed().
     [[nodiscard]] std::chrono::steady_clock::time_point RetirementDeadline() const noexcept override {
@@ -85,11 +95,14 @@ public:
     void Commit(UserStore::PublishedSnapshot users = {}) noexcept {
         if (users) UserStore::CommitSnapshot(std::move(users));
         retirement_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        committed_.store(true, std::memory_order_release);
+        decision_.store(Decision::Committed, std::memory_order_release);
+    }
+    void Rollback() noexcept {
+        decision_.store(Decision::RolledBack, std::memory_order_release);
     }
 
 private:
-    std::atomic<bool> committed_{false};
+    std::atomic<Decision> decision_{Decision::Preparing};
     std::chrono::steady_clock::time_point retirement_deadline_;
 };
 
@@ -129,7 +142,7 @@ net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
 net::awaitable<void> FinishPublicationOnWorkers(
     net::any_io_executor executor,
     std::span<const std::unique_ptr<Worker>> workers,
-    bool commit,
+    const Publication& publication,
     const bool& stopping);
 
 }  // namespace app

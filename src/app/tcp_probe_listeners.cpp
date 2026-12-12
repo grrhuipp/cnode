@@ -75,12 +75,7 @@ struct TcpProbeListeners::State {
     bool stopping = false;
 
     static bool Overlaps(const tcp::endpoint& endpoint, const PortBinding& binding) noexcept {
-        return endpoint.port() == binding.port &&
-            std::ranges::any_of(binding.listen.Candidates(), [&](const auto& address) {
-                const auto local = endpoint.address();
-                return local.is_v4() == address.is_v4() &&
-                    (local == address || local.is_unspecified() || address.is_unspecified());
-            });
+        return endpoint.port() == binding.port && binding.listen.Overlaps(endpoint.address());
     }
 
     void Refresh() {
@@ -121,7 +116,7 @@ TcpProbeListeners::TcpProbeListeners(net::io_context& io)
 TcpProbeListeners::~TcpProbeListeners() { RequestStop(); }
 
 void TcpProbeListeners::ReserveRequired(const PortBinding& binding) {
-    if (state_->stopping || binding.tcp_listener != TcpListenerMode::Required) return;
+    if (state_->stopping || !binding.listeners.RequiresTcp()) return;
     state_->reservations.push_back(binding);
     for (auto& probe : state_->probes) {
         if (!probe.socket || !State::Overlaps(probe.endpoint, binding)) continue;
@@ -140,7 +135,7 @@ void TcpProbeListeners::Finish(std::string_view previous_tag, const PortBinding&
                 if (probe.socket) probe.socket->Close();
                 return true;
             });
-            if (binding.tcp_listener == TcpListenerMode::AcceptClose) {
+            if (binding.listeners.tcp == transport::TcpListenerMode::AcceptClose) {
                 for (const auto& address : binding.listen.Candidates()) {
                     if (quic_families & (address.is_v4() ? 1 : 2))
                         state_->probes.push_back({binding.tag, tcp::endpoint(address, binding.port), {}});

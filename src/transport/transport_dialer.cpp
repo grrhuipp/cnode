@@ -4,6 +4,7 @@
 #include "common/ip_address.hpp"
 #include "infra/log.hpp"
 #include "transport/async_delay.hpp"
+#include "transport/dns_resolver.hpp"
 #include "transport/link.hpp"
 #include "transport/tcp_stream.hpp"
 #include "transport/transport_stack.hpp"

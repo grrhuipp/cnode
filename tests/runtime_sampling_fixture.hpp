@@ -38,7 +38,7 @@ public:
           worker(0, io, Configuration(), totals, dns, coordinator.Get()),
           destination(io, {net::ip::address_v4::loopback(), 0}), protocol_(protocol) {}
 
-    net::awaitable<void> Start() {
+    void Start() {
         worker.StartRuntime();
         infra::OutboundSourceConfig outbound;
         outbound.tag = "sampling-direct";
@@ -70,15 +70,18 @@ public:
         const auto listen = transport::InboundListen::Parse("127.0.0.1");
         Require(listen.has_value(), "loopback listen parsing failed");
         const app::PreparedInbound inbound{
-            .binding = {.port = port, .protocol = std::string(protocol_), .tag = "sampling", .listen = *listen},
-            .receiver = std::move(receiver), .build_request = std::move(*request)};
+            .binding = {.port = port, .protocol = std::string(protocol_), .tag = "sampling",
+                        .listen = *listen, .listeners = app::RegisteredListeners(protocol_).value()},
+            .receiver = std::move(receiver), .build_request = std::move(*request), .users = {}};
         const app::WorkerPublication candidate{
-            .tag = inbound.binding.tag, .inbound = &inbound, .outbound = &*prepared};
+            .tag = inbound.binding.tag, .previous_tag = {},
+            .inbound = &inbound, .outbound = &*prepared, .rules = {}};
         auto publication = std::make_shared<app::Publication>();
         const auto result = worker.PreparePublication(publication, candidate, std::move(users_view));
         const bool ready = result.failure == app::InboundInstallFailure::None;
         if (ready) publication->Commit();
-        co_await worker.FinishPublication(ready);
+        else publication->Rollback();
+        worker.FinishPublication(*publication);
         Require(ready, "VLESS listener failed");
     }
 
@@ -144,7 +147,7 @@ public:
         auto task = [&]() -> net::awaitable<void> {
             std::exception_ptr failure;
             try {
-                co_await Start();
+                Start();
                 co_await function();
             } catch (...) { failure = std::current_exception(); }
             co_await Stop();

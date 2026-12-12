@@ -12,12 +12,15 @@
 #include "transport/async_stream.hpp"
 #include "transport/async_write_gate.hpp"
 
+#include <asio/as_tuple.hpp>
+#include <asio/deferred.hpp>
 #include <asio/post.hpp>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -64,39 +67,18 @@ constexpr size_t kMaxAssociationQueuedBytes = 4 * 1024 * 1024;
     return hash;
 }
 
-struct TargetLookup {
-    const common::TargetAddress* target = nullptr;
-};
-
 struct TargetHash {
-    using is_transparent = void;
-
     [[nodiscard]] size_t operator()(
         const common::TargetAddress& target) const noexcept {
         return static_cast<size_t>(HashTarget(target));
     }
-    [[nodiscard]] size_t operator()(TargetLookup lookup) const noexcept {
-        return static_cast<size_t>(HashTarget(*lookup.target));
-    }
 };
 
 struct TargetEqual {
-    using is_transparent = void;
-
     [[nodiscard]] bool operator()(
         const common::TargetAddress& left,
         const common::TargetAddress& right) const noexcept {
         return left.SameEndpoint(right);
-    }
-    [[nodiscard]] bool operator()(
-        const common::TargetAddress& left,
-        TargetLookup right) const noexcept {
-        return left.SameEndpoint(*right.target);
-    }
-    [[nodiscard]] bool operator()(
-        TargetLookup left,
-        const common::TargetAddress& right) const noexcept {
-        return left.target->SameEndpoint(right);
     }
 };
 
@@ -112,7 +94,7 @@ struct UdpTargetState;
 class UdpAssociationState;
 
 struct UdpFlowKey {
-    const UdpTargetState* target = nullptr;
+    UdpTargetState* target = nullptr;
     uint32_t quic_version = 0;
     sniff::QuicConnectionId initial_dcid;
     bool quic = false;
@@ -239,13 +221,21 @@ public:
         common::Context& parent_context,
         app::StatsShard& stats,
         net::io_context& io_context,
-        routing::UdpAddressing addressing)
+        routing::UdpDispatchPlan plan)
         : parent_(parent), parent_context_(parent_context), stats_(stats),
-          io_context_(io_context), addressing_(addressing) {}
+          io_context_(io_context), failure_policy_(plan.failure) {
+        if (plan.addressing == routing::UdpAddressing::FixedTarget) {
+            fixed_target_.target = &parent_context.outbound.target;
+        }
+    }
 
     [[nodiscard]] Resolution Resolve(
         const common::TargetAddress& target,
-        std::span<const uint8_t> payload) {
+        std::span<const uint8_t> payload,
+        const std::optional<sniff::QuicLongHeader>& long_header) {
+        if (fixed_target_.target) {
+            return ResolveOn(fixed_target_, payload, long_header);
+        }
         auto* target_state = FindOrCreateTarget(target);
         if (!target_state) {
             return {
@@ -257,7 +247,7 @@ public:
         ++target_state->references;
         Resolution resolved;
         try {
-            resolved = ResolveOn(*target_state, payload);
+            resolved = ResolveOn(*target_state, payload, long_header);
         } catch (...) {
             --target_state->references;
             ReleaseTargetIfUnused(*target_state);
@@ -270,8 +260,8 @@ public:
 
     [[nodiscard]] Resolution ResolveOn(
         UdpTargetState& target_state,
-        std::span<const uint8_t> payload) {
-        const auto long_header = sniff::InspectQuicLongHeader(payload);
+        std::span<const uint8_t> payload,
+        const std::optional<sniff::QuicLongHeader>& long_header) {
         if (long_header) {
             if (auto alias = FindAlias(target_state, long_header->destination);
                 alias.error != common::ErrorCode::OK || alias.flow) {
@@ -299,8 +289,7 @@ public:
                 .flow = {},
                 .error = common::ErrorCode::PROTOCOL_DECODE_FAILED,
             };
-        } else if (LooksLikeQuicShortHeader(payload) &&
-                   target_state.saw_quic) {
+        } else if (target_state.saw_quic && LooksLikeQuicShortHeader(payload)) {
             return ResolveShortHeader(target_state, payload);
         }
 
@@ -350,7 +339,7 @@ public:
     // The target state may go with the flow's last reference; the flow keeps
     // its own copy of the target in its context.
     void FinishFlow(const std::shared_ptr<UdpRouteFlow>& flow) noexcept {
-        auto& target = *const_cast<UdpTargetState*>(flow->key.target);
+        auto& target = *flow->key.target;
         bool erased_alias = false;
         for (const auto& cid : flow->aliases) {
             auto found = aliases_.find(QuicAliasKey{&target, cid});
@@ -391,9 +380,7 @@ public:
             ? common::ErrorCode::INTERNAL : error;
         write_gate_.Cancel();
         WakeRoomWaiter();
-        if (parent_.reader) {
-            parent_.reader->Cancellation().CancelPending(failed_);
-        }
+        parent_.reader->Cancellation().CancelPending(failed_);
     }
 
     void Deactivate() noexcept { active_ = false; }
@@ -410,14 +397,13 @@ public:
             : aggregate_.bytes_down + child.bytes_down;
     }
 
-    // PerPacket carriers survive individual destination failures; SingleLink
-    // carriers that enter the demuxer for QUIC CID routing still terminate if
-    // their last active flow fails.
+    // A QUIC-routable link ends on its last failure even if it addresses
+    // packets individually. Associations isolate all destination failures.
     void CompleteFlow(
         const std::shared_ptr<UdpRouteFlow>& flow,
         const common::RelayResult& child) noexcept {
         const bool end_link =
-            addressing_ == routing::UdpAddressing::SingleLink &&
+            failure_policy_ == routing::UdpFailurePolicy::EndOnLastFailure &&
             flows_.size() == 1 &&
             child.error != common::ErrorCode::OK &&
             child.error != common::ErrorCode::CANCELLED &&
@@ -456,25 +442,9 @@ public:
             std::min(total_queued_bytes_, kMaxAssociationQueuedBytes);
     }
 
-    // The association reader, its datagram held back by a full queue:
-    // waits until a flow takes or drops queued data, the association fails,
-    // or the parent reader is cancelled. True when it may retry.
-    net::awaitable<bool> AwaitRoom() {
-        struct CancelWait final : common::CancellationSubscription {
-            explicit CancelWait(common::SignalChannel& signal) noexcept : signal(signal) {}
-            common::SignalChannel& signal;
-            bool cancelled = false;
-
-        private:
-            void OnCancellation(common::Cancellation) noexcept override {
-                cancelled = true;
-                common::TrySendNoexcept(signal);
-            }
-        } watch{room_signal_};
-        if (parent_.reader) watch.Resubscribe(parent_.reader->Cancellation());
-        if (watch.cancelled || failed_ != common::ErrorCode::OK) co_return false;
-        auto [error] = co_await room_signal_.async_receive(net::as_tuple(net::use_awaitable));
-        co_return !error && !watch.cancelled && failed_ == common::ErrorCode::OK;
+    // The request's cancellation bridge already covers the parent reader.
+    [[nodiscard]] auto AwaitRoom() {
+        return room_signal_.async_receive(net::as_tuple(net::deferred));
     }
     void WakeRoomWaiter() noexcept { common::TrySendNoexcept(room_signal_); }
 
@@ -492,22 +462,22 @@ public:
         stats_.OnError();
     }
 
-private:
     [[nodiscard]] static bool LooksLikeQuicShortHeader(
         std::span<const uint8_t> payload) noexcept {
         return !payload.empty() && (payload[0] & 0xc0) == 0x40;
     }
 
+private:
     [[nodiscard]] UdpTargetState* FindOrCreateTarget(
         const common::TargetAddress& target) {
-        auto found = targets_.find(TargetLookup{&target});
-        if (found != targets_.end()) return found->second.get();
-        if (targets_.size() >= kMaxUdpRouteTargets) return nullptr;
-        auto state = std::make_unique<UdpTargetState>();
-        auto [inserted, accepted] = targets_.emplace(target, std::move(state));
-        if (!accepted) return inserted->second.get();
-        inserted->second->target = &inserted->first;
-        return inserted->second.get();
+        if (targets_.size() >= kMaxUdpRouteTargets) {
+            auto found = targets_.find(target);
+            return found == targets_.end() ? nullptr : &found->second;
+        }
+        // Node addresses survive rehash. No extra allocation per target.
+        auto [it, inserted] = targets_.try_emplace(target);
+        if (inserted) it->second.target = &it->first;
+        return &it->second;
     }
 
     [[nodiscard]] Resolution FindOrCreateFlow(const UdpFlowKey& key) {
@@ -524,7 +494,7 @@ private:
             *this, key, parent_context_, io_context_);
         auto [inserted, accepted] = flows_.emplace(key, flow);
         if (!accepted) return {.flow = inserted->second};
-        auto& target = *const_cast<UdpTargetState*>(key.target);
+        auto& target = *key.target;
         ++target.references;
         if (key.quic) target.saw_quic = true;
         return {.flow = std::move(flow), .created = true};
@@ -591,7 +561,7 @@ private:
         }
         if (flow->aliases.size() >= kMaxQuicAliasesPerFlow) return false;
         flow->aliases.reserve(flow->aliases.size() + 1);
-        auto& target = *const_cast<UdpTargetState*>(flow->key.target);
+        auto& target = *flow->key.target;
         const QuicAliasKey key{&target, cid};
         if (auto found = aliases_.find(key); found != aliases_.end()) {
             auto& entry = found->second;
@@ -612,8 +582,11 @@ private:
 
     void ReleaseTargetIfUnused(UdpTargetState& target) noexcept {
         if (target.references != 0) return;
-        const auto found = targets_.find(TargetLookup{target.target});
-        if (found != targets_.end() && found->second.get() == &target) targets_.erase(found);
+        if (&target == &fixed_target_) {
+            target.saw_quic = false;
+            return;
+        }
+        targets_.erase(*target.target);
         common::MaybeShrinkHashContainer(targets_);
     }
 
@@ -621,12 +594,13 @@ private:
     common::Context& parent_context_;
     app::StatsShard& stats_;
     net::io_context& io_context_;
-    routing::UdpAddressing addressing_;
+    routing::UdpFailurePolicy failure_policy_;
+    UdpTargetState fixed_target_;
     transport::AsyncWriteGate write_gate_;
     common::SignalChannel room_signal_{io_context_.get_executor(), 1};
     std::unordered_map<
         common::TargetAddress,
-        std::unique_ptr<UdpTargetState>,
+        UdpTargetState,
         TargetHash,
         TargetEqual> targets_;
     std::unordered_map<UdpFlowKey, std::shared_ptr<UdpRouteFlow>, UdpFlowKeyHash>
@@ -736,66 +710,40 @@ net::awaitable<void> UdpRouteFlow::WriteBuffers(
 
 }  // namespace
 
-net::awaitable<void> DispatchUdpFlows(
+net::awaitable<common::RelayResult> DispatchUdpFlows(
     DefaultDispatcher& dispatcher,
     net::io_context& io_context,
     const routing::DispatchPolicy& policy,
-    routing::DispatchRequest request,
+    routing::UdpDispatchPlan plan,
+    transport::Link parent_link,
+    common::InitialPayload first_packet,
     common::Context& parent_context,
     StatsShard& stats,
     const infra::TimeoutsConfig& timeouts,
-    uint32_t pressure_idle_timeout,
-    common::RelayResult& result,
-    common::ErrorCode& cancellation_reason) {
-    const transport::Link parent_link = request.Endpoints();
-    if (!parent_link.Valid()) {
-        result.error = common::ErrorCode::PROTOCOL_DECODE_FAILED;
-        co_return;
-    }
-    auto relay_idle_timeout = timeouts.IdleTimeout();
-    if (pressure_idle_timeout > 0) {
-        relay_idle_timeout = std::min(
-            relay_idle_timeout, std::chrono::seconds(pressure_idle_timeout));
-    }
-    PrepareOutboundLinkControl(parent_link.control, RelayConfig{
-        .idle_timeout = relay_idle_timeout,
-        .write_timeout = std::min(timeouts.WriteTimeout(), relay_idle_timeout),
-    });
-
+    RelayConfig relay_config) {
+    SetRelayTimeouts(parent_link.control, relay_config);
     auto state = std::make_shared<UdpAssociationState>(
-        parent_link, parent_context, stats, io_context, request.udp_addressing);
-    auto shared_rate_buckets = AllocateSharedRelayRateBuckets(
-        parent_context.content.speed_limit);
+        parent_link, parent_context, stats, io_context, plan);
+    const auto shared_rate_buckets = AllocateSharedRelayRateBuckets(relay_config.speed_limit);
+    relay_config.shared_rate_buckets = shared_rate_buckets.get();
     common::ResidentTaskGroup children(io_context.get_executor());
     std::exception_ptr failure;
-    common::MultiBuffer initial = std::move(request.first_payload).MoveToMultiBuffer();
 
-    static constexpr auto run_flow = [](
-        DefaultDispatcher* dispatcher,
-        net::io_context* io_context,
-        const routing::DispatchPolicy* policy,
-        StatsShard* stats,
-        const infra::TimeoutsConfig* timeouts,
-        uint32_t pressure_idle_timeout,
-        std::shared_ptr<UdpAssociationState> state,
-        std::shared_ptr<SharedRelayRateBuckets> rate_buckets,
+    // The closure and common limits live in this frame through the join.
+    // Each child owns its flow even if completion removes it from the map.
+    auto run_flow = [&dispatcher, &io_context, &policy, &stats, &timeouts, &relay_config, &state](
         std::shared_ptr<UdpRouteFlow> flow) -> net::awaitable<void> {
         common::RelayResult child_result;
-        common::ErrorCode child_cancellation = common::ErrorCode::OK;
         try {
-            co_await dispatcher->DispatchFlow(
-                *io_context, *policy,
-                routing::DispatchRequest{transport::Link{flow.get(), flow.get()}},
-                flow->context, *stats, *timeouts,
-                pressure_idle_timeout,
-                child_result, child_cancellation,
-                rate_buckets.get());
+            child_result = co_await dispatcher.DispatchFlow(
+                io_context, policy, transport::Link{flow.get(), flow.get()}, {},
+                flow->context, stats, timeouts, relay_config);
         } catch (...) {
             const auto error = transport::ClassifyFailure(
                 std::current_exception(), common::ErrorCode::INTERNAL);
             if (error != common::ErrorCode::CANCELLED &&
                 error != common::ErrorCode::SOCKET_EOF) {
-                stats->OnError();
+                stats.OnError();
                 LOG_CONN_DEBUG(
                     flow->context,
                     "UDP route flow failed > {}",
@@ -804,49 +752,8 @@ net::awaitable<void> DispatchUdpFlows(
             child_result.error = error;
         }
         state->CompleteFlow(flow, child_result);
-        co_return;
     };
 
-    auto spawn_flow = [&](const std::shared_ptr<UdpRouteFlow>& flow) {
-        children.Spawn(
-            run_flow(
-                &dispatcher, &io_context, &policy, &stats, &timeouts,
-                pressure_idle_timeout, state, shared_rate_buckets, flow),
-            &flow->Cancellation());
-    };
-
-    // True when the datagram is held back by a full queue and must be
-    // offered again once there is room.
-    auto process = [&](common::MultiBuffer& packet) -> bool {
-        auto datagram = common::InspectUdpDatagram(packet);
-        if (datagram.status == common::UdpDatagramStatus::MissingTarget &&
-            parent_context.outbound.target.IsValid() &&
-            common::SetUdpTarget(packet, parent_context.outbound.target)) {
-            datagram = common::InspectUdpDatagram(packet);
-        }
-        if (!datagram.Valid() || !datagram.target || !datagram.target->IsValid()) {
-            packet.clear();
-            throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-        }
-        const bool quic = sniff::InspectQuicLongHeader(packet.FrontSpan()).has_value() ||
-            (!packet.FrontSpan().empty() &&
-             (packet.FrontSpan()[0] & 0xc0) == 0x40);
-        auto resolved = state->Resolve(*datagram.target, packet.FrontSpan());
-        if (!resolved.flow) {
-            state->Reject(
-                *datagram.target,
-                resolved.error == common::ErrorCode::RESOURCE_EXHAUSTED
-                    ? "UDP route flow capacity" : "ambiguous UDP route flow",
-                quic);
-            packet.clear();
-            return false;
-        }
-        const auto pushed = resolved.flow->Push(packet);
-        if (resolved.created) spawn_flow(resolved.flow);
-        // A flow already ending takes no more datagrams; the next one for
-        // its target starts a new flow once it is gone.
-        return pushed == UdpRouteFlow::PushResult::Full;
-    };
     try {
         // Like the pipes of Xray's dispatcher, a full flow queue blocks the
         // association's reader: stream-carried UDP then waits in its transport,
@@ -859,23 +766,54 @@ net::awaitable<void> DispatchUdpFlows(
         const auto association_cancellation = co_await net::this_coro::cancellation_state;
         for (bool first = true;; first = false) {
             common::MultiBuffer packet;
-            if (first) packet = std::move(initial);
+            if (first) packet = std::move(first_packet).MoveToMultiBuffer();
             else if (association_cancellation.cancelled() != net::cancellation_type::none ||
                      !parent_link.reader->TryReadMultiBuffer(packet)) {
                 packet = co_await parent_link.reader->ReadMultiBuffer();
             }
-            if (packet.empty() && !packet.HasUDP()) {
+            // A tagged zero-length datagram still owns a buffer.
+            if (packet.empty()) {
                 if (first) continue;
                 break;
             }
-            while (process(packet)) {
-                if (!co_await state->AwaitRoom()) {
-                    packet.clear();
+            const auto datagram = common::InspectUdpDatagram(packet);
+            if (datagram.status == common::UdpDatagramStatus::MissingTarget) {
+                if (!common::SetUdpTarget(packet, parent_context.outbound.target)) {
+                    throw std::bad_alloc();
+                }
+            } else if (!datagram.Valid() || !datagram.target->IsValid()) {
+                throw transport::LinkError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
+            }
+
+            // A full queue may outlive its flow. Re-resolve after each wait,
+            // but parse the invariant header only once for this datagram.
+            const auto header = sniff::InspectQuicLongHeader(packet.FrontSpan());
+            for (;;) {
+                const auto& target = packet.FrontBuffer()->UDP();
+                auto resolved = state->Resolve(target, packet.FrontSpan(), header);
+                if (!resolved.flow) {
+                    state->Reject(
+                        target,
+                        resolved.error == common::ErrorCode::RESOURCE_EXHAUSTED
+                            ? "UDP route flow capacity" : "ambiguous UDP route flow",
+                        header.has_value() ||
+                            UdpAssociationState::LooksLikeQuicShortHeader(packet.FrontSpan()));
+                    break;
+                }
+                const auto pushed = resolved.flow->Push(packet);
+                if (resolved.created) {
+                    children.Spawn(run_flow(resolved.flow), &resolved.flow->Cancellation());
+                }
+                if (pushed != UdpRouteFlow::PushResult::Full) break;
+                resolved.flow.reset();
+                const auto [error] = co_await state->AwaitRoom();
+                if (error || association_cancellation.cancelled() != net::cancellation_type::none ||
+                    state->Failure() != common::ErrorCode::OK) {
                     throw transport::LinkError(state->Failure() != common::ErrorCode::OK
                         ? state->Failure() : common::ErrorCode::CANCELLED);
                 }
             }
-            if (!first && state->Failure() != common::ErrorCode::OK) {
+            if (state->Failure() != common::ErrorCode::OK) {
                 throw transport::LinkError(state->Failure());
             }
         }
@@ -907,18 +845,11 @@ net::awaitable<void> DispatchUdpFlows(
     co_await net::this_coro::throw_if_cancelled(previous_throw_setting);
     state->Deactivate();
 
-    if (parent_timed_out) {
-        CloseLinkAbortive(parent_link.control);
-        result = state->Aggregate();
-        result.error = common::ErrorCode::RELAY_TIMEOUT;
-        co_return;
-    }
-    if (failure) std::rethrow_exception(failure);
-    result = state->Aggregate();
-    result.error = cancellation_reason != common::ErrorCode::OK
-        ? cancellation_reason
-        : state->Failure();
-    co_return;
+    if (failure && !parent_timed_out) std::rethrow_exception(failure);
+    if (parent_timed_out) CloseLinkAbortive(parent_link.control);
+    auto result = state->Aggregate();
+    result.error = parent_timed_out ? common::ErrorCode::RELAY_TIMEOUT : state->Failure();
+    co_return result;
 }
 
 }  // namespace app

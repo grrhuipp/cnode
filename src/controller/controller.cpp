@@ -275,22 +275,13 @@ net::awaitable<std::invoke_result_t<Function&>> RunPreparation(
     return std::move(*prepared);
 }
 
-[[nodiscard]] uint64_t NextCandidateUsersToken() noexcept {
-    static std::atomic<uint64_t> next{1};
-    return next.fetch_add(1, std::memory_order_relaxed);
-}
-
-// Builds the candidate snapshot from one pull. Credential derivation, inbound,
-// TLS preparation and UserStore per-tag index construction run on the
-// preparation thread outside NodeMutationGate; temporary PreparedInbound::users
-// credentials are released and cleansed immediately before returning.
-[[nodiscard]] std::shared_ptr<const controller::NodeSnapshot> PrepareNodeCandidate(
+// 索引在后台生成；只有和最新全局目录合并时才需要发布权。
+[[nodiscard]] NodeCandidate PrepareNodeCandidate(
     const infra::PanelConfig& panel_config,
-    std::string tag,
     const std::shared_ptr<const controller::NodeSnapshot>& old_state,
     api::NodeInfoFetchResult config_result,
     api::UserListFetchResult users_result,
-    bool users_changed) {
+    bool rebuild_settings, bool users_changed) {
     auto candidate = std::make_shared<controller::NodeSnapshot>();
     candidate->config = config_result.not_modified
         ? old_state->config : std::move(*config_result.node_info);
@@ -305,46 +296,27 @@ net::awaitable<std::invoke_result_t<Function&>> RunPreparation(
         ? old_state->rules
         : std::make_shared<const std::vector<common::DetectRule>>(
               std::move(config_result.rules));
-    const bool rebuild_settings = !old_state ||
-        controller::NodeConfigChanged(old_state->config, candidate->config);
+    app::UserStore::PreparedTagUsers index;
     if (rebuild_settings) {
-        auto prepared_inbound = app::PrepareInbound(
-            controller::MapPanelInbound(panel_config, candidate->config, *candidate->users));
-        candidate->user_protocol = app::UserProtocolOf(*prepared_inbound.users);
-        candidate->preindexed_users = std::make_shared<const app::UserStore::PreparedTagUsers>(
-            app::UserStore::BuildTagUsers(*prepared_inbound.users));
-        prepared_inbound.users.reset();
-        candidate->has_preindexed_users = true;
-        candidate->users_token = NextCandidateUsersToken();
-        candidate->inbound = std::make_shared<const app::PreparedInbound>(
-            std::move(prepared_inbound));
-        candidate->outbound = old_state && old_state->tag == tag
-            ? old_state->outbound
-            : std::make_shared<const app::PreparedOutboundConfig>(
-                  BuildPanelAutoOutbound(tag, panel_config));
-    } else if (users_changed) {
-        // Only the users changed: keep every prepared setting and pre-build the
-        // UserStore per-tag index directly without retaining raw UserSet copies.
-        auto prepared_users = app::PrepareInboundUsers(
-            old_state->inbound->build_request,
-            controller::MapPanelUsers(candidate->config, *candidate->users));
-        candidate->user_protocol = app::UserProtocolOf(*prepared_users);
-        candidate->preindexed_users = std::make_shared<const app::UserStore::PreparedTagUsers>(
-            app::UserStore::BuildTagUsers(*prepared_users));
-        prepared_users.reset();
-        candidate->has_preindexed_users = true;
-        candidate->users_token = NextCandidateUsersToken();
-        candidate->inbound = old_state->inbound;
-        candidate->outbound = old_state->outbound;
+        auto inbound = app::PrepareInbound(
+            MapPanelInbound(panel_config, candidate->config, *candidate->users));
+        index = app::UserStore::BuildTagUsers(*inbound.users);
+        inbound.users.reset();
+        candidate->inbound = std::make_shared<const app::PreparedInbound>(std::move(inbound));
     } else {
         candidate->inbound = old_state->inbound;
-        candidate->outbound = old_state->outbound;
-        candidate->user_protocol = old_state->user_protocol;
-        candidate->users_token = old_state->users_token;
-        candidate->has_preindexed_users = old_state->has_preindexed_users;
+        if (users_changed) {
+            const auto users = app::PrepareInboundUsers(
+                candidate->inbound->build_request, MapPanelUsers(candidate->config, *candidate->users));
+            index = app::UserStore::BuildTagUsers(*users);
+        }
     }
-    candidate->tag = std::move(tag);
-    return candidate;
+    candidate->tag = candidate->inbound->binding.tag;
+    candidate->outbound = old_state && old_state->tag == candidate->tag
+        ? old_state->outbound
+        : std::make_shared<const app::PreparedOutboundConfig>(BuildPanelAutoOutbound(candidate->tag, panel_config));
+    candidate->user_protocol = index ? index.protocol : old_state->user_protocol;
+    return {.snapshot = std::move(candidate), .users = std::move(index)};
 }
 
 std::unique_ptr<api::API> ValidatePanelRuntimeArgs(
@@ -396,34 +368,17 @@ public:
 
     net::awaitable<app::UserStore::PublishedSnapshot> Prepare(
         controller::PendingNodePublication& pending,
-        controller::NodePublicationChange changed) {
+        const app::WorkerPublication& plan,
+        const app::UserStore::PreparedTagUsers& index) {
         const auto& next = *pending.candidate;
         const auto* old = pending.previous.get();
-        app::WorkerPublication plan{
-            .tag = next.tag,
-            .previous_tag = old ? std::string_view(old->tag) : std::string_view{},
-            .inbound = changed.inbound ? next.inbound.get() : nullptr,
-            .outbound = changed.outbound ? next.outbound.get() : nullptr,
-            .rules = changed.rules
-                ? std::optional<std::shared_ptr<const std::vector<common::DetectRule>>>{next.rules}
-                : std::nullopt,
-        };
-
         app::UserStore::PublishedSnapshot users;
-        if (changed.users) {
+        if (index) {
             std::optional<app::UserStore::UserRemoval> removal;
             if (old && old->tag != plan.tag) {
-                const auto old_proto = old->user_protocol
-                    ? *old->user_protocol
-                    : app::UserProtocolOf(*old->inbound->users);
-                removal.emplace(app::UserStore::UserRemoval{old_proto, old->tag});
+                removal.emplace(app::UserStore::UserRemoval{old->user_protocol, old->tag});
             }
-            if (next.preindexed_users) {
-                users = app::UserStore::StageTagUsers(plan.tag, *next.preindexed_users, removal);
-            } else {
-                const app::UserStore::UserUpdate update{plan.tag, *next.inbound->users};
-                users = app::UserStore::PrepareUsers(std::span{&update, size_t{1}}, removal);
-            }
+            users = app::UserStore::StageTagUsers(plan.tag, index, removal);
         }
         app::ThrowIfStopping(stopping_);
         if (plan.inbound) probes_.ReserveRequired(plan.inbound->binding);
@@ -442,8 +397,8 @@ public:
     net::awaitable<void> Finish(const controller::PendingNodePublication& pending) {
         const bool committed = pending.gate->Committed();
         co_await app::FinishPublicationOnWorkers(
-            io_context_.get_executor(), workers_, committed, stopping_);
-        if (pending.inbound_changed) {
+            io_context_.get_executor(), workers_, *pending.gate, stopping_);
+        if (pending.InboundChanged()) {
             probes_.Finish(pending.previous ? std::string_view(pending.previous->tag) : std::string_view{},
                 pending.candidate->inbound->binding, pending.quic_families, committed);
         }
@@ -511,7 +466,7 @@ Controller::Impl::PanelRuntime::PanelRuntime(
     , node_id(config.NodeIDs.Front())
     , log_context{config.Name, config.APIHost, node_id, config.NodeType}
     , accounting_key(common::BuildPanelNodeAccountingKey(config.Name, node_id))
-    , mutation(gate, executor, node)
+    , mutation(gate, executor)
     , push_timer(std::move(executor)) {}
 
 void Controller::Impl::AddPanel(std::unique_ptr<api::API> panel,
@@ -527,12 +482,7 @@ void Controller::Impl::AddStaticEndpoint(const app::PortBinding& binding) {
     app::ThrowIfStopping(stopping_);
     static_endpoints_.push_back(StaticEndpoint{
         .tag = binding.tag,
-        .claim = transport::EndpointClaim{
-            .port = binding.port,
-            .listen = binding.listen,
-            .uses_tcp = binding.tcp_listener == app::TcpListenerMode::Required,
-            .uses_udp = app::RegisteredDatagramTransport(binding.protocol) != app::DatagramTransport::None,
-        },
+        .claim = binding.Claim(),
     });
 }
 
@@ -571,12 +521,7 @@ void Controller::Impl::Start() {
                 },
                 [self, panel, kind](std::string_view loop_name, std::exception_ptr failure) {
                     if (self->stopping_ && !failure) return;
-                    if (kind == LoopKind::Pull) {
-                        panel->state = PanelState::Unavailable;
-                        if (self->stopping_) {
-                            self->node_mutations_.Abandon(panel->mutation);
-                        }
-                    }
+                    if (kind == LoopKind::Pull) panel->state = PanelState::Unavailable;
                     if (!failure) {
                         LOG_PANEL_WARN(panel->log_context, "Panel monitor stopped unexpectedly: loop={}", loop_name);
                         return;
@@ -787,14 +732,10 @@ net::awaitable<void> Controller::Impl::PanelStatusLoop(const PanelRuntime& panel
 }
 
 net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
-    const int node_id = panel.node_id;
-    const auto& panel_name = panel.config.Name;
     const auto& log_context = panel.log_context;
-
     NodeRuntime runtime(io_context_, workers_, probes_, panel, stopping_);
 
     if (panel.node.HasPendingCleanup()) {
-        auto lease = co_await node_mutations_.Acquire(panel.mutation);
         app::ThrowIfStopping(stopping_);
         co_await controller::CleanPendingNodeRuntime(runtime, panel.node);
     }
@@ -810,14 +751,8 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
     if (config_result.not_modified && !old_state) {
         throw std::runtime_error("node not modified without a committed snapshot");
     }
-    const api::NodeInfo& fetched_config = config_result.not_modified
-        ? old_state->config : *config_result.node_info;
-    const std::string& protocol = fetched_config.NodeType;
-    const std::string tag = common::BuildPanelNodeTag(
-        panel_name, node_id, protocol, fetched_config.Port);
-
-    const bool transitioning = !old_state ||
-        controller::NodeConfigChanged(old_state->config, fetched_config);
+    const bool transitioning = !old_state || (!config_result.not_modified &&
+        controller::NodeConfigChanged(old_state->config, *config_result.node_info));
     if (old_state && transitioning) {
         LOG_PANEL_INFO(log_context, "Panel configuration changed; recreating inbound");
     }
@@ -843,54 +778,46 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
 
     const bool users_ok = users_result.Ok();
     const bool users_changed = users_ok && !users_result.not_modified;
-    if (!transitioning && config_result.not_modified && !users_changed) {
+    if (config_result.not_modified && !users_changed) {
         panel.state = users_ok ? PanelState::Ready : PanelState::Degraded;
         co_return;
     }
     // Candidate data and authentication payloads are complete before
     // entering the transaction's first runtime mutation.
-    std::shared_ptr<const controller::NodeSnapshot> next = co_await RunPreparation(
+    auto change = co_await RunPreparation(
         PreparationExecutor(),
-        [&panel_config = panel.config, tag, old_state, users_changed,
+        [&panel_config = panel.config, old_state, transitioning, users_changed,
          config = std::move(config_result), users = std::move(users_result)]() mutable {
-            return PrepareNodeCandidate(panel_config, tag, old_state,
-                std::move(config), std::move(users), users_changed);
+            return PrepareNodeCandidate(panel_config, old_state,
+                std::move(config), std::move(users), transitioning, users_changed);
         });
     app::ThrowIfStopping(stopping_);
     // Hold fair admission before checking endpoints: another panel may
     // commit or retain recovery reservations while this one waits.
     auto lease = co_await node_mutations_.Acquire(panel.mutation);
     app::ThrowIfStopping(stopping_);
-    if (panel.node.HasPendingCleanup()) {
-        throw std::logic_error("node admission requires completed local cleanup");
-    }
-    const transport::EndpointClaim candidate_claim{
-        .port = next->inbound->binding.port,
-        .listen = next->inbound->binding.listen,
-        .uses_tcp = next->inbound->binding.tcp_listener == app::TcpListenerMode::Required,
-        .uses_udp = app::RegisteredDatagramTransport(next->inbound->binding.protocol) !=
-                    app::DatagramTransport::None,
-    };
-    for (const auto& existing : static_endpoints_) {
-        if (existing.claim.ConflictsWith(candidate_claim)) {
-            throw std::runtime_error(std::format(
-                "panel listener endpoint conflict tag={} owner={} port={}",
-                next->tag, existing.tag, existing.claim.port));
+    if (transitioning) {
+        const auto candidate_claim = change.snapshot->inbound->binding.Claim();
+        for (const auto& existing : static_endpoints_) {
+            if (existing.claim.ConflictsWith(candidate_claim)) {
+                throw std::runtime_error(std::format(
+                    "panel listener endpoint conflict tag={} owner={} port={}",
+                    change.snapshot->tag, existing.tag, existing.claim.port));
+            }
+        }
+        for (const auto& other : panels_) {
+            if (other.get() != &panel && other->node.ConflictsWithEndpoint(candidate_claim)) {
+                throw std::runtime_error(std::format(
+                    "panel listener endpoint conflict owner={}/{} port={}",
+                    other->config.Name, other->node_id, candidate_claim.port));
+            }
         }
     }
-    for (const auto& other : panels_) {
-        if (other.get() != &panel &&
-            other->node.ConflictsWithEndpoint(other->config.ListenIP, candidate_claim)) {
-            throw std::runtime_error(std::format(
-                "panel listener endpoint conflict owner={}/{} port={}",
-                other->config.Name, other->node_id, next->config.Port));
-        }
-    }
-    co_await controller::ApplyNodeChange(runtime, panel.node, std::move(next));
+    co_await controller::ApplyNodeChange(runtime, panel.node, std::move(change), std::move(lease));
     app::ThrowIfStopping(stopping_);
     if (transitioning) {
         LOG_PANEL_INFO(log_context, "Panel configuration ready: tag={} replaced={}",
-            tag, old_state ? "yes" : "no");
+            panel.node.committed->tag, old_state ? "yes" : "no");
     }
     panel.state = users_ok ? PanelState::Ready : PanelState::Degraded;
 }

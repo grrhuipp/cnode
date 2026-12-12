@@ -20,7 +20,6 @@ namespace {
 
 using namespace ::controller;
 using ::api::NodeInfo;
-using ::app::UserSet;
 
 std::string Tag(const NodeInfo& config) {
     return config.NodeType + ':' + std::to_string(config.Port);
@@ -28,6 +27,8 @@ std::string Tag(const NodeInfo& config) {
 
 std::shared_ptr<const NodeSnapshot> Snapshot(uint16_t port, size_t version = 1) {
     auto snapshot = std::make_shared<NodeSnapshot>();
+    snapshot->config.NodeType = "vmess";
+    snapshot->user_protocol = app::UserProtocol::Vmess;
     snapshot->config.Port = port;
     snapshot->config.Path = std::to_string(version);
     snapshot->tag = Tag(snapshot->config);
@@ -43,8 +44,7 @@ std::shared_ptr<const NodeSnapshot> Snapshot(uint16_t port, size_t version = 1) 
             snapshot->tag, {}, snapshot->config.NodeType, std::move(stream), {},
             ::transport::ProxyProtocolMode::Auto, ::routing::RouteWithFallback(snapshot->tag), {}),
         .build_request = {},
-        .users = std::make_shared<const UserSet>(
-            ::app::PreparedVmessUsers(version)),
+        .users = {},
     });
     snapshot->outbound = std::make_shared<const ::app::PreparedOutboundConfig>(
         ::app::PreparedOutboundConfig{
@@ -53,12 +53,15 @@ std::shared_ptr<const NodeSnapshot> Snapshot(uint16_t port, size_t version = 1) 
     return snapshot;
 }
 
-// A users-only change keeps every prepared setting and replaces the users.
-void ReplaceUsers(NodeSnapshot& snapshot, size_t count) {
-    auto inbound = std::make_shared<::app::PreparedInbound>(*snapshot.inbound);
-    inbound->users = std::make_shared<const UserSet>(
-        ::app::PreparedVmessUsers(count));
-    snapshot.inbound = std::move(inbound);
+NodeCandidate Candidate(const NodeState& state, std::shared_ptr<const NodeSnapshot> next) {
+    app::UserStore::PreparedTagUsers index;
+    if (!state.committed || next->users != state.committed->users ||
+        next->inbound != state.committed->inbound) {
+        app::PreparedVmessUsers users(next->users->size());
+        for (size_t i = 0; i < users.size(); ++i) users[i].uuid_bytes[0] = static_cast<uint8_t>(i);
+        index = app::UserStore::BuildTagUsers(std::move(users));
+    }
+    return {.snapshot = std::move(next), .users = std::move(index)};
 }
 
 struct Resources {
@@ -86,17 +89,16 @@ struct Runtime {
     std::vector<std::string> calls;
     net::steady_timer* prepare_wait = nullptr;
     net::steady_timer* finish_wait = nullptr;
-    const PendingNodePublication* staged = nullptr;
-    Resources candidate;
+    std::map<const PendingNodePublication*, Resources> staged;
     bool closed = false;
-    size_t operations_started = 0;
 
     [[nodiscard]] bool IsStopping() const noexcept { return closed; }
 
     [[nodiscard]] Resources Visible(const std::string& tag) const {
-        if (staged && staged->gate->Committed()) {
-            if (tag == staged->candidate->tag) return candidate;
-            if (staged->previous && tag == staged->previous->tag) return {};
+        for (const auto& [publication, candidate] : staged) {
+            if (!publication->gate->Committed()) continue;
+            if (tag == publication->candidate->tag) return candidate;
+            if (publication->previous && tag == publication->previous->tag) return {};
         }
         const auto it = resources.find(tag);
         return it == resources.end() ? Resources{} : it->second;
@@ -115,15 +117,18 @@ struct Runtime {
     }
 
     net::awaitable<app::UserStore::PublishedSnapshot> Prepare(
-        PendingNodePublication& publication, NodePublicationChange changed) {
-        ++operations_started;
+        PendingNodePublication& publication, const app::WorkerPublication& plan,
+        const app::UserStore::PreparedTagUsers& index) {
         const auto& next = *publication.candidate;
-        candidate = Visible(next.tag);
-        staged = &publication;
-        if (changed.outbound) Step("outbound", [&] { candidate.outbound = true; });
-        if (changed.users) Step("users", [&] { candidate.users = next.users->size(); });
-        if (changed.rules) Step("rules", [&] { candidate.rules = next.rules->size(); });
-        if (changed.inbound) Step("inbound", [&] {
+        auto& candidate = staged.emplace(&publication, Visible(next.tag)).first->second;
+        if (plan.outbound) Step("outbound", [&] { candidate.outbound = true; });
+        if (index) Step("users", [&] {
+            const auto* users = std::get_if<std::shared_ptr<const app::UserStore::VmessUserMap>>(
+                &index.payload);
+            candidate.users = users ? (*users)->size() : 0;
+        });
+        if (plan.rules) Step("rules", [&] { candidate.rules = (*plan.rules)->size(); });
+        if (plan.inbound) Step("inbound", [&] {
             candidate.inbound = true;
             candidate.path = next.config.Path;
         });
@@ -134,21 +139,25 @@ struct Runtime {
     }
 
     net::awaitable<void> Finish(const PendingNodePublication& publication) {
-        ++operations_started;
         if (finish_wait) co_await finish_wait->async_wait(net::use_awaitable);
         const bool commit = publication.gate->Committed();
         Step(commit ? "retire" : "rollback", [&] {
-            if (!staged) return;
-            if (commit) {
-                if (publication.previous && publication.previous->tag != publication.candidate->tag) {
-                    resources.erase(publication.previous->tag);
-                }
-                resources[publication.candidate->tag] = candidate;
+            auto entry = staged.extract(&publication);
+            if (!entry || !commit) return;
+            if (publication.previous && publication.previous->tag != publication.candidate->tag) {
+                resources.erase(publication.previous->tag);
             }
-            staged = nullptr;
+            resources[publication.candidate->tag] = std::move(entry.mapped());
         });
     }
 };
+
+net::awaitable<void> Publish(Runtime& runtime, NodeState& state, std::shared_ptr<const NodeSnapshot> next) {
+    NodeMutationGate gate;
+    NodeMutationGate::Participant node(gate, co_await net::this_coro::executor);
+    gate.Seal();
+    co_await ApplyNodeChange(runtime, state, Candidate(state, std::move(next)), co_await gate.Acquire(node));
+}
 
 std::exception_ptr RunNodeRuntimeOperation(net::awaitable<void> task) {
     net::io_context io;
@@ -191,12 +200,12 @@ TEST(NodeTransaction, CandidateRemainsInvisibleUntilEveryResourceIsPrepared) {
     net::io_context io;
     net::steady_timer prepare(io, net::steady_timer::time_point::max());
     runtime.prepare_wait = &prepare;
-    auto result = net::co_spawn(io, ApplyNodeChange(runtime, state, next), net::use_future);
+    auto result = net::co_spawn(io, Publish(runtime, state, next), net::use_future);
     io.poll();
     EXPECT_TRUE(state.HasPendingCleanup());
     EXPECT_EQ(state.committed, old);
-    EXPECT_TRUE(state.ReservesPort(old->config.Port));
-    EXPECT_TRUE(state.ReservesPort(next->config.Port));
+    EXPECT_TRUE(state.ConflictsWithEndpoint(old->inbound->binding.Claim()));
+    EXPECT_TRUE(state.ConflictsWithEndpoint(next->inbound->binding.Claim()));
     ExpectMatches(runtime, *old);
     ExpectEmpty(runtime, next->tag);
 
@@ -219,7 +228,7 @@ TEST(NodeTransaction, CommittedResourcesAreVisibleWhileRetirementIsPending) {
     net::io_context io;
     net::steady_timer finish(io, net::steady_timer::time_point::max());
     runtime.finish_wait = &finish;
-    auto result = net::co_spawn(io, ApplyNodeChange(runtime, state, next), net::use_future);
+    auto result = net::co_spawn(io, Publish(runtime, state, next), net::use_future);
     io.poll();
     EXPECT_TRUE(state.HasPendingCleanup());
     EXPECT_EQ(state.committed, next);
@@ -227,7 +236,7 @@ TEST(NodeTransaction, CommittedResourcesAreVisibleWhileRetirementIsPending) {
     EXPECT_EQ(state.committed->config_etag, "config-2");
     ExpectMatches(runtime, *next);
     ExpectEmpty(runtime, old->tag);
-    EXPECT_TRUE(state.ReservesPort(old->config.Port));
+    EXPECT_TRUE(state.ConflictsWithEndpoint(old->inbound->binding.Claim()));
     finish.cancel();
     io.restart();
     io.run();
@@ -236,7 +245,7 @@ TEST(NodeTransaction, CommittedResourcesAreVisibleWhileRetirementIsPending) {
     runtime.finish_wait = nullptr;
     EXPECT_FALSE(RunNodeRuntimeOperation(CleanPendingNodeRuntime(runtime, state)));
     EXPECT_FALSE(state.HasPendingCleanup());
-    EXPECT_FALSE(state.ReservesPort(old->config.Port));
+    EXPECT_FALSE(state.ConflictsWithEndpoint(old->inbound->binding.Claim()));
     ExpectMatches(runtime, *next);
 }
 
@@ -247,17 +256,16 @@ TEST(NodeTransaction, RefreshDoesNotRebuildTheListenerOrOutbound) {
     Seed(runtime, state, old);
     auto next = std::make_shared<NodeSnapshot>(*old);
     next->users = std::make_shared<const std::vector<api::UserInfo>>(2);
-    ReplaceUsers(*next, 2);
     next->rules = std::make_shared<const std::vector<common::DetectRule>>();
     runtime.faults = {{"inbound"}, {"outbound"}};
-    EXPECT_FALSE(RunNodeRuntimeOperation(ApplyNodeChange(runtime, state, next)));
+    EXPECT_FALSE(RunNodeRuntimeOperation(Publish(runtime, state, next)));
     EXPECT_EQ(state.committed, next);
     ExpectMatches(runtime, *next);
 
     runtime.calls.clear();
     auto validators = std::make_shared<NodeSnapshot>(*next);
     validators->config_etag = "metadata-only";
-    EXPECT_FALSE(RunNodeRuntimeOperation(ApplyNodeChange(runtime, state, validators)));
+    EXPECT_FALSE(RunNodeRuntimeOperation(Publish(runtime, state, validators)));
     EXPECT_EQ(state.committed, validators);
     EXPECT_TRUE(runtime.calls.empty());
 }
@@ -273,7 +281,7 @@ TEST_P(NodePreparationFailure, KeepsServiceAndValidatorsEvenAfterPartialPreparat
         const auto next = Snapshot(port, 2);
         Seed(runtime, state, old);
         runtime.faults = {{GetParam(), 1, true}};
-        EXPECT_TRUE(RunNodeRuntimeOperation(ApplyNodeChange(runtime, state, next)));
+        EXPECT_TRUE(RunNodeRuntimeOperation(Publish(runtime, state, next)));
         EXPECT_FALSE(state.HasPendingCleanup());
         EXPECT_EQ(state.committed, old);
         EXPECT_EQ(state.committed->users_etag, "users-1");
@@ -293,14 +301,14 @@ TEST(NodeTransaction, FailedRollbackOnlyDiscardsCandidateOnRetry) {
     const auto next = Snapshot(2000, 2);
     Seed(runtime, state, old);
     runtime.faults = {{"inbound", 1, true}, {"rollback"}};
-    EXPECT_TRUE(RunNodeRuntimeOperation(ApplyNodeChange(runtime, state, next)));
+    EXPECT_TRUE(RunNodeRuntimeOperation(Publish(runtime, state, next)));
     ASSERT_TRUE(state.HasPendingCleanup());
     EXPECT_EQ(state.committed, old);
     ExpectMatches(runtime, *old);
     ExpectEmpty(runtime, next->tag);
     EXPECT_FALSE(RunNodeRuntimeOperation(CleanPendingNodeRuntime(runtime, state)));
     EXPECT_FALSE(state.HasPendingCleanup());
-    EXPECT_FALSE(state.ReservesPort(next->config.Port));
+    EXPECT_FALSE(state.ConflictsWithEndpoint(next->inbound->binding.Claim()));
     ExpectMatches(runtime, *old);
     ExpectEmpty(runtime, next->tag);
 }
@@ -317,7 +325,7 @@ TEST_P(NodeCancellation, CancellationLeavesCommittedServiceUntouched) {
     net::steady_timer wait(io, net::steady_timer::time_point::max());
     runtime.prepare_wait = &wait;
     net::cancellation_signal cancellation;
-    auto result = net::co_spawn(io, ApplyNodeChange(runtime, state, next),
+    auto result = net::co_spawn(io, Publish(runtime, state, next),
         net::bind_cancellation_slot(cancellation.slot(), net::use_future));
     io.poll();
     EXPECT_TRUE(state.HasPendingCleanup());
@@ -338,7 +346,7 @@ net::awaitable<void> RollbackThenWait(
     Runtime& runtime, NodeState& state, std::shared_ptr<const NodeSnapshot> next,
     net::steady_timer& wait) {
     try {
-        co_await ApplyNodeChange(runtime, state, std::move(next));
+        co_await Publish(runtime, state, std::move(next));
         ADD_FAILURE() << "candidate preparation unexpectedly succeeded";
     } catch (const MutationFailure&) {
         EXPECT_FALSE(state.HasPendingCleanup());
@@ -375,7 +383,7 @@ TEST(NodeTransaction, IncompleteCandidatePreservesLiveService) {
     Seed(runtime, state, old);
     auto next = std::make_shared<NodeSnapshot>(*Snapshot(1000, 2));
     next->inbound.reset();
-    EXPECT_TRUE(RunNodeRuntimeOperation(ApplyNodeChange(runtime, state, next)));
+    EXPECT_TRUE(RunNodeRuntimeOperation(Publish(runtime, state, next)));
     EXPECT_TRUE(runtime.calls.empty());
     EXPECT_EQ(state.committed, old);
     ExpectMatches(runtime, *old);
@@ -389,7 +397,7 @@ net::awaitable<void> GatedChange(
     if (hold) {
         (void)co_await hold->async_wait(net::as_tuple(net::use_awaitable));
     }
-    co_await ApplyNodeChange(runtime, state, std::move(next));
+    co_await ApplyNodeChange(runtime, state, Candidate(state, std::move(next)), std::move(lease));
     committed.push_back(panel);
 }
 
@@ -399,13 +407,6 @@ net::awaitable<void> TwoGatedChanges(
     net::steady_timer& hold) {
     co_await GatedChange(gate, participant, runtime, state, Snapshot(1000), committed, 1, &hold);
     co_await GatedChange(gate, participant, runtime, state, Snapshot(1000, 2), committed, 1);
-}
-
-net::awaitable<void> GatedCleanup(
-    NodeMutationGate& gate, NodeMutationGate::Participant& participant,
-    Runtime& runtime, NodeState& state) {
-    auto lease = co_await gate.Acquire(participant);
-    co_await CleanPendingNodeRuntime(runtime, state);
 }
 
 void ExpectCancelled(std::future<void>& result) {
@@ -431,9 +432,9 @@ TEST(NodeTransaction, WaitingPanelsCommitInFairOrder) {
     net::io_context io;
     NodeMutationGate gate;
     NodeState first, second, third;
-    NodeMutationGate::Participant one(gate, io.get_executor(), first);
-    NodeMutationGate::Participant two(gate, io.get_executor(), second);
-    NodeMutationGate::Participant three(gate, io.get_executor(), third);
+    NodeMutationGate::Participant one(gate, io.get_executor());
+    NodeMutationGate::Participant two(gate, io.get_executor());
+    NodeMutationGate::Participant three(gate, io.get_executor());
     gate.Seal();
     Runtime runtime;
     std::vector<int> committed;
@@ -469,8 +470,8 @@ TEST(NodeTransaction, RejectsDuplicatePendingAdmission) {
     net::io_context io;
     NodeMutationGate gate;
     NodeState first, second;
-    NodeMutationGate::Participant one(gate, io.get_executor(), first);
-    NodeMutationGate::Participant two(gate, io.get_executor(), second);
+    NodeMutationGate::Participant one(gate, io.get_executor());
+    NodeMutationGate::Participant two(gate, io.get_executor());
     gate.Seal();
     Runtime runtime;
     std::vector<int> committed;
@@ -495,9 +496,9 @@ TEST(NodeTransaction, CancelledPanelRejoinsBehindExistingWaiters) {
     net::io_context io;
     NodeMutationGate gate;
     NodeState first, second, third;
-    NodeMutationGate::Participant one(gate, io.get_executor(), first);
-    NodeMutationGate::Participant two(gate, io.get_executor(), second);
-    NodeMutationGate::Participant three(gate, io.get_executor(), third);
+    NodeMutationGate::Participant one(gate, io.get_executor());
+    NodeMutationGate::Participant two(gate, io.get_executor());
+    NodeMutationGate::Participant three(gate, io.get_executor());
     gate.Seal();
     Runtime runtime;
     std::vector<int> committed;
@@ -527,138 +528,114 @@ TEST(NodeTransaction, CancelledPanelRejoinsBehindExistingWaiters) {
     EXPECT_EQ(committed, std::vector<int>({1, 3, 2}));
 }
 
-class NodeRecoveryOwnership : public ::testing::TestWithParam<bool> {};
-
-TEST_P(NodeRecoveryOwnership, BlocksCompanionsUntilCleanupOrShutdown) {
-    const bool close_gate = GetParam();
-    net::io_context io;
-    NodeMutationGate gate;
-    NodeState owner, companion;
-    NodeMutationGate::Participant one(gate, io.get_executor(), owner);
-    NodeMutationGate::Participant two(gate, io.get_executor(), companion);
-    gate.Seal();
-    Runtime runtime;
-    const auto old = Snapshot(1000);
-    const auto next = Snapshot(2000, 2);
-    const auto companion_snapshot = Snapshot(3000);
-    Seed(runtime, owner, old);
-    runtime.faults = {{"inbound", 1, true}, {"rollback"}};
-    std::vector<int> committed;
-    net::steady_timer hold(io, net::steady_timer::time_point::max());
-    auto failed = net::co_spawn(io,
-        GatedChange(gate, one, runtime, owner, next, committed, 1, &hold), net::use_future);
-    io.poll();
-    auto waiting = net::co_spawn(io,
-        GatedChange(gate, two, runtime, companion, companion_snapshot, committed, 2), net::use_future);
-    io.poll();
-    hold.cancel();
-    io.poll();
-    const bool failure_ready = failed.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;
-    EXPECT_TRUE(failure_ready);
-    if (!failure_ready) {
-        gate.Close();
-        io.restart();
-        io.run();
-        EXPECT_THROW(failed.get(), std::exception);
-        EXPECT_THROW(waiting.get(), std::exception);
-        return;
-    }
-    EXPECT_THROW(failed.get(), MutationFailure);
-    EXPECT_TRUE(owner.HasPendingCleanup());
-    EXPECT_FALSE(companion.committed);
-    EXPECT_EQ(runtime.resources.find(companion_snapshot->tag), runtime.resources.end());
-    EXPECT_EQ(owner.committed, old);
-    if (owner.committed) EXPECT_EQ(owner.committed->config_etag, "config-1");
-    runtime.faults = {{"rollback", runtime.counts["rollback"] + 1}};
-    auto retry_failed = net::co_spawn(io, GatedCleanup(gate, one, runtime, owner), net::use_future);
-    io.poll();
-    const bool retry_ready = retry_failed.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;
-    EXPECT_TRUE(retry_ready);
-    if (!retry_ready) {
-        gate.Close();
-        io.restart();
-        io.run();
-        EXPECT_THROW(retry_failed.get(), std::exception);
-        EXPECT_THROW(waiting.get(), std::exception);
-        return;
-    }
-    EXPECT_THROW(retry_failed.get(), MutationFailure);
-    EXPECT_TRUE(owner.HasPendingCleanup());
-    EXPECT_FALSE(companion.committed);
-    if (close_gate) {
-        const auto started = runtime.operations_started;
-        gate.Close();
-        io.run();
-        ExpectCancelled(waiting);
-        EXPECT_EQ(runtime.operations_started, started);
-        EXPECT_TRUE(owner.HasPendingCleanup());
-        EXPECT_EQ(owner.committed, old);
-        EXPECT_TRUE(committed.empty());
-    } else {
-        runtime.faults.clear();
-        auto recovered = net::co_spawn(io, GatedCleanup(gate, one, runtime, owner), net::use_future);
-        JoinGatedChanges(io, gate);
-        EXPECT_NO_THROW(recovered.get());
-        EXPECT_NO_THROW(waiting.get());
-        EXPECT_FALSE(owner.HasPendingCleanup());
-        ExpectMatches(runtime, *old);
-        ExpectEmpty(runtime, next->tag);
-        ASSERT_TRUE(companion.committed);
-        ExpectMatches(runtime, *companion.committed);
-        EXPECT_EQ(committed, std::vector<int>({2}));
-    }
-}
-
-INSTANTIATE_TEST_SUITE_P(RecoveryCompletion, NodeRecoveryOwnership, ::testing::Bool(),
-    [](const ::testing::TestParamInfo<bool>& info) {
-        return info.param ? "Shutdown" : "Cleanup";
-    });
-
-TEST(NodeTransaction, OutOfBandCleanupOrAbandonUnblocksWaitingCompanions) {
-    for (const bool abandon : {false, true}) {
-        SCOPED_TRACE(abandon);
+TEST(NodeTransaction, FailedCleanupReservesOnlyAffectedEndpointsAndCannotRevertCompanion) {
+    for (bool rollback : {true, false}) {
+        SCOPED_TRACE(rollback);
         net::io_context io;
         NodeMutationGate gate;
         NodeState owner, companion;
-        NodeMutationGate::Participant one(gate, io.get_executor(), owner);
-        NodeMutationGate::Participant two(gate, io.get_executor(), companion);
+        NodeMutationGate::Participant one(gate, io.get_executor());
+        NodeMutationGate::Participant two(gate, io.get_executor());
         gate.Seal();
         Runtime runtime;
-        Seed(runtime, owner, Snapshot(1000));
-        runtime.faults = {{"inbound", 1, true}, {"rollback"}};
+        const auto old = Snapshot(1000);
+        const auto next = Snapshot(2000, 2);
+        const auto healthy = Snapshot(3000);
+        Seed(runtime, owner, old);
+        const std::string cleanup = rollback ? "rollback" : "retire";
+        if (rollback) runtime.faults.push_back({"inbound", 1, true});
+        runtime.faults.push_back({cleanup});
         std::vector<int> committed;
         net::steady_timer hold(io, net::steady_timer::time_point::max());
         auto failed = net::co_spawn(io,
-            GatedChange(gate, one, runtime, owner, Snapshot(2000, 2), committed, 1, &hold),
-            net::use_future);
-        io.poll();
+            GatedChange(gate, one, runtime, owner, next, committed, 1, &hold), net::use_future);
         auto waiting = net::co_spawn(io,
-            GatedChange(gate, two, runtime, companion, Snapshot(3000), committed, 2),
-            net::use_future);
+            GatedChange(gate, two, runtime, companion, healthy, committed, 2), net::use_future);
         io.poll();
         hold.cancel();
         io.poll();
         ASSERT_EQ(failed.wait_for(std::chrono::seconds::zero()), std::future_status::ready);
         EXPECT_THROW(failed.get(), MutationFailure);
-        EXPECT_TRUE(owner.HasPendingCleanup());
-        EXPECT_FALSE(companion.committed);
-
-        runtime.faults.clear();
-        if (abandon) {
-            gate.Abandon(one);
-        } else {
-            auto cleaned = net::co_spawn(io, CleanPendingNodeRuntime(runtime, owner), net::use_future);
-            io.restart();
-            io.poll();
-            EXPECT_NO_THROW(cleaned.get());
-            EXPECT_FALSE(owner.HasPendingCleanup());
-        }
-        JoinGatedChanges(io, gate);
+        ASSERT_TRUE(owner.HasPendingCleanup());
+        EXPECT_TRUE(owner.ConflictsWithEndpoint(old->inbound->binding.Claim()));
+        EXPECT_TRUE(owner.ConflictsWithEndpoint(next->inbound->binding.Claim()));
+        EXPECT_FALSE(owner.ConflictsWithEndpoint(healthy->inbound->binding.Claim()));
+        EXPECT_EQ(owner.committed, rollback ? old : next);
+        EXPECT_EQ(owner.committed->users_etag, rollback ? "users-1" : "users-2");
+        ASSERT_EQ(waiting.wait_for(std::chrono::seconds::zero()), std::future_status::ready);
         EXPECT_NO_THROW(waiting.get());
-        ASSERT_TRUE(companion.committed);
-        ExpectMatches(runtime, *companion.committed);
-        EXPECT_EQ(committed, std::vector<int>({2}));
+        EXPECT_EQ(companion.committed, healthy);
+        ExpectMatches(runtime, *healthy);
+
+        runtime.faults = {{cleanup, runtime.counts[cleanup] + 1}};
+        EXPECT_TRUE(RunNodeRuntimeOperation(CleanPendingNodeRuntime(runtime, owner)));
+        EXPECT_TRUE(owner.HasPendingCleanup());
+        const auto refresh = Snapshot(3000, 2);
+        io.restart();
+        auto update = net::co_spawn(io,
+            GatedChange(gate, two, runtime, companion, refresh, committed, 2), net::use_future);
+        JoinGatedChanges(io, gate);
+        EXPECT_NO_THROW(update.get());
+        EXPECT_FALSE(RunNodeRuntimeOperation(CleanPendingNodeRuntime(runtime, owner)));
+        EXPECT_FALSE(owner.HasPendingCleanup());
+        EXPECT_FALSE(owner.ConflictsWithEndpoint((rollback ? next : old)->inbound->binding.Claim()));
+        ExpectMatches(runtime, *owner.committed);
+        ExpectMatches(runtime, *refresh);
+        EXPECT_EQ(committed, std::vector<int>({2, 2}));
     }
+}
+
+TEST(NodeTransaction, SuspendedRetirementDoesNotOwnPublicationQueue) {
+    net::io_context io;
+    NodeMutationGate gate;
+    NodeState owner, companion;
+    NodeMutationGate::Participant one(gate, io.get_executor());
+    NodeMutationGate::Participant two(gate, io.get_executor());
+    gate.Seal();
+    Runtime runtime;
+    std::vector<int> committed;
+    net::steady_timer join(io, net::steady_timer::time_point::max());
+    runtime.finish_wait = &join;
+    auto first = net::co_spawn(io,
+        GatedChange(gate, one, runtime, owner, Snapshot(1000), committed, 1), net::use_future);
+    io.poll();
+    runtime.finish_wait = nullptr;
+    auto second = net::co_spawn(io,
+        GatedChange(gate, two, runtime, companion, Snapshot(2000), committed, 2), net::use_future);
+    io.poll();
+    EXPECT_TRUE(owner.HasPendingCleanup());
+    EXPECT_EQ(committed, std::vector<int>({2}));
+    join.cancel();
+    JoinGatedChanges(io, gate);
+    EXPECT_NO_THROW(second.get());
+    EXPECT_THROW(first.get(), std::system_error);
+    EXPECT_FALSE(RunNodeRuntimeOperation(CleanPendingNodeRuntime(runtime, owner)));
+    ASSERT_TRUE(companion.committed);
+    ExpectMatches(runtime, *companion.committed);
+}
+
+TEST(NodeTransaction, CloseCancelsQueuedPublicationBeforeAnyMutation) {
+    net::io_context io;
+    NodeMutationGate gate;
+    NodeState owner, companion;
+    NodeMutationGate::Participant one(gate, io.get_executor());
+    NodeMutationGate::Participant two(gate, io.get_executor());
+    gate.Seal();
+    Runtime runtime;
+    std::vector<int> committed;
+    net::steady_timer hold(io, net::steady_timer::time_point::max());
+    auto first = net::co_spawn(io,
+        GatedChange(gate, one, runtime, owner, Snapshot(1000), committed, 1, &hold), net::use_future);
+    auto waiting = net::co_spawn(io,
+        GatedChange(gate, two, runtime, companion, Snapshot(2000), committed, 2), net::use_future);
+    io.poll();
+    gate.Close();
+    hold.cancel();
+    io.run();
+    ExpectCancelled(waiting);
+    EXPECT_NO_THROW(first.get());
+    EXPECT_FALSE(companion.committed);
+    ExpectEmpty(runtime, Snapshot(2000)->tag);
 }
 
 TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
@@ -694,32 +671,25 @@ TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
     EXPECT_EQ(batch[1].Download, 15);
 }
 
-TEST(NodeTransaction, EndpointClaimCoexistsAcrossTcpAndQuicAndReleasesPreindexedUsersOnCommit) {
+TEST(NodeTransaction, EmptyUserDeltaClearsUsersWithoutReplacingEndpointOrReplayingOnRulesChange) {
     Runtime runtime;
     NodeState state;
-    auto tcp_node = std::make_shared<NodeSnapshot>(*Snapshot(443, 1));
-    tcp_node->config.NodeType = "vless";
-    tcp_node->user_protocol = ::app::UserProtocol::Vmess;
-    tcp_node->preindexed_users = std::make_shared<const ::app::UserStore::PreparedTagUsers>(
-        ::app::UserStore::BuildTagUsers(*tcp_node->inbound->users));
-    auto slim_inbound = std::make_shared<::app::PreparedInbound>(*tcp_node->inbound);
-    slim_inbound->users.reset();
-    tcp_node->inbound = std::move(slim_inbound);
-    tcp_node->has_preindexed_users = true;
-    tcp_node->users_token = 42;
+    const auto old = Snapshot(443);
+    Seed(runtime, state, old);
+    auto cleared = std::make_shared<NodeSnapshot>(*old);
+    cleared->users = std::make_shared<const std::vector<api::UserInfo>>();
+    EXPECT_FALSE(RunNodeRuntimeOperation(Publish(runtime, state, cleared)));
+    ExpectMatches(runtime, *cleared);
+    auto rules = std::make_shared<NodeSnapshot>(*cleared);
+    rules->rules = std::make_shared<const std::vector<common::DetectRule>>(2);
+    runtime.faults = {{"users", 2}, {"inbound"}};
+    EXPECT_FALSE(RunNodeRuntimeOperation(Publish(runtime, state, rules)));
+    ExpectMatches(runtime, *rules);
 
-    EXPECT_FALSE(RunNodeRuntimeOperation(ApplyNodeChange(runtime, state, tcp_node)));
-    ASSERT_TRUE(state.committed);
-    EXPECT_EQ(state.committed->preindexed_users, nullptr);
-    EXPECT_EQ(state.committed->inbound->users, nullptr);
-
-    const ::transport::InboundListen wildcard;
-    const auto quic_claim = ::transport::EndpointClaim::ForProtocol(443, wildcard, "hysteria2");
-    const auto tcp_claim = ::transport::EndpointClaim::ForProtocol(443, wildcard, "trojan");
-    const auto ss_claim = ::transport::EndpointClaim::ForProtocol(443, wildcard, "shadowsocks");
-    EXPECT_FALSE(state.ConflictsWithEndpoint(wildcard, quic_claim));
-    EXPECT_TRUE(state.ConflictsWithEndpoint(wildcard, tcp_claim));
-    EXPECT_TRUE(state.ConflictsWithEndpoint(wildcard, ss_claim));
+    const transport::InboundListen wildcard;
+    EXPECT_FALSE(state.ConflictsWithEndpoint(app::RegisteredListeners("hysteria2")->Claim(443, wildcard)));
+    EXPECT_TRUE(state.ConflictsWithEndpoint(app::RegisteredListeners("trojan")->Claim(443, wildcard)));
+    EXPECT_TRUE(state.ConflictsWithEndpoint(app::RegisteredListeners("shadowsocks")->Claim(443, wildcard)));
 }
 
 }  // namespace

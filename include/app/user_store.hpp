@@ -20,6 +20,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 namespace proxy {
@@ -194,8 +195,8 @@ inline constexpr bool kHasKeyedInboundCredential =
 }
 
 // One immutable process-wide user table, published only on the cold path.
-// Each Worker installs an independent lease; hot aliases share only that
-// Worker's control block and keep retired credentials alive for active sessions.
+// Each Worker gets an independent lease per protocol/tag. Session aliases
+// retain only their credential table, never the whole published snapshot.
 class UserStore final {
 public:
     struct Array16Hash {
@@ -341,52 +342,62 @@ public:
     [[nodiscard]] static PublishedSnapshot PrepareClearUsers(
         UserProtocol protocol, std::string_view tag);
     static void CommitSnapshot(PublishedSnapshot snapshot) noexcept;
-    // Install/Clear execute only on the destination Worker's thread.
     [[nodiscard]] static WorkerView PrepareWorkerView(PublishedSnapshot snapshot);
-    static void InstallWorkerView(WorkerView view) noexcept;
-    static void ClearWorkerView() noexcept;
-    // A staged view is invisible until the common publication commits.
-    // Finish releases the reference to the gate before its owner may destroy it.
-    static void StageWorkerView(WorkerView view, const Publication& publication) noexcept;
-    static void FinishWorkerView(bool commit) noexcept;
-    [[nodiscard]] static WorkerView PinWorkerView() noexcept;
-    // Shared by Workers using the same protocol/tag credential publication;
-    // negative authentication caches must not outlive that publication.
-    [[nodiscard]] static uint64_t CredentialRevision(
-        UserProtocol protocol, std::string_view tag) noexcept;
+    [[nodiscard]] static size_t TotalUsers();
 
     struct UserUpdate {
         std::string_view tag;
         std::reference_wrapper<const UserSet> users;
     };
 
-    [[nodiscard]] static VmessUsersView VmessUsers(std::string_view tag);
-    [[nodiscard]] static std::shared_ptr<const VlessCredential>
-    FindVlessUser(std::string_view tag,
-                  const std::array<uint8_t, 16>& uuid_bytes);
-    [[nodiscard]] static const VlessCredential*
-    FindVlessUserBorrowed(std::string_view tag,
-                          const std::array<uint8_t, 16>& uuid_bytes) noexcept;
-    [[nodiscard]] static std::shared_ptr<const TrojanCredential>
-    FindTrojanUser(std::string_view tag, std::string_view password_hash);
-    [[nodiscard]] static const TrojanCredential*
-    FindTrojanUserBorrowed(std::string_view tag, std::string_view password_hash) noexcept;
-    [[nodiscard]] static ShadowsocksUsersView ShadowsocksUsers(
-        std::string_view tag, const WorkerView* pinned = nullptr);
-    [[nodiscard]] static std::shared_ptr<const AnyTlsCredential>
-    FindAnyTlsUser(std::string_view tag,
-                   const std::array<uint8_t, 32>& password_hash);
-    [[nodiscard]] static const AnyTlsCredential*
-    FindAnyTlsUserBorrowed(std::string_view tag,
-                           const std::array<uint8_t, 32>& password_hash) noexcept;
-    [[nodiscard]] static std::shared_ptr<const HysteriaCredential>
-    FindHysteriaUser(std::string_view tag,
-                     const std::array<uint8_t, 32>& credential_hash);
-    [[nodiscard]] static const HysteriaCredential*
-    FindHysteriaUserBorrowed(std::string_view tag,
-                             const std::array<uint8_t, 32>& credential_hash) noexcept;
+    // Owned by one Worker. Admission borrows this object, not the current
+    // snapshot: every lookup observes the common publication gate.
+    class WorkerViews final {
+    public:
+        WorkerViews() = default;
+        explicit WorkerViews(WorkerView current) noexcept : current_(std::move(current)) {}
+        WorkerViews(const WorkerViews&) = delete;
+        WorkerViews& operator=(const WorkerViews&) = delete;
 
-    [[nodiscard]] static size_t TotalUsers();
+        void Install(WorkerView current) noexcept { current_ = std::move(current); }
+        void Stage(WorkerView candidate, const Publication& publication) noexcept;
+        void Finish() noexcept;
+        // Retiring datagram decoders must not see new credentials, even when
+        // the old protocol/tag had no users.
+        [[nodiscard]] WorkerView Pin(UserProtocol protocol, std::string_view tag) const;
+
+        // Shared across Workers for the same protocol/tag publication.
+        [[nodiscard]] uint64_t CredentialRevision(
+            UserProtocol protocol, std::string_view tag) const noexcept;
+        [[nodiscard]] VmessUsersView VmessUsers(std::string_view tag) const noexcept;
+        [[nodiscard]] ShadowsocksUsersView ShadowsocksUsers(std::string_view tag) const noexcept;
+
+        // Borrowed pointers are for synchronous use only. Take an owning
+        // alias before suspending or retaining a credential beyond this turn.
+        [[nodiscard]] std::shared_ptr<const VlessCredential> FindVlessUser(
+            std::string_view tag, const std::array<uint8_t, 16>& uuid_bytes) const noexcept;
+        [[nodiscard]] const VlessCredential* FindVlessUserBorrowed(
+            std::string_view tag, const std::array<uint8_t, 16>& uuid_bytes) const noexcept;
+        [[nodiscard]] std::shared_ptr<const TrojanCredential> FindTrojanUser(
+            std::string_view tag, std::string_view password_hash) const noexcept;
+        [[nodiscard]] const TrojanCredential* FindTrojanUserBorrowed(
+            std::string_view tag, std::string_view password_hash) const noexcept;
+        [[nodiscard]] std::shared_ptr<const AnyTlsCredential> FindAnyTlsUser(
+            std::string_view tag, const std::array<uint8_t, 32>& password_hash) const noexcept;
+        [[nodiscard]] const AnyTlsCredential* FindAnyTlsUserBorrowed(
+            std::string_view tag, const std::array<uint8_t, 32>& password_hash) const noexcept;
+        [[nodiscard]] std::shared_ptr<const HysteriaCredential> FindHysteriaUser(
+            std::string_view tag, const std::array<uint8_t, 32>& credential_hash) const noexcept;
+        [[nodiscard]] const HysteriaCredential* FindHysteriaUserBorrowed(
+            std::string_view tag, const std::array<uint8_t, 32>& credential_hash) const noexcept;
+
+    private:
+        [[nodiscard]] const WorkerLease* Visible() const noexcept;
+
+        WorkerView current_;
+        WorkerView candidate_;
+        const Publication* publication_ = nullptr;
+    };
 };
 
 }  // namespace app

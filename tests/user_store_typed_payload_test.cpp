@@ -6,12 +6,6 @@
 namespace {
 using namespace ::app;
 
-void Commit(UserStore::PublishedSnapshot snapshot) {
-    auto view = UserStore::PrepareWorkerView(snapshot);
-    UserStore::CommitSnapshot(std::move(snapshot));
-    UserStore::InstallWorkerView(std::move(view));
-}
-
 PreparedVmessUser Vmess(int64_t id) {
     PreparedVmessUser user;
     user.profile.user_id = id;
@@ -32,9 +26,14 @@ PreparedHysteriaUser Hysteria(uint8_t hash_byte, int64_t id) {
 
 class UserStoreTypedPayload : public ::testing::Test {
 protected:
+    UserStore::WorkerViews views;
+    void Commit(UserStore::PublishedSnapshot snapshot) {
+        auto view = UserStore::PrepareWorkerView(snapshot);
+        UserStore::CommitSnapshot(std::move(snapshot));
+        views.Install(std::move(view));
+    }
     void SetUp() override { previous_ = UserStore::CaptureSnapshot(); }
     void TearDown() override {
-        UserStore::ClearWorkerView();
         UserStore::CommitSnapshot(std::move(previous_));
     }
 private:
@@ -45,16 +44,16 @@ TEST_F(UserStoreTypedPayload, ReplacingOneProtocolPreservesOtherProtocolAndOldVi
     constexpr std::string_view tag = "shared-tag";
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{Vmess(1)}}));
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedTrojanUsers{Trojan("hash-1", 2)}}));
-    ASSERT_EQ(UserStore::VmessUsers(tag).size(), 1);
-    ASSERT_TRUE(UserStore::FindTrojanUser(tag, "hash-1"));
-    const auto old = UserStore::VmessUsers(tag);
+    ASSERT_EQ(views.VmessUsers(tag).size(), 1);
+    ASSERT_TRUE(views.FindTrojanUser(tag, "hash-1"));
+    const auto old = views.VmessUsers(tag);
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{Vmess(3)}}));
-    const auto current = UserStore::VmessUsers(tag);
+    const auto current = views.VmessUsers(tag);
     ASSERT_EQ(current.size(), 1);
     EXPECT_EQ(current[0].profile.user_id, 3);
     ASSERT_EQ(old.size(), 1);
     EXPECT_EQ(old[0].profile.user_id, 1);
-    const auto trojan = UserStore::FindTrojanUser(tag, "hash-1");
+    const auto trojan = views.FindTrojanUser(tag, "hash-1");
     ASSERT_TRUE(trojan);
     EXPECT_EQ(trojan->profile.user_id, 2);
 }
@@ -64,10 +63,10 @@ TEST_F(UserStoreTypedPayload, EmptyReplacementClearsOnlyItsProtocol) {
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{Vmess(1)}}));
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedTrojanUsers{Trojan("hash-1", 2)}}));
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedTrojanUsers{}}));
-    EXPECT_FALSE(UserStore::FindTrojanUser(tag, "hash-1"));
-    EXPECT_EQ(UserStore::VmessUsers(tag).size(), 1);
+    EXPECT_FALSE(views.FindTrojanUser(tag, "hash-1"));
+    EXPECT_EQ(views.VmessUsers(tag).size(), 1);
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{}}));
-    EXPECT_TRUE(UserStore::VmessUsers(tag).empty());
+    EXPECT_TRUE(views.VmessUsers(tag).empty());
 }
 
 TEST_F(UserStoreTypedPayload, TypedClearPreservesOtherProtocol) {
@@ -75,8 +74,8 @@ TEST_F(UserStoreTypedPayload, TypedClearPreservesOtherProtocol) {
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{Vmess(1)}}));
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedTrojanUsers{Trojan("hash", 2)}}));
     Commit(UserStore::PrepareClearUsers(UserProtocol::Vmess, tag));
-    EXPECT_TRUE(UserStore::VmessUsers(tag).empty());
-    const auto other = UserStore::FindTrojanUser(tag, "hash");
+    EXPECT_TRUE(views.VmessUsers(tag).empty());
+    const auto other = views.FindTrojanUser(tag, "hash");
     ASSERT_TRUE(other);
     EXPECT_EQ(other->profile.user_id, 2);
 }
@@ -103,10 +102,10 @@ TEST_P(AmbiguousUserCredentials, RejectsBeforePublishingAnyState) {
     }
     EXPECT_THROW(static_cast<void>(UserStore::PrepareUsers(tag, users)), std::invalid_argument);
     EXPECT_EQ(UserStore::CaptureSnapshot(), before);
-    const auto existing = UserStore::VmessUsers(tag);
+    const auto existing = views.VmessUsers(tag);
     ASSERT_EQ(existing.size(), 1);
     EXPECT_EQ(existing[0].profile.user_id, 1);
-    EXPECT_FALSE(UserStore::FindHysteriaUser(tag, Hysteria(0x42, 0).credential_hash));
+    EXPECT_FALSE(views.FindHysteriaUser(tag, Hysteria(0x42, 0).credential_hash));
 }
 INSTANTIATE_TEST_SUITE_P(Authentication, AmbiguousUserCredentials,
     ::testing::Values(0, 1, 2, 3), ([](const ::testing::TestParamInfo<int>& info) {

@@ -11,7 +11,7 @@ protected:
     const common::TargetAddress target{"127.0.0.1", 443};
     const std::array<uint8_t, 5> payload{0x17, 0x29, 0x41, 0, 0xff};
 
-    void TearDown() override { UserStore::ClearWorkerView(); }
+    UserStore::WorkerViews views;
 
     std::vector<uint8_t> Packet(const PreparedShadowsocksUser& user,
                                 const proxy::SsCipherInfo& cipher, uint64_t packet_id = 0) {
@@ -70,8 +70,8 @@ TEST_F(ShadowsocksUdpIdentity, EverySortedPositionAndGroupAuthenticates) {
         const auto cipher = *proxy::ParseCipherMethod(method);
         for (size_t groups : {0u, 1u, 4u, 19u}) {
             const auto users = Users(19, cipher, groups);
-            Install(users);
-            const auto view = UserStore::ShadowsocksUsers(kTag);
+            Install(views, users);
+            const auto view = views.ShadowsocksUsers(kTag);
             UdpAssociations associations;
             // Visit every snapshot position, including each group's first,
             // middle and last hash; all users share session and packet IDs.
@@ -104,15 +104,15 @@ TEST_F(ShadowsocksUdpIdentity, HashCollisionsRequireFullPayloadAuthentication) {
             for (auto& user : users) user.psk_hash = hash;
             const auto expected = users[chosen];
             const auto packet = Packet(expected, cipher);
-            Install(users);
-            auto view = UserStore::ShadowsocksUsers(kTag);
+            Install(views, users);
+            auto view = views.ShadowsocksUsers(kTag);
             auto decoded = Decode(packet, view, cipher);
             ASSERT_TRUE(decoded);
             ExpectUser(*decoded, view, expected);
 
             users.erase(users.begin() + chosen);
-            Install(users);
-            view = UserStore::ShadowsocksUsers(kTag);
+            Install(views, users);
+            view = views.ShadowsocksUsers(kTag);
             EXPECT_FALSE(Decode(packet, view, cipher));
         }
     }
@@ -124,8 +124,8 @@ TEST_F(ShadowsocksUdpIdentity, MixedIdentityAndNonidentityCredentialsAuthenticat
         auto users = Users(15, cipher, 3);
         for (size_t i = 0; i < users.size(); i += 2) users[i].identity_key = {};
         std::reverse(users.begin(), users.end());
-        Install(users);
-        const auto view = UserStore::ShadowsocksUsers(kTag);
+        Install(views, users);
+        const auto view = views.ShadowsocksUsers(kTag);
         UdpAssociations associations;
         for (const auto& user : users) {
             const auto packet = Packet(user, cipher);
@@ -142,8 +142,8 @@ TEST_F(ShadowsocksUdpIdentity, MixedIdentityAndNonidentityCredentialsAuthenticat
 TEST_F(ShadowsocksUdpIdentity, RetiredSnapshotKeepsItsOwnCredentialsAndOrdering) {
     const auto cipher = *proxy::ParseCipherMethod("2022-blake3-aes-256-gcm");
     auto users = Users(13, cipher, 3);
-    Install(users);
-    const auto old_view = UserStore::ShadowsocksUsers(kTag);
+    Install(views, users);
+    const auto old_view = views.ShadowsocksUsers(kTag);
     const auto retired = users[old_view[old_view.size() / 2].profile.user_id - 1];
     const auto old_packet = Packet(retired, cipher);
     for (auto& user : users) {
@@ -151,9 +151,9 @@ TEST_F(ShadowsocksUdpIdentity, RetiredSnapshotKeepsItsOwnCredentialsAndOrdering)
         Require(proxy::Hash2022Psk(user.derived_key.span(), user.psk_hash));
     }
     std::reverse(users.begin(), users.end());
-    Install(users);
-    const auto new_view = UserStore::ShadowsocksUsers(kTag);
-    UserStore::ClearWorkerView();
+    Install(views, users);
+    const auto new_view = views.ShadowsocksUsers(kTag);
+    views.Install({});
     UdpAssociations associations;
     EXPECT_FALSE(Decode(old_packet, new_view, cipher));
     auto old_decoded = Decode(old_packet, old_view, cipher);
@@ -178,8 +178,8 @@ TEST_F(ShadowsocksUdpIdentity, RetiredSnapshotKeepsItsOwnCredentialsAndOrdering)
 TEST_F(ShadowsocksUdpIdentity, AuthenticationAloneLeavesAssociationReplayUntouched) {
     const auto cipher = *proxy::ParseCipherMethod("2022-blake3-aes-256-gcm");
     const auto users = Users(17, cipher, 3);
-    Install(users);
-    const auto view = UserStore::ShadowsocksUsers(kTag);
+    Install(views, users);
+    const auto view = views.ShadowsocksUsers(kTag);
     const auto& user = users[view[view.size() - 1].profile.user_id - 1];
     UdpAssociations associations;
     for (uint64_t packet_id : {0u, 1u}) {

@@ -1,5 +1,5 @@
 #include "shadowsocks_protocol.hpp"
-#include "common/blake3.hpp"
+#include "../blake3.hpp"
 #include "common/scoped_cleanse.hpp"
 
 #include "common/binary_text_codec.hpp"
@@ -144,7 +144,7 @@ bool Derive2022ContextKey(const char* context,
         salt_size == 0 || salt_size > KeyBytes::kMaxSize) {
         return false;
     }
-    common::Blake3DeriveKey(context,
+    Blake3DeriveKey(context,
                     {std::span<const uint8_t>(key, key_size),
                      std::span<const uint8_t>(salt, salt_size)},
                     std::span<uint8_t>(out_key, key_size));
@@ -171,7 +171,7 @@ bool Hash2022Psk(std::span<const uint8_t> key, std::span<uint8_t, 16> out_hash) 
     if (key.empty()) {
         return false;
     }
-    common::Blake3Digest(key, out_hash);
+    Blake3Digest(key, out_hash);
     return true;
 }
 

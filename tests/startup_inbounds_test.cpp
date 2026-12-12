@@ -47,6 +47,7 @@ infra::StaticInboundConfig Source(std::string tag, uint16_t port, std::string us
 
 class StartupInboundTest : public ::testing::Test {
 protected:
+    UserStore::WorkerViews user_views;
     void SetUp() override {
         static const bool registered = [] {
             ProxyRegistration registration;
@@ -63,7 +64,7 @@ protected:
             "static-owner", UserSet{PreparedVmessUsers{PreparedVmessUser{.profile = {}}}});
         auto view = UserStore::PrepareWorkerView(snapshot);
         UserStore::CommitSnapshot(std::move(snapshot));
-        UserStore::InstallWorkerView(std::move(view));
+        user_views.Install(std::move(view));
     }
 
     void TearDown() override {
@@ -72,7 +73,6 @@ protected:
             auto snapshot = UserStore::PrepareClearUsers(UserProtocol::Vmess, tag);
             UserStore::CommitSnapshot(std::move(snapshot));
         }
-        UserStore::ClearWorkerView();
         user_builds = 0;
     }
 };
@@ -94,21 +94,29 @@ INSTANTIATE_TEST_SUITE_P(TestMode, StartupReservedBinding, ::testing::Bool(),
     });
 
 TEST_F(StartupInboundTest, PreparationAddsTestInboundWithoutPublishingUsers) {
-    const auto old = UserStore::VmessUsers("static-owner").users;
+    const auto old = user_views.VmessUsers("static-owner").users;
     const auto prepared = app::PrepareStartupInbounds({Source("static-owner", 12000)}, true);
     ASSERT_EQ(prepared.size(), 2u);
     EXPECT_EQ(prepared[1].binding.tag, common::kTestInboundTag);
     EXPECT_EQ(prepared[1].binding.port, common::kTestPort);
-    EXPECT_EQ(UserStore::VmessUsers("static-owner").users, old);
-    EXPECT_TRUE(UserStore::VmessUsers(common::kTestInboundTag).empty());
+    EXPECT_EQ(user_views.VmessUsers("static-owner").users, old);
+    EXPECT_TRUE(user_views.VmessUsers(common::kTestInboundTag).empty());
+}
+
+TEST_F(StartupInboundTest, UnknownListenerFailsBeforeAnyCredentialsAreBuilt) {
+    auto unknown = Source("unknown", 12001);
+    unknown.protocol = "unknown-listener";
+    EXPECT_THROW((void)app::PrepareStartupInbounds({Source("static-owner", 12000), unknown}, false),
+                 std::invalid_argument);
+    EXPECT_EQ(user_builds, 0u);
 }
 
 TEST_F(StartupInboundTest, InvalidCredentialsLeavePublishedUsersUntouched) {
-    const auto old = UserStore::VmessUsers("static-owner").users;
+    const auto old = user_views.VmessUsers("static-owner").users;
     EXPECT_THROW((void)app::PrepareStartupInbounds(
         {Source("static-owner", 12000), Source("invalid-users", 12001, "reject")}, false),
         std::invalid_argument);
-    EXPECT_EQ(UserStore::VmessUsers("static-owner").users, old);
+    EXPECT_EQ(user_views.VmessUsers("static-owner").users, old);
 }
 
 enum class StartupPolicy { Routed, Forced, ForcedOverridesRouting };
@@ -123,7 +131,7 @@ TEST_P(StartupDispatchPolicy, PreservesExplicitRoutingAndOutboundSelection) {
     const auto prepared = app::PrepareStartupInbounds({source}, false);
     ASSERT_EQ(prepared.size(), 1u);
     EXPECT_EQ(prepared[0].receiver.proxy_protocol, transport::ProxyProtocolMode::On);
-    const auto& policy = prepared[0].receiver.dispatch_policy.outbound;
+    const auto& policy = prepared[0].receiver.dispatch_policy.Outbound();
     if (GetParam() == StartupPolicy::Routed) {
         EXPECT_TRUE(std::holds_alternative<routing::RouteWithFallback>(policy));
     } else {

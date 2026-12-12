@@ -715,7 +715,8 @@ bool UdpIngress::ProcessDatagramWith(const UdpDatagramContext& datagram, proxy::
             ? datagram.environment.prepared->settings.get() : nullptr,
         .worker_id = datagram.worker_id,
         .client_endpoint = datagram.client_endpoint,
-        .pinned_users = datagram.allow_new_sessions ? nullptr : datagram.retiring_users,
+        .users = !datagram.allow_new_sessions && datagram.retiring_users
+            ? *datagram.retiring_users : datagram.environment.admission->users,
     });
     if (!decoded) {
         const bool rejected_association =

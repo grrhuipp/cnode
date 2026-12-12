@@ -3,7 +3,7 @@
 #include "common/asio_types.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/error.hpp"
-#include "transport/async_stream.hpp"
+#include "transport/link.hpp"
 
 #include <asio/as_tuple.hpp>
 #include <asio/buffer.hpp>

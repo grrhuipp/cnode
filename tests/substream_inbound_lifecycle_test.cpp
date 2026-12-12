@@ -51,25 +51,17 @@ public:
     explicit DomainFixture(net::io_context& io)
         : io_(io),
           coordinator_(std::make_shared<app::GroupCoordinator>(io)) {
-        UserStore::ClearWorkerView();
         coordinator_->RegisterWorker();
         limiter_ = app::ConnectionLimiter::Acquire({}, coordinator_);
     }
-    ~DomainFixture() {
-        Shutdown();
-        users_.reset();
-        UserStore::ClearWorkerView();
-    }
+    ~DomainFixture() { Shutdown(); }
+    const UserStore::WorkerViews& Users() const noexcept { return users_; }
     net::any_io_executor Executor() { return io_.get_executor(); }
     app::GroupCoordinator& Coordinator() noexcept { return *coordinator_; }
     app::ConnectionLimiter& Limiter() noexcept { return *limiter_; }
 
     void InstallUsers(std::span<const UserStore::UserUpdate> updates) {
-        auto snapshot = UserStore::PrepareUsers(updates);
-        auto view = UserStore::PrepareWorkerView(snapshot);
-        UserStore::CommitSnapshot(std::move(snapshot));
-        users_ = view;
-        UserStore::InstallWorkerView(std::move(view));
+        users_.Install(UserStore::PrepareWorkerView(UserStore::PrepareUsers(updates)));
     }
 
     void Shutdown() {
@@ -93,7 +85,7 @@ public:
 
 private:
     net::io_context& io_;
-    UserStore::WorkerView users_;
+    UserStore::WorkerViews users_;
     std::shared_ptr<app::GroupCoordinator> coordinator_;
     std::shared_ptr<app::ConnectionLimiter> limiter_;
 };
@@ -330,11 +322,11 @@ void RunCase(int mode, bool blocked_writes, bool mux) {
     const std::array updates{UserStore::UserUpdate{"lifecycle", users}};
     domain.InstallUsers(updates);
     std::weak_ptr<const UserStore::AnyTlsCredential> old_table =
-        UserStore::FindAnyTlsUser("lifecycle", hash);
+        domain.Users().FindAnyTlsUser("lifecycle", hash);
     app::UserOnlineTracker tracker(domain.Coordinator());
     app::StatsShard stats;
     const AdmissionEnvironment environment{
-        domain.Coordinator(), domain.Limiter(), tracker, stats};
+        domain.Coordinator(), domain.Limiter(), tracker, stats, domain.Users()};
     proxy::AnyTlsInboundHandler handler(environment, {});
     Dispatcher dispatcher(io);
     dispatcher.hold_cleanup = true;
@@ -483,7 +475,7 @@ TEST(AnyTlsAdmission, DeviceLimitRejectsBeforeSessionFramesOrResponses) {
     app::UserOnlineTracker tracker(domain.Coordinator());
     app::StatsShard stats;
     const app::AdmissionEnvironment environment{
-        domain.Coordinator(), domain.Limiter(), tracker, stats};
+        domain.Coordinator(), domain.Limiter(), tracker, stats, domain.Users()};
     proxy::AnyTlsInboundHandler handler(environment, {});
     Dispatcher dispatcher(io);
     routing::DispatchPolicy policy{{}, routing::ForceOutbound{"direct"}};
@@ -575,7 +567,7 @@ void RunHandshakeCase(int mode) {
     app::UserOnlineTracker tracker(domain.Coordinator());
     app::StatsShard stats;
     const AdmissionEnvironment environment{
-        domain.Coordinator(), domain.Limiter(), tracker, stats};
+        domain.Coordinator(), domain.Limiter(), tracker, stats, domain.Users()};
     proxy::AnyTlsInboundHandler handler(environment, {});
     Dispatcher dispatcher(io);
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
@@ -738,7 +730,7 @@ void RunIdentityCase(int mode) {
     app::UserOnlineTracker tracker(domain.Coordinator());
     app::StatsShard stats;
     const AdmissionEnvironment environment{
-        domain.Coordinator(), domain.Limiter(), tracker, stats};
+        domain.Coordinator(), domain.Limiter(), tracker, stats, domain.Users()};
     proxy::AnyTlsInboundHandler handler(environment, {});
     Dispatcher dispatcher(io);
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
@@ -905,7 +897,7 @@ void RunParsingCase(int mode) {
     app::UserOnlineTracker tracker(execution.Coordinator());
     app::StatsShard stats;
     const AdmissionEnvironment environment{
-        execution.Coordinator(), execution.Limiter(), tracker, stats};
+        execution.Coordinator(), execution.Limiter(), tracker, stats, execution.Users()};
     proxy::AnyTlsInboundHandler handler(environment, {});
     ParsingDispatcher dispatcher;
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
@@ -1021,7 +1013,7 @@ void RunQueueCase(int mode, uint32_t seed = 0) {
     app::UserOnlineTracker tracker(domain.Coordinator());
     app::StatsShard stats;
     const AdmissionEnvironment environment{
-        domain.Coordinator(), domain.Limiter(), tracker, stats};
+        domain.Coordinator(), domain.Limiter(), tracker, stats, domain.Users()};
     proxy::AnyTlsInboundHandler handler(environment, {});
     QueueDispatcher dispatcher(io);
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
@@ -1188,7 +1180,7 @@ void RunMuxUdpCase(int mode) {
     app::StatsShard stats;
     app::UserOnlineTracker tracker(domain.Coordinator());
     const app::AdmissionEnvironment environment{
-        domain.Coordinator(), domain.Limiter(), tracker, stats};
+        domain.Coordinator(), domain.Limiter(), tracker, stats, domain.Users()};
     app::ReceiverSettings receiver{
         .inbound_tag = {}, .inbound_tags = {}, .protocol = {}, .stream_settings = {},
         .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
@@ -1409,7 +1401,7 @@ TEST(MuxUdpLifecycle, LateUdpKeepWithTargetOnClosedSubSessionDoesNotBreakMuxConn
     app::StatsShard stats;
     app::UserOnlineTracker tracker(domain.Coordinator());
     const app::AdmissionEnvironment environment{
-        domain.Coordinator(), domain.Limiter(), tracker, stats};
+        domain.Coordinator(), domain.Limiter(), tracker, stats, domain.Users()};
     app::ReceiverSettings receiver{
         .inbound_tag = {}, .inbound_tags = {}, .protocol = {}, .stream_settings = {},
         .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};

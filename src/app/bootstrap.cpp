@@ -590,11 +590,12 @@ net::awaitable<void> StartStaticInbound(
         }
         publication->Commit(std::move(users));
     } catch (...) {
+        publication->Rollback();
         failure = std::current_exception();
     }
     if (!stopping) {
         co_await FinishPublicationOnWorkers(
-            env.main_ctx->get_executor(), workers, !failure, stopping);
+            env.main_ctx->get_executor(), workers, *publication, stopping);
         env.tcp_probes->Finish({}, inbound.binding, prepared.quic_families, !failure);
     }
     if (failure) std::rethrow_exception(failure);
@@ -969,7 +970,7 @@ public:
                     });
                 for (bool required_tcp : {true, false}) {
                     for (const auto& inbound : env.inbound_startup) {
-                        if ((inbound.binding.tcp_listener == TcpListenerMode::Required) == required_tcp) {
+                        if (inbound.binding.listeners.RequiresTcp() == required_tcp) {
                             co_await StartStaticInbound(env, inbound, stopping);
                         }
                     }
@@ -1171,7 +1172,7 @@ int RunFromCommandLine(int argc, char* argv[]) {
     }
     const infra::Config& config = *config_opt;
 
-    if (!infra::ValidateConfig(config)) {
+    if (!infra::ValidateConfig(config, RegisteredListeners)) {
         infra::Log::WriteConsole(infra::LogLevel::ERROR, "Invalid configuration");
         return 1;
     }

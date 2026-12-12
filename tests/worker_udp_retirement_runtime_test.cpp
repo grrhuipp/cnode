@@ -164,8 +164,7 @@ void RegisterProtocol() {
     static const bool registered = [] {
         ::app::RegisterProxy(kProtocol, {
             .user_protocol = std::nullopt,
-            .datagram_transport =
-                ::app::DatagramTransport::Packet,
+            .listeners = {.datagram = ::transport::DatagramTransport::Packet},
             .create_tcp_handler = MakeTcpHandler,
             .create_datagram_handler = MakeDatagramHandler,
         });
@@ -360,20 +359,23 @@ void SendLateDnsReply(::udp::socket& socket, DnsPacket& query) {
     co_await timer.async_wait(::net::use_awaitable);
 }
 
-::net::awaitable<std::chrono::steady_clock::time_point> PublishUdpListener(
+std::chrono::steady_clock::time_point PublishUdpListener(
     ::app::Worker& worker, uint16_t port, ::app::PreparedOutboundConfig outbound,
     std::string_view previous_tag = {}) {
     const auto listen = ::transport::InboundListen::Parse("127.0.0.1");
     if (!listen) Fail("loopback inbound address could not be parsed");
+    auto listeners = ::app::RegisteredListeners(kProtocol).value();
+    // This fixture reserves only UDP ports; isolate retirement from unrelated TCP sockets.
+    listeners.tcp = ::transport::TcpListenerMode::None;
     const ::app::PreparedInbound inbound{
         .binding = {.port = port, .protocol = std::string(kProtocol), .tag = std::string(kTag),
-                    .listen = *listen, .tcp_listener = ::app::TcpListenerMode::None},
+                    .listen = *listen, .listeners = listeners},
         .receiver = {
             .inbound_tag = std::string(kTag), .inbound_tags = {}, .protocol = std::string(kProtocol),
             .accounting_key = std::string(kTag),
             .stream_settings = {},
-            .dispatch_policy = {.sniffing = {.enabled = false, .domains_excluded = {}},
-                                .outbound = ::routing::ForceOutbound{"native-test"}},
+            .dispatch_policy = {{.enabled = false, .domains_excluded = {}},
+                                ::routing::ForceOutbound{"native-test"}},
         },
         .build_request = {.tag = std::string(kTag), .protocol = std::string(kProtocol),
                           .settings = std::make_shared<const ::app::PreparedInboundSettings>()},
@@ -393,13 +395,14 @@ void SendLateDnsReply(::udp::socket& socket, DnsPacket& query) {
         failure = std::current_exception();
     }
     if (failure || prepared.failure != ::app::InboundInstallFailure::None) {
-        co_await worker.FinishPublication(false);
+        gate->Rollback();
+        worker.FinishPublication(*gate);
         if (failure) std::rethrow_exception(failure);
         Fail(::app::InboundInstallFailureName(prepared.failure));
     }
     gate->Commit();
-    co_await worker.FinishPublication(true);
-    co_return gate->RetirementDeadline();
+    worker.FinishPublication(*gate);
+    return gate->RetirementDeadline();
 }
 
 ::net::awaitable<void> WorkerJob(
@@ -420,7 +423,7 @@ void SendLateDnsReply(::udp::socket& socket, DnsPacket& query) {
     }
     g_state = &state;
     worker.StartRuntime();
-    (void)co_await PublishUdpListener(worker, inbound_port,
+    (void)PublishUdpListener(worker, inbound_port,
         state.delayed_mode ? MakeDelayedOutbound(state, "native-test") : MakeFreedomOutbound());
     state.shutdown_signal->expires_at(::net::steady_timer::time_point::max());
     ready.set_value();
@@ -484,7 +487,7 @@ bool UdpDrained(const ::app::WorkerRuntimeStatsSnapshot& stats, size_t listeners
         Fail("DefaultDispatcher did not preserve the initial payload and session metadata");
 
     const auto deadline =
-        co_await PublishUdpListener(worker, replacement_port, MakeFreedomOutbound(), kTag);
+        PublishUdpListener(worker, replacement_port, MakeFreedomOutbound(), kTag);
     const auto committed = worker.CollectRuntimeStats(true);
     if (!committed.resources || committed.resources->udp_listeners != 1 ||
         state.stop_observed || !state.gate_waiting)
@@ -523,7 +526,7 @@ bool UdpDrained(const ::app::WorkerRuntimeStatsSnapshot& stats, size_t listeners
     if (!g_state || !g_state->owner_io)
         Fail("Worker-local fixture state is unavailable during retirement");
     FixtureState& state = *g_state;
-    (void)co_await PublishUdpListener(worker, replacement_port, MakeFreedomOutbound(), kTag);
+    (void)PublishUdpListener(worker, replacement_port, MakeFreedomOutbound(), kTag);
     co_await WaitTestPredicate(*state.owner_io, [&] {
         return state.created != 0 && state.created == state.destroyed &&
             UdpDrained(worker.CollectRuntimeStats(true), 1);

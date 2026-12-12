@@ -29,7 +29,7 @@ struct TimeoutsConfig;
 }  // namespace infra
 namespace routing {
 class Dispatcher;
-struct DispatchPolicy;
+class DispatchPolicy;
 }  // namespace routing
 
 namespace proxy {

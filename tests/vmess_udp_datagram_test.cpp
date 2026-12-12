@@ -552,12 +552,8 @@ std::vector<uint8_t> MakeClientResponse(Connection& connection,
     user.uuid_bytes = account.uuid_bytes;
     user.auth_key = account.auth_key;
     user.cmd_key = account.cmd_key;
-    auto snapshot = UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{user}});
-    auto view = UserStore::PrepareWorkerView(snapshot);
-    UserStore::InstallWorkerView(std::move(view));
-    struct WorkerViewGuard {
-        ~WorkerViewGuard() { UserStore::ClearWorkerView(); }
-    } worker_view;
+    const UserStore::WorkerViews views(UserStore::PrepareWorkerView(
+        UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{user}})));
 
     bool completed = false;
     std::exception_ptr failure;
@@ -581,7 +577,7 @@ std::vector<uint8_t> MakeClientResponse(Connection& connection,
     std::vector<uint8_t> header(connection.peer.available());
     EXPECT_TRUE((!header.empty() && net::read(connection.peer, net::buffer(header)) == header.size())) << "VMess client request header was not written";
     proxy::ServerSession server(tag);
-    auto [request, consumed] = server.DecodeRequestHeader(header.data(), header.size());
+    auto [request, consumed] = server.DecodeRequestHeader(views, header.data(), header.size());
     if (!request || consumed != header.size())
         throw std::runtime_error("VMess server could not authenticate the client request");
     if (authenticated_request) *authenticated_request = *request;
@@ -736,12 +732,8 @@ TEST(VmessUdpDatagram, AuthenticatedHeaderRejectionPreservesOnlyVerifiedIdentity
     user.cmd_key.fill(0x27);
     user.profile.user_id = 73;
     user.profile.email = "header@example.test";
-    auto snapshot = UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{user}});
-    auto view = UserStore::PrepareWorkerView(snapshot);
-    UserStore::InstallWorkerView(std::move(view));
-    struct WorkerViewGuard {
-        ~WorkerViewGuard() { UserStore::ClearWorkerView(); }
-    } worker_view;
+    const UserStore::WorkerViews views(UserStore::PrepareWorkerView(
+        UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{user}})));
 
     for (int fault = 0; fault != 3; ++fault) {
         std::array<uint8_t, 49> plain{};
@@ -769,7 +761,7 @@ TEST(VmessUdpDatagram, AuthenticatedHeaderRejectionPreservesOnlyVerifiedIdentity
         EXPECT_TRUE((common::SealScatterOneShotAead(EVP_aead_aes_128_gcm(), {payload_key.key.data(), 16}, {payload_key.nonce.data(), 12}, {plain.data(), plain.size()}, {auth_id.data(), auth_id.size()}, wire.data() + 42, {wire.data() + 42 + plain.size(), 16}))) << "failed to seal header";
         if (fault == 2) wire.back() ^= 1;
         proxy::ServerSession session(tag);
-        auto [request, consumed] = session.DecodeRequestHeader(wire.data(), wire.size());
+        auto [request, consumed] = session.DecodeRequestHeader(views, wire.data(), wire.size());
         const auto* rejected = session.AuthenticatedRejectedHeader();
         if (fault == 0) {
             EXPECT_TRUE((request && request->user && request->user->profile.user_id == 73 &&
@@ -782,7 +774,6 @@ TEST(VmessUdpDatagram, AuthenticatedHeaderRejectionPreservesOnlyVerifiedIdentity
             EXPECT_TRUE((!request && !rejected)) << "unauthenticated header exposed trusted identity";
         }
     }
-    UserStore::ClearWorkerView();
 }
 
 

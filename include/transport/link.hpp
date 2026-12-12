@@ -64,7 +64,7 @@ public:
     explicit CancellationBridge(net::cancellation_slot parent) : parent_(parent) {
         if (parent_.is_connected()) {
             parent_.assign([this](net::cancellation_type type) {
-                cancelled_ = true;
+                if (!Cancelled()) reason_ = common::ErrorCode::CANCELLED;
                 signal_.emit(type);
             });
         }
@@ -78,19 +78,22 @@ public:
     }
 
     [[nodiscard]] net::cancellation_slot Slot() noexcept { return signal_.slot(); }
-    [[nodiscard]] bool Cancelled() const noexcept { return cancelled_; }
+    [[nodiscard]] bool Cancelled() const noexcept { return reason_ != common::ErrorCode::OK; }
+    // 父级只标记取消；源的实际错误优先，不受两者到达顺序影响。
+    [[nodiscard]] common::ErrorCode Reason() const noexcept { return reason_; }
     // 只唤醒本地等待，由调用方按自身状态决定重试；不记为取消。
     void Interrupt() noexcept { signal_.emit(net::cancellation_type::terminal); }
 
 private:
-    void OnCancellation(common::Cancellation) noexcept override {
-        cancelled_ = true;
+    void OnCancellation(common::Cancellation event) noexcept override {
+        reason_ = event.reason == common::ErrorCode::OK
+            ? common::ErrorCode::CANCELLED : event.reason;
         signal_.emit(net::cancellation_type::all);
     }
 
     net::cancellation_slot parent_;
     net::cancellation_signal signal_;
-    bool cancelled_ = false;
+    common::ErrorCode reason_ = common::ErrorCode::OK;
 };
 
 // Logical I/O failures retain their application code across reader/writer

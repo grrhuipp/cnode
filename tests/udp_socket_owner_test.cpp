@@ -179,16 +179,16 @@ protected:
     ::app::UdpIngress::SocketStatePtr callback_state;
     NoDispatch uplink_dispatcher;
     ::app::StatsShard uplink_stats;
+    const ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment admission{
-        *coordinator.Get(), *limiter, online_users, uplink_stats};
+        *coordinator.Get(), *limiter, online_users, uplink_stats, user_views};
     ::app::RequestLoadState request_load{1024, 0};
     const ::app::DatagramSessionEnvironment uplink_environment{
         .timeouts = {}, .dispatcher = &uplink_dispatcher,
         .admission = &admission, .request_load = &request_load};
     const ::app::ReceiverSettings uplink_receiver{
         .inbound_tag = {}, .inbound_tags = {}, .protocol = {}, .accounting_key = {},
-        .stream_settings = {}, .dispatch_policy = {
-            .sniffing = {}, .outbound = ::routing::ForceOutbound{"direct"}},
+        .stream_settings = {}, .dispatch_policy = {{}, ::routing::ForceOutbound{"direct"}},
         .proxy_protocol = ::transport::ProxyProtocolMode::Auto};
     AllocationFaultScope fault_scope;
 

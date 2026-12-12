@@ -108,7 +108,7 @@ public:
         ::routing::DispatchRequest request, ::common::Context& context, ::app::StatsShard&,
         const ::infra::TimeoutsConfig&) override {
         const auto link = request.Endpoints();
-        const auto* forced = std::get_if<::routing::ForceOutbound>(&policy.outbound);
+        const auto* forced = std::get_if<::routing::ForceOutbound>(&policy.Outbound());
         EXPECT_NE(forced, nullptr);
         if (forced) EXPECT_EQ(forced->outbound_tag, "loopback");
         EXPECT_EQ(context.inbound.tag, "receiver-tag");
@@ -175,9 +175,7 @@ public:
         .inbound_tags = {"route-tag"},
         .protocol = "native-test",
         .stream_settings = {},
-        .dispatch_policy = {
-            .sniffing = {},
-            .outbound = ::routing::ForceOutbound{"loopback"}}};
+        .dispatch_policy = {{}, ::routing::ForceOutbound{"loopback"}}};
     receiver.stream_settings.security_mode = ::transport::SecurityMode::Tls;
     return receiver;
 }
@@ -207,8 +205,9 @@ protected:
         ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
     ::app::UserOnlineTracker tracker{*coordinator.Get()};
     ::app::StatsShard stats;
+    ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment admission{
-        *coordinator.Get(), *limiter, tracker, stats};
+        *coordinator.Get(), *limiter, tracker, stats, user_views};
     ::app::RequestLoadState request_load{1024, 0};
     UdpNativeLifecycleTest() { coordinator.Get()->RegisterWorker(); }
     ::transport::TimeoutScheduler& scheduler = ::transport::TimeoutScheduler::ForIoContext(io);
@@ -576,8 +575,9 @@ protected:
         ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
     ::app::UserOnlineTracker tracker{*coordinator.Get()};
     ::app::StatsShard stats{};
+    ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment admission{
-        *coordinator.Get(), *limiter, tracker, stats};
+        *coordinator.Get(), *limiter, tracker, stats, user_views};
     const ::app::PreparedInboundSettings configuration, other_configuration;
     const ::udp::endpoint first{::net::ip::address_v4::loopback(), 48234};
     const ::udp::endpoint second{::net::ip::address_v4::loopback(), 48235};
@@ -590,7 +590,8 @@ protected:
     ::proxy::InboundDatagramAssociationIndex index;
     ::proxy::InboundDatagramRequest request{
         .tag = "protocol-association", .payload = {}, .associations = &index,
-        .configuration = &configuration, .worker_id = 0, .client_endpoint = first};
+        .configuration = &configuration, .worker_id = 0, .client_endpoint = first,
+        .users = admission.users};
     std::vector<uint8_t> packet;
 
     void SetUp() override {
@@ -604,14 +605,10 @@ protected:
         ASSERT_TRUE(user.derived_key.assign(key.span()));
         user.profile.user_id = 41;
         ::app::UserSet users = ::app::PreparedShadowsocksUsers{std::move(user)};
-        ::app::UserStore::InstallWorkerView(::app::UserStore::PrepareWorkerView(
+        user_views.Install(::app::UserStore::PrepareWorkerView(
             ::app::UserStore::PrepareUsers("protocol-association", users)));
         handler = std::make_unique<::proxy::SsPacketInboundHandler>(cipher);
         ASSERT_TRUE(::proxy::Init2022UdpSessionState(encoder, cipher, key));
-    }
-    void TearDown() override {
-        handler.reset();
-        ::app::UserStore::ClearWorkerView();
     }
     void Encode(uint64_t id) {
         encoder.next_packet_id = id;
@@ -783,8 +780,7 @@ protected:
     receiver.inbound_tag.assign(256, 'x');
     receiver.inbound_tags.front().assign(256, 'y');
     receiver.protocol.assign(256, 'z');
-    std::get<::routing::ForceOutbound>(receiver.dispatch_policy.outbound)
-        .outbound_tag.assign(256, 'r');
+    receiver.dispatch_policy = {{}, ::routing::ForceOutbound{std::string(256, 'r')}};
 
         io.poll();
         io.restart();

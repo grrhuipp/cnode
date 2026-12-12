@@ -3,8 +3,8 @@
 
 #include "common/session.hpp"
 
-#include <concurrentqueue.h>
-#include <lightweightsemaphore.h>
+#include <moodycamel/concurrentqueue.h>
+#include <moodycamel/lightweightsemaphore.h>
 #include <zlib.h>
 
 #include <cerrno>

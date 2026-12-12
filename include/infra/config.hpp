@@ -108,7 +108,9 @@ struct Config {
 // 文件与目录共用解析入口；侧车固定从主配置所在目录读取。
 [[nodiscard]] std::optional<Config> LoadConfig(const std::filesystem::path& path);
 [[nodiscard]] std::optional<Config> ParseConfig(const object& source);
-[[nodiscard]] bool ValidateConfig(const Config& config);
+// The composition root supplies the same registration lookup used at startup.
+using ListenerLookup = std::optional<transport::ListenerCapabilities>(std::string_view) noexcept;
+[[nodiscard]] bool ValidateConfig(const Config& config, ListenerLookup& lookup);
 // Cold-path preparation: loads and validates configured panel TLS PEM files
 // from disk after pure Sans-I/O JSON parsing and semantic validation succeed.
 void PreparePanelTlsMaterials(Config& config);
@@ -143,6 +145,7 @@ enum class StaticInboundSemanticError {
     EmptyTag,
     ReservedTag,
     DuplicateTag,
+    UnsupportedProtocol,
     DuplicateEndpoint,
 };
 
@@ -165,7 +168,7 @@ struct StaticInboundSemanticValidation {
     std::span<const StaticInboundConfig> inbounds);
 
 [[nodiscard]] StaticInboundSemanticValidation ValidateStaticInboundSemantics(
-    std::span<const StaticInboundConfig> inbounds);
+    std::span<const StaticInboundConfig> inbounds, ListenerLookup& lookup);
 
 
 // Cold-path configuration normalization. A string preserves the existing

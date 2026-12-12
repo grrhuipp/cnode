@@ -71,7 +71,7 @@ infra::InboundSpec StaticInboundSpec(infra::StaticInboundConfig source) {
 std::vector<PreparedInbound> PrepareStartupInbounds(
     std::vector<infra::StaticInboundConfig> sources, bool enable_test_mode) {
     if (enable_test_mode) sources.push_back(MakeTestInboundConfig());
-    const auto validation = infra::ValidateStaticInboundSemantics(sources);
+    const auto validation = infra::ValidateStaticInboundSemantics(sources, RegisteredListeners);
     if (!validation.Ok()) {
         throw std::invalid_argument("startup inbound " + validation.Message());
     }

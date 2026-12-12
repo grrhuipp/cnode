@@ -2,8 +2,6 @@
 #include "app/prepared_inbound.hpp"
 #include "udp_flow_dispatcher.hpp"
 #include "app/relay.hpp"
-
-
 #include "app/stats.hpp"
 #include "app/request_load.hpp"
 #include "app/dns.hpp"
@@ -18,13 +16,12 @@
 #include "transport/async_stream.hpp"
 #include "common/multi_buffer.hpp"
 #include <algorithm>
-#include <asio/async_result.hpp>
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/deferred.hpp>
 #include <asio/experimental/awaitable_operators.hpp>
 #include "transport/async_delay.hpp"
 #include <asio/this_coro.hpp>
-#include <asio/use_awaitable.hpp>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -73,30 +70,35 @@ void ApplySniffOverride(
     return result;
 }
 
-// Dispatch 顶层唯一的失败收尾，必须在 catch 处理块内调用：错误码只经
-// ClassifyFailure 分类；请求取消且已有更具体的结果时保留原结果。
-void FinishDispatchFailure(common::Context& ctx, StatsShard& stats,
-                           common::RelayResult& result, const char* detail) noexcept {
-    const common::ErrorCode error = transport::ClassifyFailure(
+// Dispatch 顶层唯一的异常收尾，必须在 catch 处理块内调用。
+common::RelayResult DispatchFailure(
+    common::Context& ctx, StatsShard& stats, const char* detail) noexcept {
+    const auto error = transport::ClassifyFailure(
         std::current_exception(), common::ErrorCode::INTERNAL);
-    if (error != common::ErrorCode::CANCELLED || result.error == common::ErrorCode::OK) {
-        stats.OnError();
-        result = MakeRelayError(error);
+    stats.OnError();
+    if (error != common::ErrorCode::CANCELLED && error != common::ErrorCode::SOCKET_EOF) {
+        try { LOG_CONN_WARN(ctx, "failed to process outbound traffic > {}", detail); }
+        catch (...) {} // 日志不得越过分配失败边界。
     }
-    if (error == common::ErrorCode::CANCELLED || error == common::ErrorCode::SOCKET_EOF) return;
-    try { LOG_CONN_WARN(ctx, "failed to process outbound traffic > {}", detail); }
-    catch (...) {} // 日志不得越过分配失败边界。
+    return MakeRelayError(error);
 }
 
-std::chrono::seconds ResolveRelayIdleTimeout(
-    const infra::TimeoutsConfig& timeouts,
+RelayConfig MakeRelayConfig(
+    common::Context& ctx, const infra::TimeoutsConfig& timeouts,
     uint32_t pressure_idle_timeout) {
-    auto idle_timeout = timeouts.IdleTimeout();
-    if (pressure_idle_timeout > 0) {
-        idle_timeout = std::min(
-            idle_timeout, std::chrono::seconds(pressure_idle_timeout));
+    auto idle = timeouts.IdleTimeout();
+    if (pressure_idle_timeout > 0 && std::chrono::seconds(pressure_idle_timeout) < idle) {
+        LOG_CONN_DEBUG(ctx, "pressure mode reduced relay idle timeout from {}s to {}s",
+                       idle.count(), pressure_idle_timeout);
+        idle = std::chrono::seconds(pressure_idle_timeout);
     }
-    return idle_timeout;
+    return RelayConfig{
+        .uplink_only = timeouts.UplinkOnlyTimeout(),
+        .downlink_only = timeouts.DownlinkOnlyTimeout(),
+        .idle_timeout = idle,
+        .write_timeout = std::min(timeouts.WriteTimeout(), idle),
+        .speed_limit = ctx.content.speed_limit,
+    };
 }
 
 struct SniffStageState {
@@ -112,18 +114,16 @@ struct SniffStageState {
 // the initial packet completes TLS/HTTP/BitTorrent/QUIC sniffing immediately.
 [[nodiscard]] bool TryFinishFirstPacketSniff(
     const routing::SniffConfig& sniffing,
-    transport::MultiBufferReader* inbound_reader,
+    transport::MultiBufferReader& inbound_reader,
     const net::cancellation_state& sniff_cancellation,
-    common::ErrorCode cancellation_reason,
     common::InitialPayload& first_packet,
     SniffStageState& stage,
     common::Context& ctx,
     common::MultiBufferBatch& outbound_first_payload) {
-    if (first_packet.empty() && inbound_reader &&
-        sniff_cancellation.cancelled() == net::cancellation_type::none &&
-        cancellation_reason == common::ErrorCode::OK) {
+    if (first_packet.empty() &&
+        sniff_cancellation.cancelled() == net::cancellation_type::none) {
         common::MultiBuffer sync_first;
-        if (inbound_reader->TryReadMultiBuffer(sync_first) && !sync_first.empty()) {
+        if (inbound_reader.TryReadMultiBuffer(sync_first) && !sync_first.empty()) {
             first_packet = common::InitialPayload(std::move(sync_first));
         }
     }
@@ -163,17 +163,13 @@ struct SniffStageState {
     return false;
 }
 
-net::awaitable<bool> SniffRemainingPayload(
+net::awaitable<common::ErrorCode> SniffRemainingPayload(
     net::io_context& io_context,
     const routing::SniffConfig& sniffing,
-    transport::MultiBufferReader* inbound_reader,
-    transport::LinkControl* inbound_control,
+    transport::Link inbound,
     SniffStageState stage,
     common::Context& ctx,
-    StatsShard& stats,
     common::MultiBufferBatch& outbound_first_payload,
-    common::RelayResult& result,
-    common::ErrorCode& cancellation_reason,
     const net::cancellation_state& sniff_cancellation) {
     using net::experimental::awaitable_operators::operator||;
     const bool datagram = ctx.content.network == common::Network::UDP;
@@ -192,7 +188,7 @@ net::awaitable<bool> SniffRemainingPayload(
 
     bool read_timed_out = false;
     auto consume_inbound_timeout = [&]() noexcept {
-        return ConsumeLinkTimeout(inbound_control);
+        return ConsumeLinkTimeout(inbound.control);
     };
     try {
         struct ReadResult {
@@ -205,7 +201,7 @@ net::awaitable<bool> SniffRemainingPayload(
             try {
                 common::MultiBuffer payload;
                 try {
-                    payload = co_await inbound_reader->ReadMultiBuffer();
+                    payload = co_await inbound.reader->ReadMultiBuffer();
                 } catch (const IoSystemError& e) {
                     if (e.code() == net::error::eof && stage.cached_bytes > 0) {
                         co_return;
@@ -297,15 +293,12 @@ net::awaitable<bool> SniffRemainingPayload(
         if (read_timed_out || consume_inbound_timeout()) {
             error = common::ErrorCode::TIMEOUT;
         } else if (error == common::ErrorCode::CANCELLED &&
-                   (cancellation_reason != common::ErrorCode::OK ||
-                    sniff_cancellation.cancelled() != net::cancellation_type::none)) {
+                   sniff_cancellation.cancelled() != net::cancellation_type::none) {
             throw;
         }
-        stats.OnError();
-        result = MakeRelayError(error);
-        co_return false;
+        co_return error;
     }
-    co_return true;
+    co_return common::ErrorCode::OK;
 }
 
 struct ActiveSessionScope {
@@ -353,31 +346,8 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
     StatsShard& stats,
     const infra::TimeoutsConfig& timeouts) {
     app::RequestLoadState::DispatchScope load_scope(request_load_);
-    const uint32_t pressure_idle_timeout = request_load_.PressureIdleTimeout();
     common::RelayResult result;
-    common::ErrorCode cancellation_reason = common::ErrorCode::OK;
-    struct RequestCancellation final : common::CancellationSubscription {
-        net::cancellation_slot parent_slot;
-        net::cancellation_signal signal;
-        common::ErrorCode& reason;
-        explicit RequestCancellation(common::ErrorCode& r) noexcept : reason(r) {}
-        ~RequestCancellation() {
-            if (parent_slot.is_connected()) parent_slot.clear();
-        }
-        void BindParent(net::cancellation_slot slot) noexcept {
-            parent_slot = slot;
-            if (parent_slot.is_connected()) {
-                parent_slot.assign([this](net::cancellation_type type) {
-                    signal.emit(type);
-                });
-            }
-        }
-    private:
-        void OnCancellation(common::Cancellation event) noexcept override {
-            reason = event.reason == common::ErrorCode::OK ? common::ErrorCode::CANCELLED : event.reason;
-            signal.emit(net::cancellation_type::all);
-        }
-    } cancellation(cancellation_reason);
+    std::optional<transport::CancellationBridge> cancellation;
 
     try {
         const auto parent_cancellation = co_await net::this_coro::cancellation_state;
@@ -398,111 +368,73 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
         LOG_CONN_DEBUG(ctx, "protocol authenticated target={} email={}",
                        ctx.outbound.target, ctx.inbound.user_email);
 
-        auto* cancellation_reader = inbound_link.reader;
-        if (cancellation_reader) {
-            cancellation.Resubscribe(cancellation_reader->Cancellation());
-        }
-        if (cancellation_reason != common::ErrorCode::OK) {
+        auto& bridge = cancellation.emplace(
+            parent_cancellation.slot(), inbound_link.reader->Cancellation());
+        if (bridge.Cancelled()) {
             stats.OnError();
-            co_return MakeRelayError(cancellation_reason);
+            co_return MakeRelayError(bridge.Reason());
         }
-        // PerPacket UDP carriers always demux per destination/QUIC-CID.
-        // SingleLink UDP carriers bypass the demuxer directly into DispatchFlow
-        // unless QUIC sniffing + routing can split distinct QUIC CIDs on one link.
-        const bool quic_routed_udp =
-            policy.sniffing.enabled && !policy.sniffing.metadata_only &&
-            policy.sniffing.MatchesDestOverride(common::kQuic) &&
-            RequiresRouting(policy.outbound);
-        const bool demux_udp =
-            ctx.content.network == common::Network::UDP &&
-            (request.udp_addressing == routing::UdpAddressing::PerPacket || quic_routed_udp);
-        auto task = demux_udp
-            ? DispatchUdpFlows(
-                *this, io_context, policy, std::move(request),
-                ctx, stats, timeouts, pressure_idle_timeout,
-                result, cancellation_reason)
-            : DispatchFlow(
-                io_context, policy, std::move(request),
-                ctx, stats, timeouts, pressure_idle_timeout,
-                result, cancellation_reason);
-        auto exec = co_await net::this_coro::executor;
-        co_await net::async_initiate<const net::use_awaitable_t<>&, void(std::exception_ptr)>(
-            [&, exec = std::move(exec), task = std::move(task)](auto handler) mutable {
-                cancellation.BindParent(net::get_associated_cancellation_slot(handler));
-                net::co_spawn(
-                    exec,
-                    std::move(task),
-                    net::bind_cancellation_slot(
-                        cancellation.signal.slot(),
-                        [handler = std::move(handler), &cancellation](std::exception_ptr error) mutable {
-                            cancellation.Unsubscribe();
-                            if (cancellation.parent_slot.is_connected()) {
-                                cancellation.parent_slot.clear();
-                            }
-                            std::move(handler)(std::move(error));
-                        }));
-            },
-            net::use_awaitable);
-        if (parent_cancellation.cancelled() != net::cancellation_type::none) {
-            throw IoSystemError(net::error::operation_aborted);
+
+        const auto relay_config = MakeRelayConfig(ctx, timeouts, request_load_.PressureIdleTimeout());
+        const auto plan = policy.PlanUdp(request.udp_carrier);
+        const bool split = ctx.content.network == common::Network::UDP &&
+                           plan.mode == routing::UdpFlowMode::TargetAndQuicCid;
+        auto task = split
+            ? DispatchUdpFlows(*this, io_context, policy, plan, inbound_link,
+                               std::move(request.first_payload), ctx, stats, timeouts, relay_config)
+            : DispatchFlow(io_context, policy, inbound_link,
+                           std::move(request.first_payload), ctx, stats, timeouts, relay_config);
+
+        // 直接 co_await 会与调用者共享取消状态：每个等待都会覆盖父槽，
+        // 且子任务收尾可能禁用父级取消。只在请求边界建立一个独立取消域；
+        // Dispatch 保活真实读端，直到子任务完成、bridge 解订后才释放流。
+        result = co_await net::co_spawn(
+            co_await net::this_coro::executor, std::move(task),
+            net::bind_cancellation_slot(bridge.Slot(), net::deferred));
+        if (result.error == common::ErrorCode::OK) {
+            if (parent_cancellation.cancelled() != net::cancellation_type::none) {
+                throw IoSystemError(net::error::operation_aborted);
+            }
+            // UDP 关联排空时取消可能只唤醒 join；直达 relay 则会主动关闭读端。
+            if (split) result.error = bridge.Reason();
         }
     } catch (const std::exception& e) {
-        FinishDispatchFailure(ctx, stats, result, e.what());
+        result = DispatchFailure(ctx, stats, e.what());
     } catch (...) {
-        FinishDispatchFailure(ctx, stats, result, "unknown error");
+        result = DispatchFailure(ctx, stats, "unknown error");
     }
-    if (result.error == common::ErrorCode::CANCELLED && cancellation_reason != common::ErrorCode::OK) {
-        result.error = cancellation_reason;
+    if (result.error == common::ErrorCode::CANCELLED && cancellation && cancellation->Cancelled()) {
+        result.error = cancellation->Reason();
     }
     co_return result;
 }
 
-    net::awaitable<void> DefaultDispatcher::DispatchFlow(
+net::awaitable<common::RelayResult> DefaultDispatcher::DispatchFlow(
     net::io_context& io_context,
     const routing::DispatchPolicy& policy,
-    routing::DispatchRequest request,
+    transport::Link inbound_link,
+    common::InitialPayload first_packet,
     common::Context& ctx,
     StatsShard& stats,
     const infra::TimeoutsConfig& timeouts,
-    uint32_t pressure_idle_timeout,
-    common::RelayResult& result,
-    common::ErrorCode& cancellation_reason,
-    SharedRelayRateBuckets* shared_rate_buckets) {
-    const transport::Link inbound_link = request.Endpoints();
-    if (!inbound_link.Valid()) {
-        stats.OnError();
-        result = MakeRelayError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-        co_return;
-    }
-    auto* inbound_reader = inbound_link.reader;
-    auto* inbound_writer = inbound_link.writer;
-    auto& first_packet = request.first_payload;
-    ClearLinkPhaseDeadline(inbound_link.control);
-
-    if (!ctx.outbound.target.IsValid()) {
-        stats.OnError();
-        LOG_CONN_DEBUG(ctx, "rejected outbound request > invalid target");
-        result = MakeRelayError(common::ErrorCode::PROTOCOL_DECODE_FAILED);
-        co_return;
-    }
-
+    const RelayConfig& relay_config) {
     common::MultiBufferBatch outbound_first_payload;
-    const auto sniff_cancellation = co_await net::this_coro::cancellation_state;
-    if (policy.sniffing.enabled && !policy.sniffing.metadata_only) {
+    const auto cancellation = co_await net::this_coro::cancellation_state;
+    if (const auto* sniffing = policy.Sniffing()) {
         SniffStageState sniff_stage;
         if (!TryFinishFirstPacketSniff(
-                policy.sniffing, inbound_reader, sniff_cancellation,
-                cancellation_reason, first_packet, sniff_stage, ctx,
-                outbound_first_payload) &&
-            !co_await SniffRemainingPayload(
-                io_context, policy.sniffing, inbound_reader, inbound_link.control,
-                std::move(sniff_stage), ctx, stats, outbound_first_payload,
-                result, cancellation_reason, sniff_cancellation)) {
-            co_return;
+                *sniffing, *inbound_link.reader, cancellation, first_packet, sniff_stage,
+                ctx, outbound_first_payload)) {
+            const auto error = co_await SniffRemainingPayload(
+                io_context, *sniffing, inbound_link, std::move(sniff_stage),
+                ctx, outbound_first_payload, cancellation);
+            if (error != common::ErrorCode::OK) {
+                stats.OnError();
+                co_return MakeRelayError(error);
+            }
         }
     }
-    if (sniff_cancellation.cancelled() != net::cancellation_type::none ||
-        cancellation_reason != common::ErrorCode::OK) {
+    if (cancellation.cancelled() != net::cancellation_type::none) {
         throw IoSystemError(net::error::operation_aborted);
     }
 
@@ -512,7 +444,7 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
     // Only an unresolved domain under a resolving strategy can need DNS, and
     // IPIfNonMatch needs it only after the domain itself matched no rule.
     const auto strategy =
-        RequiresRouting(policy.outbound) && route_target.IsDomain() &&
+        RequiresRouting(policy.Outbound()) && route_target.IsDomain() &&
                 !route_target.resolved_addr
             ? router_.DomainStrategy()
             : routing::DomainStrategy::AsIs;
@@ -531,18 +463,15 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
             LOG_CONN_WARN(ctx, "destination rejected source={}:{} target={} email={} > policy blocked",
                           ctx.inbound.source_ip, ctx.inbound.source_port,
                           ctx.outbound.target, ctx.inbound.user_email);
-            if (ctx.inbound.user_id > 0 && ctx.outbound.target.IsValid()) {
+            if (ctx.inbound.user_id > 0) {
                 LOG_ACCESS(common::FormatAccessLog(ctx, common::AccessStatus::Rejected, "policy blocked"));
             }
-            stats.OnError();
-            result = MakeRelayError(common::ErrorCode::BLOCKED);
-            co_return;
-        }
-        LOG_CONN_WARN(ctx, "failed to find outbound handler source={}:{} target={}",
+        } else {
+            LOG_CONN_WARN(ctx, "failed to find outbound handler source={}:{} target={}",
                           ctx.inbound.source_ip, ctx.inbound.source_port, ctx.outbound.target);
+        }
         stats.OnError();
-        result = MakeRelayError(common::ErrorCode::ROUTER_OUTBOUND_NOT_FOUND);
-        co_return;
+        co_return MakeRelayError(dispatch.error);
     }
 
     // UDP 与 TCP 共用主链路：dispatcher.Dispatch -> Handler.Dispatch ->
@@ -554,31 +483,11 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
     if (!ctx.inbound.local_endpoint && inbound_link.control) {
         ctx.inbound.local_endpoint = inbound_link.control->LocalEndpoint();
     }
-    const auto relay_idle_timeout = ResolveRelayIdleTimeout(
-        timeouts, pressure_idle_timeout);
-    if (pressure_idle_timeout > 0 &&
-        relay_idle_timeout < timeouts.IdleTimeout()) {
-        LOG_CONN_DEBUG(ctx,
-                       "pressure mode reduced relay idle timeout from {}s to {}s",
-                       timeouts.IdleTimeout().count(),
-                       relay_idle_timeout.count());
-    }
-    const auto relay_write_timeout =
-        std::min(timeouts.WriteTimeout(), relay_idle_timeout);
-
-    RelayConfig relay_cfg;
-    relay_cfg.idle_timeout  = relay_idle_timeout;
-    relay_cfg.write_timeout = relay_write_timeout;
-    relay_cfg.uplink_only   = timeouts.UplinkOnlyTimeout();
-    relay_cfg.downlink_only = timeouts.DownlinkOnlyTimeout();
-    relay_cfg.speed_limit   = ctx.content.speed_limit;
-    relay_cfg.shared_rate_buckets = shared_rate_buckets;
-    PrepareOutboundLinkControl(inbound_link.control, relay_cfg);
+    SetRelayTimeouts(inbound_link.control, relay_config);
 
     if (outbound_first_payload.empty() && !first_packet.empty()) {
         outbound_first_payload.Push(std::move(first_packet).MoveToMultiBuffer());
     }
-    first_packet = {};
     const size_t relay_payload_size = outbound_first_payload.byte_size();
 
     LOG_CONN_DEBUG(ctx, "relay started source={}:{} target={} payload={}B",
@@ -588,10 +497,10 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
     ActiveSessionScope relay_scope{ctx, session_tracking_};
     auto outbound_process = co_await outbound_handler->Dispatch(
         ctx,
-        transport::Link{inbound_reader, inbound_writer, inbound_link.control},
+        inbound_link,
         timeouts,
         stats,
-        relay_cfg,
+        relay_config,
         std::move(outbound_first_payload));
     if (!outbound_process) {
         common::ErrorCode process_error = outbound_process.error();
@@ -605,8 +514,7 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
                           ctx.outbound.target, common::ErrorCodeToLogReason(process_error));
         }
         stats.OnError();
-        result = MakeRelayError(process_error);
-        co_return;
+        co_return MakeRelayError(process_error);
     }
     common::RelayResult relay_result = std::move(*outbound_process);
 
@@ -621,8 +529,7 @@ net::awaitable<common::RelayResult> DefaultDispatcher::Dispatch(
                        ctx.traffic.bytes_up, ctx.traffic.bytes_down,
                        ctx.outbound.target);
     }
-    result = std::move(relay_result);
-    co_return;
+    co_return relay_result;
 }
 
 DefaultDispatcher::RouteResult DefaultDispatcher::FinishRoute(
@@ -663,11 +570,11 @@ OutboundSelection DefaultDispatcher::SelectRoute(
     common::Context& ctx,
     const routing::DispatchPolicy& policy) const {
     routing::RouteDecision decision;
-    if (RequiresRouting(policy.outbound)) {
+    if (RequiresRouting(policy.Outbound())) {
         decision = router_.Route(ctx);
     }
 
-    return SelectOutbound(policy.outbound, decision);
+    return SelectOutbound(policy.Outbound(), decision);
 }
 
 // Entered only for an unresolved domain whose strategy needs DNS: IPOnDemand

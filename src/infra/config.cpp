@@ -1828,6 +1828,8 @@ std::string StaticInboundSemanticValidation::Message() const {
             return std::format("at index {} uses reserved panel tag '{}'", index, detail);
         case StaticInboundSemanticError::DuplicateTag:
             return std::format("at index {} duplicates tag '{}' from index {}", index, detail, conflicting_index);
+        case StaticInboundSemanticError::UnsupportedProtocol:
+            return std::format("at index {} has unsupported protocol '{}'", index, detail);
         case StaticInboundSemanticError::DuplicateEndpoint:
             return std::format("at index {} duplicates listen endpoint '{}' from index {}", index, detail, conflicting_index);
     }
@@ -1835,9 +1837,11 @@ std::string StaticInboundSemanticValidation::Message() const {
 }
 
 StaticInboundSemanticValidation ValidateStaticInboundSemantics(
-    std::span<const StaticInboundConfig> inbounds) {
+    std::span<const StaticInboundConfig> inbounds, ListenerLookup& lookup) {
     std::unordered_map<std::string, size_t> tags;
     tags.reserve(inbounds.size());
+    std::vector<transport::EndpointClaim> claims;
+    claims.reserve(inbounds.size());
 
     for (size_t i = 0; i < inbounds.size(); ++i) {
         const auto& inbound = inbounds[i];
@@ -1888,13 +1892,14 @@ StaticInboundSemanticValidation ValidateStaticInboundSemantics(
             }
         }
 
-        const auto claim = transport::EndpointClaim::ForProtocol(
-            inbound.port, inbound.listen, inbound.protocol);
+        const auto listeners = lookup(inbound.protocol);
+        if (!listeners) {
+            return {.error = StaticInboundSemanticError::UnsupportedProtocol,
+                    .index = i, .conflicting_index = 0, .detail = inbound.protocol};
+        }
+        const auto& claim = claims.emplace_back(listeners->Claim(inbound.port, inbound.listen));
         for (size_t previous = 0; previous < i; ++previous) {
-            const auto previous_claim = transport::EndpointClaim::ForProtocol(
-                inbounds[previous].port, inbounds[previous].listen,
-                inbounds[previous].protocol);
-            if (previous_claim.ConflictsWith(claim)) {
+            if (claims[previous].ConflictsWith(claim)) {
                 return {
                     .error = StaticInboundSemanticError::DuplicateEndpoint,
                     .index = i,
@@ -1908,7 +1913,7 @@ StaticInboundSemanticValidation ValidateStaticInboundSemantics(
     return {};
 }
 
-bool ValidateConfig(const Config& config) {
+bool ValidateConfig(const Config& config, ListenerLookup& lookup) {
     if (config.workers == 0 || config.workers > common::kMaxWorkers) {
         LOG_CONSOLE_ERROR("Worker count must be between 1 and {}", common::kMaxWorkers);
         return false;
@@ -1945,7 +1950,7 @@ bool ValidateConfig(const Config& config) {
         }
     }
 
-    const auto inbound_semantic = ValidateStaticInboundSemantics(config.static_inbounds);
+    const auto inbound_semantic = ValidateStaticInboundSemantics(config.static_inbounds, lookup);
     if (!inbound_semantic.Ok()) {
         LOG_CONSOLE_ERROR("Static inbound {}", inbound_semantic.Message());
         return false;

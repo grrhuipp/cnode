@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "app/relay.hpp"
+#include "app/stats.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/session.hpp"
 #include "transport/tcp_stream.hpp"

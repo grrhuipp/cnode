@@ -40,7 +40,8 @@ void RunFixture(const app::RateLimitConfig& config, Scenario scenario) {
     auto limiter = app::ConnectionLimiter::Acquire(config, coordinator);
     app::UserOnlineTracker tracker(*coordinator);
     app::StatsShard stats;
-    const app::AdmissionEnvironment environment{*coordinator, *limiter, tracker, stats};
+    const app::UserStore::WorkerViews user_views;
+    const app::AdmissionEnvironment environment{*coordinator, *limiter, tracker, stats, user_views};
     bool finalized = false;
     bool expired = false;
     std::exception_ptr failure;

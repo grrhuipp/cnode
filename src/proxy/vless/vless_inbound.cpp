@@ -271,7 +271,7 @@ struct VlessInboundSession {
         auto credential = authentication.TryVerifyCredentialSync(keyed);
         if (!credential) credential.emplace(co_await authentication.VerifyCredential(keyed));
         if (*credential != common::ErrorCode::OK) co_return tl::unexpected(*credential);
-        const auto* user_info = app::UserStore::FindVlessUserBorrowed(tag, request.uuid);
+        const auto* user_info = environment.users.FindVlessUserBorrowed(tag, request.uuid);
         if (!user_info) {
             co_return tl::unexpected(co_await authentication.RejectCredential("no matching user"));
         }
@@ -399,8 +399,8 @@ struct VlessInboundSession {
             }
         }
         routing::DispatchRequest request{std::move(stream), link, std::move(first_datagram)};
-        // VLESS UDP is one Xray link to its request target.
-        request.udp_addressing = routing::UdpAddressing::SingleLink;
+        request.udp_carrier = meta.packet_addr_udp
+            ? routing::UdpCarrier::PerPacketLink : routing::UdpCarrier::FixedTargetLink;
         co_return std::move(request);
     }
 

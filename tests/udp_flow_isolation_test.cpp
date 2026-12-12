@@ -113,7 +113,9 @@ struct AssociationScenario {
     std::vector<common::TargetAddress> batched;
     // Each sent once the previous one's flow has failed.
     std::vector<common::TargetAddress> sequential;
-    routing::UdpAddressing addressing = routing::UdpAddressing::PerPacket;
+    routing::UdpCarrier carrier = routing::UdpCarrier::Association;
+    bool routed = false;
+    routing::SniffConfig sniffing{};
 };
 
 // One native UDP association: blocked datagrams name targets a detect rule
@@ -158,7 +160,9 @@ AssociationOutcome RunAssociation(const AssociationScenario& scenario) {
     uint8_t marker = 0;
     for (const auto& target : scenario.batched) EXPECT_TRUE(association.Push(target, Datagram(++marker)));
 
-    routing::DispatchPolicy policy{routing::SniffConfig{}, routing::ForceOutbound{"direct"}};
+    routing::OutboundSelectionPolicy selection = routing::ForceOutbound{"direct"};
+    if (scenario.routed) selection = routing::RouteWithFallback{"direct"};
+    const routing::DispatchPolicy policy{scenario.sniffing, std::move(selection)};
     common::Context ctx;
     ctx.conn_id = 1;
     ctx.inbound.tag = "udp-flow-test";
@@ -174,7 +178,7 @@ AssociationOutcome RunAssociation(const AssociationScenario& scenario) {
     bool done = false;
     net::cancellation_signal parent;
     routing::DispatchRequest request(transport::Link{&association, &association, nullptr});
-    request.udp_addressing = scenario.addressing;
+    request.udp_carrier = scenario.carrier;
     net::co_spawn(io,
         app::DispatchAuthenticatedInbound(dispatcher, io, policy, std::move(request),
             ctx, stats, timeouts),
@@ -257,10 +261,43 @@ TEST(UdpFlowIsolation, PerPacketCarrierSurvivesItsOnlyTargetFailing) {
 TEST(UdpFlowIsolation, SingleLinkCarrierEndsWhenItsLinkFails) {
     const auto outcome = RunAssociation({.batched = {common::TargetAddress("192.0.2.1", 53)},
                                          .sequential = {},
-                                         .addressing = routing::UdpAddressing::SingleLink});
+                                         .carrier = routing::UdpCarrier::FixedTargetLink});
     EXPECT_TRUE(outcome.ended_before_close);
     EXPECT_EQ(outcome.error, common::ErrorCode::BLOCKED);
     EXPECT_EQ(outcome.prepared, 0);
+}
+
+// QUIC-aware routing may split even an ordinary first packet. A packet
+// address on a link must not accidentally grant association failure isolation.
+TEST(UdpFlowIsolation, RoutedLinkEndsOnLastFailedFlow) {
+    for (auto carrier : {routing::UdpCarrier::FixedTargetLink, routing::UdpCarrier::PerPacketLink}) {
+        const auto outcome = RunAssociation({.batched = {common::TargetAddress("192.0.2.1", 53)},
+                                             .sequential = {}, .carrier = carrier, .routed = true});
+        EXPECT_TRUE(outcome.ended_before_close);
+        EXPECT_EQ(outcome.error, common::ErrorCode::BLOCKED);
+        EXPECT_EQ(outcome.prepared, 0);
+    }
+}
+
+TEST(UdpFlowIsolation, WithoutQuicOverridePerPacketLinkKeepsSingleRoute) {
+    const auto outcome = RunAssociation({.batched = {common::TargetAddress("192.0.2.1", 53),
+                                                     common::TargetAddress("198.51.100.7", 53)},
+                                         .sequential = {}, .carrier = routing::UdpCarrier::PerPacketLink,
+                                         .routed = true,
+                                         .sniffing = {.dest_override = routing::kSniffedTls,
+                                                      .domains_excluded = {}}});
+    EXPECT_TRUE(outcome.ended_before_close);
+    EXPECT_EQ(outcome.error, common::ErrorCode::BLOCKED);
+    EXPECT_EQ(outcome.prepared, 0);
+}
+
+TEST(UdpFlowIsolation, RoutedPerPacketLinkKeepsItsOtherTarget) {
+    const auto outcome = RunAssociation({.batched = {common::TargetAddress("192.0.2.1", 53),
+                                                     common::TargetAddress("198.51.100.7", 53)},
+                                         .sequential = {}, .carrier = routing::UdpCarrier::PerPacketLink,
+                                         .routed = true});
+    EXPECT_FALSE(outcome.ended_before_close);
+    EXPECT_EQ(outcome.prepared, 1);
 }
 
 // Targets whose flows ended release their slot: an association that has

@@ -31,13 +31,7 @@ target_compile_options(cnode_build_options INTERFACE
     -Wall -Wextra -Wpedantic -Wno-unused-parameter -Wno-mismatched-new-delete
     "$<$<AND:$<CONFIG:Release>,$<BOOL:${CNODE_RELEASE_DEBUG_SYMBOLS}>>:-g>"
     "$<$<AND:$<CONFIG:Release>,$<BOOL:${CNODE_RELEASE_FRAME_POINTERS}>>:-fno-omit-frame-pointer>")
-# Allocation reuse belongs to mimalloc alone: Asio's per-thread handler and
-# awaitable-frame caches would be a second cache layer over it.
-# musl 不定义 __GLIBC__，需显式开启 ASIO_HAS_TIMERFD=1 避免 epoll_reactor
-# 退化为整数毫秒 epoll_wait 并导致亚毫秒 QUIC pacing 失真。
-target_compile_definitions(cnode_build_options INTERFACE
-    ASIO_STANDALONE ASIO_NO_DEPRECATED ASIO_HAS_TIMERFD=1
-    ASIO_DISABLE_SMALL_BLOCK_RECYCLING ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING)
+
 find_package(Threads REQUIRED)
 find_package(asio CONFIG REQUIRED)
 find_package(tl-expected CONFIG REQUIRED)
@@ -51,18 +45,21 @@ find_package(mimalloc CONFIG REQUIRED)
 
 # Every binary, tests included, replaces malloc/new with mimalloc like the
 # daemon; tests observe new/delete through cnode_allocation_hook instead.
-target_link_libraries(cnode_build_options INTERFACE
-    asio::asio Threads::Threads tl::expected
-    ngtcp2::ngtcp2_static ngtcp2::ngtcp2_crypto_boringssl_static
-    nghttp3::nghttp3_static OpenSSL::SSL OpenSSL::Crypto
-    ZLIB::ZLIBSTATIC concurrentqueue::concurrentqueue BLAKE3::blake3
+add_library(cnode_runtime INTERFACE)
+target_link_libraries(cnode_runtime INTERFACE cnode_build_options Threads::Threads
     "$<LINK_LIBRARY:WHOLE_ARCHIVE,mimalloc-static>")
 
-# Upstream installs these headers in moodycamel/, while cnode uses their bare names.
-get_target_property(cnode_queue_includes concurrentqueue::concurrentqueue INTERFACE_INCLUDE_DIRECTORIES)
-foreach(directory IN LISTS cnode_queue_includes)
-    target_include_directories(cnode_build_options SYSTEM INTERFACE "${directory}/moodycamel")
-endforeach()
+# Asio's inline types and frame allocation policy must agree across all users.
+# musl 不定义 __GLIBC__，需显式开启 ASIO_HAS_TIMERFD=1 避免 epoll_reactor
+# 退化为整数毫秒 epoll_wait 并导致亚毫秒 QUIC pacing 失真。
+add_library(cnode_asio INTERFACE)
+target_link_libraries(cnode_asio INTERFACE cnode_runtime asio::asio)
+target_compile_definitions(cnode_asio INTERFACE
+    ASIO_STANDALONE ASIO_NO_DEPRECATED ASIO_HAS_TIMERFD=1
+    ASIO_DISABLE_SMALL_BLOCK_RECYCLING ASIO_DISABLE_AWAITABLE_FRAME_RECYCLING)
+
+set(CNODE_QUIC_LIBRARIES
+    ngtcp2::ngtcp2_static ngtcp2::ngtcp2_crypto_boringssl_static nghttp3::nghttp3_static)
 
 set(CNODE_COMMON_SOURCES
     src/common/allocator.cpp
@@ -193,25 +190,11 @@ set(CNODE_BOOTSTRAP_SOURCES
     src/app/version.cpp
 )
 
-set(CNODE_CORE_SOURCES
-    ${CNODE_COMMON_SOURCES}
-    ${CNODE_GEO_SOURCES}
-    ${CNODE_SNIFF_SOURCES}
-    ${CNODE_INFRA_BASE_SOURCES}
-    ${CNODE_TRANSPORT_SOURCES}
-    ${CNODE_PROXY_SPECS_SOURCES}
-    ${CNODE_APP_SOURCES}
-    ${CNODE_PROXY_SOURCES}
-    ${CNODE_INFRA_CONFIG_SOURCES}
-    ${CNODE_API_SOURCES}
-    ${CNODE_CONTROLLER_SOURCES}
-    ${CNODE_BOOTSTRAP_SOURCES}
-)
-
 # Strict topological module DAG; each module exposes src/<module> PRIVATE only.
 add_library(cnode_common STATIC ${CNODE_COMMON_SOURCES})
 target_include_directories(cnode_common PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/common")
-target_link_libraries(cnode_common PUBLIC cnode_build_options)
+# Public hash and AEAD helpers use BoringSSL's crypto API, not TLS or QUIC.
+target_link_libraries(cnode_common PUBLIC cnode_asio tl::expected OpenSSL::Crypto)
 
 add_library(cnode_geo STATIC ${CNODE_GEO_SOURCES})
 target_include_directories(cnode_geo PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/geo")
@@ -223,26 +206,38 @@ target_link_libraries(cnode_sniff PUBLIC cnode_common)
 
 add_library(cnode_infra_base STATIC ${CNODE_INFRA_BASE_SOURCES})
 target_include_directories(cnode_infra_base PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/infra")
-target_link_libraries(cnode_infra_base PUBLIC cnode_common)
+target_link_libraries(cnode_infra_base
+    PUBLIC cnode_runtime tl::expected
+    PRIVATE cnode_common concurrentqueue::concurrentqueue ZLIB::ZLIBSTATIC)
 
 add_library(cnode_transport STATIC ${CNODE_TRANSPORT_SOURCES})
 target_include_directories(cnode_transport PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/transport")
-target_link_libraries(cnode_transport PUBLIC cnode_common cnode_infra_base)
+# tls_stream.hpp exposes SSL types; QUIC handles stay inside transport.
+target_link_libraries(cnode_transport
+    PUBLIC cnode_common OpenSSL::SSL
+    PRIVATE cnode_infra_base ${CNODE_QUIC_LIBRARIES})
 target_precompile_headers(cnode_transport PRIVATE src/pch.hpp)
 
 add_library(cnode_proxy_specs STATIC ${CNODE_PROXY_SPECS_SOURCES})
 target_include_directories(cnode_proxy_specs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy")
-target_link_libraries(cnode_proxy_specs PUBLIC cnode_transport cnode_common)
-target_precompile_headers(cnode_proxy_specs REUSE_FROM cnode_transport)
+target_link_libraries(cnode_proxy_specs
+    PUBLIC cnode_common
+    PRIVATE cnode_transport BLAKE3::blake3)
+target_precompile_headers(cnode_proxy_specs PRIVATE src/pch.hpp)
 
 add_library(cnode_app STATIC ${CNODE_APP_SOURCES})
 target_include_directories(cnode_app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/app")
-target_link_libraries(cnode_app PUBLIC cnode_proxy_specs cnode_common cnode_infra_base cnode_geo cnode_sniff cnode_transport)
-target_precompile_headers(cnode_app PRIVATE src/pch.hpp)
+target_link_libraries(cnode_app
+    PUBLIC cnode_proxy_specs cnode_common cnode_infra_base cnode_geo cnode_transport
+    PRIVATE cnode_sniff)
+# Same Asio/crypto environment as the specs, without transport's QUIC macros.
+target_precompile_headers(cnode_app REUSE_FROM cnode_proxy_specs)
 
 add_library(cnode_proxy STATIC ${CNODE_PROXY_SOURCES})
 target_include_directories(cnode_proxy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy")
-target_link_libraries(cnode_proxy PUBLIC cnode_proxy_specs cnode_app cnode_transport cnode_infra_base cnode_common)
+target_link_libraries(cnode_proxy
+    PUBLIC cnode_app cnode_transport cnode_common
+    PRIVATE cnode_proxy_specs cnode_infra_base BLAKE3::blake3 ZLIB::ZLIBSTATIC)
 target_precompile_headers(cnode_proxy PRIVATE src/pch.hpp)
 
 add_library(cnode_infra_config STATIC ${CNODE_INFRA_CONFIG_SOURCES})
@@ -251,15 +246,22 @@ target_link_libraries(cnode_infra_config PUBLIC cnode_proxy_specs cnode_transpor
 
 add_library(cnode_api STATIC ${CNODE_API_SOURCES})
 target_include_directories(cnode_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/api")
-target_link_libraries(cnode_api PUBLIC cnode_infra_config cnode_transport cnode_infra_base cnode_common)
+target_link_libraries(cnode_api
+    PUBLIC cnode_transport cnode_common
+    PRIVATE cnode_infra_config cnode_infra_base ZLIB::ZLIBSTATIC)
 
 add_library(cnode_controller STATIC ${CNODE_CONTROLLER_SOURCES})
 target_include_directories(cnode_controller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/controller")
-target_link_libraries(cnode_controller PUBLIC cnode_api cnode_app cnode_infra_config cnode_transport cnode_infra_base cnode_common)
+target_link_libraries(cnode_controller
+    PUBLIC cnode_asio
+    PRIVATE cnode_api cnode_app cnode_infra_config cnode_transport cnode_infra_base cnode_common)
 
 add_library(cnode_bootstrap STATIC ${CNODE_BOOTSTRAP_SOURCES})
 target_include_directories(cnode_bootstrap PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/app")
-target_link_libraries(cnode_bootstrap PUBLIC cnode_controller cnode_api cnode_proxy cnode_app cnode_infra_config)
+target_link_libraries(cnode_bootstrap
+    PUBLIC cnode_runtime
+    PRIVATE cnode_controller cnode_api cnode_proxy cnode_app cnode_infra_config
+            cnode_transport cnode_infra_base cnode_geo cnode_common)
 
 add_library(cnode_core INTERFACE)
 target_link_libraries(cnode_core INTERFACE
@@ -276,7 +278,7 @@ set_property(SOURCE src/app/version.cpp
     BUILD_CHANNEL="$<IF:$<CONFIG:Debug>,debug,release>")
 
 add_executable(cnode src/main.cpp)
-target_link_libraries(cnode PRIVATE cnode_core)
+target_link_libraries(cnode PRIVATE cnode_bootstrap)
 
 if(NOT BUILD_TESTING)
     return()
@@ -290,6 +292,7 @@ add_custom_target(cnode_tests DEPENDS cnode)
 
 # 单元测试、E2E 与基准共用的测试编译选项：Release 下断言同样生效，夹具从源码树读取。
 add_library(cnode_test_options INTERFACE)
+target_link_libraries(cnode_test_options INTERFACE cnode_runtime)
 target_compile_options(cnode_test_options INTERFACE
     -UNDEBUG
     "-include${CMAKE_CURRENT_SOURCE_DIR}/tests/test_allocation_state.hpp")
@@ -385,25 +388,31 @@ foreach(source IN LISTS unit_sources)
 endforeach()
 add_executable(cnode_unit_tests EXCLUDE_FROM_ALL ${CNODE_AGGREGATED_UNIT_SOURCES})
 target_link_libraries(cnode_unit_tests PRIVATE
-    cnode_test_builtins_init cnode_core cnode_test_options GTest::gtest_main)
+    cnode_test_builtins_init cnode_core cnode_test_options GTest::gtest_main
+    ngtcp2::ngtcp2_static ngtcp2::ngtcp2_crypto_boringssl_static ZLIB::ZLIBSTATIC)
 target_precompile_headers(cnode_unit_tests PRIVATE src/pch.hpp <gtest/gtest.h>)
 add_dependencies(cnode_tests cnode_unit_tests)
 gtest_discover_tests(cnode_unit_tests DISCOVERY_MODE PRE_TEST
     TEST_PREFIX "unit." PROPERTIES LABELS unit TIMEOUT 90)
 
-foreach(name IN LISTS CNODE_ISOLATED_CORE_UNIT_NAMES)
-    cnode_unit(${name} PCH_FROM cnode_unit_tests)
+# Link wrapping does not change compilation. These tests share the PCH without
+# the ngtcp2 and zlib definitions used by the wire-format unit tests.
+foreach(name IN LISTS CNODE_ISOLATED_CORE_UNIT_NAMES CNODE_ISOLATED_INSTRUMENTED_UNIT_NAMES)
+    cnode_unit(${name} PCH_FROM cnode_instrumented_unit_tests)
 endforeach()
 foreach(name IN LISTS CNODE_ISOLATED_INSTRUMENTED_UNIT_NAMES)
-    cnode_unit(${name} LIBRARY cnode_core PCH_FROM cnode_unit_tests)
     target_link_libraries(cnode_${name}_test PRIVATE cnode_buffer_fault_hook)
 endforeach()
-cnode_unit(awaitable_batch LIBRARY cnode_build_options)
-cnode_unit(awaitable_task_group LIBRARY cnode_build_options)
+cnode_unit(awaitable_batch LIBRARY cnode_asio)
+cnode_unit(awaitable_task_group LIBRARY cnode_asio)
 cnode_unit(shadowsocks_stream_crypto LIBRARY cnode_common SOURCES src/proxy/shadowsocks/shadowsocks_protocol.cpp)
-target_link_libraries(cnode_shadowsocks_stream_crypto_test PRIVATE cnode_buffer_fault_hook)
-cnode_unit(timeout_scheduler LIBRARY cnode_build_options SOURCES src/transport/timeout_scheduler.cpp src/app/group_coordinator.cpp src/infra/log.cpp)
-cnode_unit(vmess_cipher LIBRARY cnode_build_options SOURCES src/proxy/vmess/vmess_crypto.cpp)
+target_link_libraries(cnode_shadowsocks_stream_crypto_test PRIVATE cnode_buffer_fault_hook BLAKE3::blake3)
+cnode_unit(timeout_scheduler LIBRARY cnode_asio SOURCES
+    src/transport/timeout_scheduler.cpp src/app/group_coordinator.cpp src/infra/log.cpp)
+target_link_libraries(cnode_timeout_scheduler_test PRIVATE
+    tl::expected OpenSSL::Crypto concurrentqueue::concurrentqueue ZLIB::ZLIBSTATIC)
+cnode_unit(vmess_cipher LIBRARY cnode_asio SOURCES src/proxy/vmess/vmess_crypto.cpp)
+target_link_libraries(cnode_vmess_cipher_test PRIVATE tl::expected OpenSSL::Crypto ZLIB::ZLIBSTATIC)
 
 # Small isolated seams do not pull production objects compiled with other macros.
 target_compile_options(cnode_awaitable_task_group_test PRIVATE
@@ -436,22 +445,23 @@ endforeach()
 # Independent wire peers exercise the real cnode process, not its core archive.
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(unofficial-sodium CONFIG REQUIRED)
+set(CNODE_UDP_WIRE_LIBRARIES unofficial-sodium::sodium BLAKE3::blake3)
 add_library(cnode_e2e_support STATIC EXCLUDE_FROM_ALL tests/e2e/support.cpp)
 target_link_libraries(cnode_e2e_support PUBLIC
-    cnode_build_options cnode_test_options GTest::gtest nlohmann_json::nlohmann_json)
+    cnode_test_options cnode_asio GTest::gtest nlohmann_json::nlohmann_json
+    OpenSSL::SSL OpenSSL::Crypto)
 target_include_directories(cnode_e2e_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e)
 target_compile_definitions(cnode_e2e_support PUBLIC
     _GNU_SOURCE CNODE_TEST_BINARY="$<TARGET_FILE:cnode>")
-target_precompile_headers(cnode_e2e_support PRIVATE
-    src/pch.hpp <gtest/gtest.h> <nlohmann/json.hpp>)
+set(CNODE_E2E_PCH src/pch.hpp <gtest/gtest.h> <nlohmann/json.hpp> <openssl/ssl.h>)
+target_precompile_headers(cnode_e2e_support PRIVATE ${CNODE_E2E_PCH})
 
 function(cnode_e2e name source)
-    cmake_parse_arguments(E2E "NO_PCH" "" "" ${ARGN})
     set(target cnode_e2e_${name})
     add_executable(${target} EXCLUDE_FROM_ALL "${source}")
     target_link_libraries(${target} PRIVATE cnode_e2e_support GTest::gtest_main)
-    if(NOT E2E_NO_PCH)
-        target_precompile_headers(${target} REUSE_FROM cnode_e2e_support)
+    if(name MATCHES "^udp_" OR name MATCHES "^(quic_udp|quic_fragment_eviction|dial_happy_eyeballs|ss2022_tcp_replay|reference_xray)$")
+        target_link_libraries(${target} PRIVATE ${CNODE_UDP_WIRE_LIBRARIES})
     endif()
     add_dependencies(${target} cnode)
     add_dependencies(cnode_tests ${target})
@@ -494,11 +504,11 @@ if(BUILD_BENCHMARKS)
             TEST_PREFIX "benchmark." PROPERTIES LABELS benchmark RUN_SERIAL TRUE TIMEOUT 180)
     endfunction()
 
-    cnode_benchmark(allocator_append LIBRARY cnode_build_options)
+    cnode_benchmark(allocator_append LIBRARY cnode_common)
     cnode_benchmark(tls_throughput E2E)
-    cnode_benchmark(hysteria_throughput E2E)
-    cnode_benchmark(protocol_throughput E2E LIBRARY unofficial-sodium::sodium)
-    cnode_benchmark(tcp_receive LIBRARY cnode_core)
+    cnode_benchmark(hysteria_throughput E2E LIBRARY ${CNODE_QUIC_LIBRARIES})
+    cnode_benchmark(protocol_throughput E2E LIBRARY ${CNODE_QUIC_LIBRARIES} ${CNODE_UDP_WIRE_LIBRARIES})
+    cnode_benchmark(tcp_receive LIBRARY cnode_transport)
     foreach(name IN ITEMS executor tcp_send)
         cnode_benchmark(${name} LIBRARY cnode_test_builtins_init cnode_core)
     endforeach()
@@ -515,9 +525,20 @@ list(FILTER e2e_sources EXCLUDE REGEX "/(support|reference_[^/]+|anytls_sessions
 foreach(source IN LISTS e2e_sources)
     get_filename_component(name "${source}" NAME_WE)
     cnode_e2e("${name}" "${source}")
-    if(name MATCHES "^udp_" OR name STREQUAL "quic_udp")
-        target_link_libraries(cnode_e2e_${name} PRIVATE unofficial-sodium::sodium)
-    elseif(name STREQUAL "config_panel_failure")
+    if(name MATCHES "^quic_" OR name STREQUAL "auth_failure")
+        target_link_libraries(cnode_e2e_${name} PRIVATE ${CNODE_QUIC_LIBRARIES})
+        # ngtcp2/nghttp3 introduce static-library macros. Build one matching
+        # PCH on the first QUIC peer, not on unrelated process tests.
+        if(NOT DEFINED quic_pch_target)
+            set(quic_pch_target cnode_e2e_${name})
+            target_precompile_headers(${quic_pch_target} PRIVATE ${CNODE_E2E_PCH})
+        else()
+            target_precompile_headers(cnode_e2e_${name} REUSE_FROM ${quic_pch_target})
+        endif()
+    else()
+        target_precompile_headers(cnode_e2e_${name} REUSE_FROM cnode_e2e_support)
+    endif()
+    if(name STREQUAL "config_panel_failure")
         target_link_libraries(cnode_e2e_${name} PRIVATE cnode_allocation_hook)
     endif()
 endforeach()
@@ -557,19 +578,19 @@ foreach(group IN ITEMS xray anytls hysteria)
             message(FATAL_ERROR "${reference} must name an existing executable for ${group} E2E")
         endif()
     endforeach()
-    cnode_e2e(reference_${group} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/reference_${group}.cpp" NO_PCH)
+    cnode_e2e(reference_${group} "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/reference_${group}.cpp")
     foreach(reference IN LISTS references)
         target_compile_definitions(cnode_e2e_reference_${group} PRIVATE
             ${reference}="${${reference}}")
     endforeach()
     if(group STREQUAL "anytls")
         cnode_e2e(anytls_reference_padding_frame
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/anytls_padding_frame.cpp" NO_PCH)
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/anytls_padding_frame.cpp")
         target_compile_definitions(cnode_e2e_anytls_reference_padding_frame PRIVATE
             CNODE_REFERENCE_ANYTLS_CLIENT="${CNODE_REFERENCE_ANYTLS_CLIENT}"
             CNODE_REFERENCE_GO="${CNODE_REFERENCE_GO}")
         cnode_e2e(anytls_sessions_reference
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/anytls_sessions_reference.cpp" NO_PCH)
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/anytls_sessions_reference.cpp")
         target_compile_definitions(cnode_e2e_anytls_sessions_reference PRIVATE
             CNODE_REFERENCE_GO="${CNODE_REFERENCE_GO}"
             CNODE_REFERENCE_ANYTLS_CLIENT="${CNODE_REFERENCE_ANYTLS_CLIENT}"

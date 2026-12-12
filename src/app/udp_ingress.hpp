@@ -249,7 +249,7 @@ struct UdpDatagramContext {
     const app::DatagramSessionEnvironment& environment;
     bool allow_new_sessions = true;
     const DatagramSessionEnvironment* previous_environment = nullptr;
-    const UserStore::WorkerView* retiring_users = nullptr;
+    const UserStore::WorkerViews* retiring_users = nullptr;
 };
 
 // Only authenticated identity and execution ownership metadata live here.

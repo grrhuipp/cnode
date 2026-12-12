@@ -2,6 +2,7 @@
 
 #include "common/asio_types.hpp"
 #include "common/relay_result.hpp"
+#include "transport/async_stream.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -10,10 +11,6 @@
 namespace app {
 class InboundHandler;
 }  // namespace app
-
-namespace transport {
-class AsyncStream;
-}  // namespace transport
 
 namespace infra {
 struct TimeoutsConfig;
@@ -24,7 +21,7 @@ struct Context;
 }  // namespace common
 
 namespace routing {
-struct DispatchPolicy;
+class DispatchPolicy;
 class Dispatcher;
 }  // namespace routing
 

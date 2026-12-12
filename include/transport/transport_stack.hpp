@@ -1,15 +1,17 @@
 #pragma once
 
 #include "common/error.hpp"
+#include "common/http_headers.hpp"
 #include "common/target_address.hpp"
 #include "transport/async_stream.hpp"
-#include "transport/dns_resolver.hpp"
+#include "transport/link.hpp"
 #include "transport/proxy_protocol.hpp"
 #include "transport/stream_settings.hpp"
-#include "transport/xhttp_coordinator.hpp"
 
 #include <tl/expected.hpp>
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -48,7 +50,10 @@ struct InboundTransportMetadata {
     std::optional<common::TargetAddress> udp_session_target;
 };
 
+class DnsResolver;
 class SslContext;
+class XHttpSessionCoordinator;
+
 class InboundTransportStreamHandler {
 public:
     virtual ~InboundTransportStreamHandler() noexcept = default;

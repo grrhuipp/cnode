@@ -130,8 +130,8 @@ struct InboundDatagramRequest {
     const app::PreparedInboundSettings* configuration = nullptr;
     uint32_t worker_id = 0;
     udp::endpoint client_endpoint;
-    // Borrowed only for decode of a retired association, never a new admission.
-    const app::UserStore::WorkerView* pinned_users = nullptr;
+    // Synchronous decode borrows the active or retiring receiver's view.
+    const app::UserStore::WorkerViews& users;
 };
 
 struct InboundDatagramResult {

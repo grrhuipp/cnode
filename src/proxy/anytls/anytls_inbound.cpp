@@ -611,9 +611,9 @@ net::awaitable<common::ErrorCode> AnyTLSDemuxSession::ProcessStream(
                 routing::DispatchRequest request{
                     transport::Link{&*uot_reader, &*uot_writer},
                     std::move(initial_payload)};
-                request.udp_addressing = is_connect
-                    ? routing::UdpAddressing::SingleLink
-                    : routing::UdpAddressing::PerPacket;
+                request.udp_carrier = is_connect
+                    ? routing::UdpCarrier::FixedTargetLink
+                    : routing::UdpCarrier::Association;
                 dispatched = true;
                 co_return std::move(request);
             }
@@ -948,7 +948,7 @@ struct AnyTlsInboundSession final : InboundSessionDriver {
         auto credential = authentication.TryVerifyCredentialSync(keyed);
         if (!credential) credential.emplace(co_await authentication.VerifyCredential(keyed));
         if (*credential != common::ErrorCode::OK) co_return tl::unexpected(*credential);
-        const auto* user = app::UserStore::FindAnyTlsUserBorrowed(ctx.inbound.tag, auth_hash);
+        const auto* user = context.admission.users.FindAnyTlsUserBorrowed(ctx.inbound.tag, auth_hash);
         OPENSSL_cleanse(auth_hash.data(), auth_hash.size());
         if (!user) {
             co_return tl::unexpected(co_await authentication.RejectCredential("no matching credential"));

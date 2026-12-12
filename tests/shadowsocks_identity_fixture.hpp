@@ -97,8 +97,8 @@ inline PreparedShadowsocksUsers Users(size_t count, const proxy::SsCipherInfo& c
     return users;
 }
 
-inline void Install(const PreparedShadowsocksUsers& users) {
-    UserStore::InstallWorkerView(UserStore::PrepareWorkerView(
+inline void Install(UserStore::WorkerViews& views, const PreparedShadowsocksUsers& users) {
+    views.Install(UserStore::PrepareWorkerView(
         UserStore::PrepareUsers(kTag, UserSet{users})));
 }
 
@@ -130,11 +130,12 @@ inline void Prepare(net::io_context& io, Wire& wire, const PreparedShadowsocksUs
     done.get();
 }
 
-inline auto Authenticate(net::io_context& io, Wire& wire, const proxy::SsCipherInfo& cipher,
-                         proxy::SsMatchedUserHint& hint) {
+inline auto Authenticate(const UserStore::WorkerViews& views, net::io_context& io, Wire& wire,
+                         const proxy::SsCipherInfo& cipher, proxy::SsMatchedUserHint& hint) {
     wire.offset = 0;
     io.restart();
-    auto done = net::co_spawn(io, proxy::ReadTCPSession(wire, cipher, kTag, hint), net::use_future);
+    auto done = net::co_spawn(
+        io, proxy::ReadTCPSession(wire, cipher, views, kTag, hint), net::use_future);
     io.run();
     return done.get();
 }

@@ -9,7 +9,6 @@
 #include "common/target_address.hpp"
 #include "transport/async_stream.hpp"
 #include "transport/datagram_socket.hpp"
-#include "transport/dns_resolver.hpp"
 #include "transport/outbound_bind.hpp"
 #include "transport/outbound_server.hpp"
 #include "transport/stream_settings.hpp"
@@ -28,6 +27,7 @@
 
 namespace transport {
 
+class DnsResolver;
 class SslContext;
 
 // Xray proxyman SenderSettings: how one outbound tag leaves this node. Owned by

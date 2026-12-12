@@ -121,13 +121,14 @@ public:
     // coroutine frame on the common steady-state path.
     [[nodiscard]] std::optional<common::ErrorCode>
     TryVerifyCredentialSync(KeyedInboundCredential credential) noexcept {
-        const auto revision = UserStore::CredentialRevision(credential.protocol, ctx_->inbound.tag);
         if (environment_->limiter.HasActiveCredentialBan()) {
             return std::nullopt;
         }
         if (environment_->limiter.AdmissionClosed()) {
             return common::ErrorCode::CANCELLED;
         }
+        const auto revision = environment_->users.CredentialRevision(
+            credential.protocol, ctx_->inbound.tag);
         if (credential.raw.size() <= pending_credential_.bytes.size()) {
             pending_credential_.revision = revision;
             pending_credential_.size = static_cast<uint8_t>(credential.raw.size());
@@ -149,7 +150,8 @@ public:
         if (const auto sync = TryVerifyCredentialSync(credential)) {
             return ReadyError(*sync);
         }
-        const auto revision = UserStore::CredentialRevision(credential.protocol, ctx_->inbound.tag);
+        const auto revision = environment_->users.CredentialRevision(
+            credential.protocol, ctx_->inbound.tag);
         ClearPendingCredential();
         credential_ = environment_->limiter.FingerprintCredential(ctx_->inbound.tag, credential.raw, revision);
         // The lazy operation owns the fingerprint, never the caller's raw bytes
@@ -208,7 +210,7 @@ private:
         AuthCredentialKey credential, UserProtocol protocol, uint64_t revision) {
         try {
             const auto reason = co_await environment.limiter.CheckCredential(credential);
-            if (UserStore::CredentialRevision(protocol, ctx.inbound.tag) != revision ||
+            if (environment.users.CredentialRevision(protocol, ctx.inbound.tag) != revision ||
                 reason == ConnectionLimiter::RejectReason::NONE) {
                 co_return common::ErrorCode::OK;
             }

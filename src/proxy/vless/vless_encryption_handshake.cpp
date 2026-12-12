@@ -1,5 +1,5 @@
 #include "vless_encryption.hpp"
-#include "common/blake3.hpp"
+#include "../blake3.hpp"
 #include "common/byte_reader.hpp"
 #include "common/scoped_cleanse.hpp"
 #include "infra/log.hpp"
@@ -304,7 +304,7 @@ BuildVlessEncryptionClientNfsHello(
             return std::nullopt;
         }
 
-        common::Blake3Digest(config.client_keys[i + 1].public_key, relays.first(kHashSize));
+        Blake3Digest(config.client_keys[i + 1].public_key, relays.first(kHashSize));
         last_ctr = VlessEncryptionCtr::Create(hello.nfs_key.bytes,
                                               IvSpan(hello.iv));
         if (!last_ctr ||
@@ -387,7 +387,7 @@ OpenVlessEncryptionClientNfsHello(
             return std::nullopt;
         }
         std::array<uint8_t, kHashSize> expected_hash;
-        common::Blake3Digest(config.server_keys[i + 1].public_key, expected_hash);
+        Blake3Digest(config.server_keys[i + 1].public_key, expected_hash);
         if (CRYPTO_memcmp(expected_hash.data(), relays.data(), kHashSize) != 0) {
             return std::nullopt;
         }

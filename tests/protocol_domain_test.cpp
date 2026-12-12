@@ -184,19 +184,16 @@ class VmessUsers {
 public:
     static constexpr std::string_view kTag = "protocol-domain-boundary";
     app::PreparedVmessUser user;
+    app::UserStore::WorkerViews views;
 
     VmessUsers() {
         using namespace app;
         user.auth_key.fill(0x19);
         user.cmd_key.fill(0x27);
         user.profile.user_id = 73;
-        auto snapshot = UserStore::PrepareUsers(kTag, UserSet{PreparedVmessUsers{user}});
-        auto view = UserStore::PrepareWorkerView(snapshot);
-        UserStore::CommitSnapshot(std::move(snapshot));
-        UserStore::InstallWorkerView(std::move(view));
+        views.Install(UserStore::PrepareWorkerView(
+            UserStore::PrepareUsers(kTag, UserSet{PreparedVmessUsers{user}})));
     }
-
-    ~VmessUsers() { app::UserStore::ClearWorkerView(); }
 };
 
 TEST_P(ProtocolDomainTest, VmessAuthenticatedRequestHeader) {
@@ -231,10 +228,10 @@ TEST_P(ProtocolDomainTest, VmessAuthenticatedRequestHeader) {
     wire.insert(wire.end(), kPayload.begin(), kPayload.end());
 
     proxy::ServerSession session(VmessUsers::kTag);
-    const auto prefix = session.DecodeRequestHeader(wire.data(), 42);
+    const auto prefix = session.DecodeRequestHeader(users.views, wire.data(), 42);
     EXPECT_FALSE(prefix.first);
     EXPECT_EQ(session.RequiredHeaderBytes(), header_size);
-    const auto [request, consumed] = session.DecodeRequestHeader(wire.data(), wire.size());
+    const auto [request, consumed] = session.DecodeRequestHeader(users.views, wire.data(), wire.size());
     if (!domain.accepted) {
         EXPECT_FALSE(request);
         EXPECT_EQ(session.RequiredHeaderBytes(), 0u);

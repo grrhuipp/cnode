@@ -91,7 +91,7 @@ struct TrojanSession {
         auto credential = authentication.TryVerifyCredentialSync(keyed);
         if (!credential) credential.emplace(co_await authentication.VerifyCredential(keyed));
         if (*credential != common::ErrorCode::OK) co_return tl::unexpected(*credential);
-        const auto* user_info = app::UserStore::FindTrojanUserBorrowed(
+        const auto* user_info = context.admission.users.FindTrojanUserBorrowed(
             ctx.inbound.tag, request.PasswordHashView());
         if (!user_info) {
             co_return tl::unexpected(co_await authentication.RejectCredential("no matching credential"));
@@ -110,7 +110,7 @@ struct TrojanSession {
             // Every Trojan UDP packet names its destination.
             routing::DispatchRequest request{
                 std::move(stream), transport::Link{&*udp_endpoint, &*udp_endpoint}};
-            request.udp_addressing = routing::UdpAddressing::PerPacket;
+            request.udp_carrier = routing::UdpCarrier::Association;
             return request;
         }
         return routing::DispatchRequest{

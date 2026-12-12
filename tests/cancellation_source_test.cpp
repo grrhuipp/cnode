@@ -242,6 +242,7 @@ TEST(CancellationBridge, MergesSignalsAndUnsubscribesAtScopeEnd) {
         EXPECT_TRUE(bridge.Cancelled());
         EXPECT_EQ(deliveries, 2);
         source.Stop(common::ErrorCode::TIMEOUT);
+        EXPECT_EQ(bridge.Reason(), common::ErrorCode::TIMEOUT);
         EXPECT_EQ(deliveries, 3);
     }
     parent.emit(net::cancellation_type::all);
@@ -254,6 +255,7 @@ TEST(CancellationBridge, ObservesSourceStoppedBeforeConstruction) {
     source.Stop(common::ErrorCode::TIMEOUT);
     transport::CancellationBridge stopped({}, source);
     EXPECT_TRUE(stopped.Cancelled());
+    EXPECT_EQ(stopped.Reason(), common::ErrorCode::TIMEOUT);
 }
 
 TEST(CancellationBridge, ScopeExitUnsubscribesFromLiveSource) {

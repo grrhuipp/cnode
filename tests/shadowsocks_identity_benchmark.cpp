@@ -33,8 +33,9 @@ TEST(ShadowsocksIdentityBenchmark, AuthenticationMatrix) {
         for (size_t groups : {0u, 1u, 4u}) {
             if (groups > count) continue;
             auto users = Users(count, cipher, groups);
-            Install(users);
-            const auto view = UserStore::ShadowsocksUsers(kTag);
+            UserStore::WorkerViews views;
+            Install(views, users);
+            const auto view = views.ShadowsocksUsers(kTag);
             std::array<size_t, 3> positions{0, count / 2, count - 1};
             const auto positions_end = std::unique(positions.begin(), positions.end());
             for (auto position_it = positions.begin(); position_it != positions_end; ++position_it) {
@@ -58,7 +59,7 @@ TEST(ShadowsocksIdentityBenchmark, AuthenticationMatrix) {
                             : proxy::SsMatchedUserHint{};
                     for (size_t i = 0; i < 32; ++i) {
                         proxy::SsMatchedUserHint hint = hint_value;
-                        Require(bool(Authenticate(io, wire, cipher, hint)));
+                        Require(bool(Authenticate(views, io, wire, cipher, hint)));
                     }
                     std::vector<double> latencies(iterations);
                     const size_t warm_rss = ResidentBytes();
@@ -70,7 +71,7 @@ TEST(ShadowsocksIdentityBenchmark, AuthenticationMatrix) {
                         const auto cpu_start = CpuNs();
                         const auto start = std::chrono::steady_clock::now();
                         {
-                            auto result = Authenticate(io, wire, cipher, hint);
+                            auto result = Authenticate(views, io, wire, cipher, hint);
                             Require(bool(result));
                             Require(result->user->profile.user_id == users[position].profile.user_id);
                         }
@@ -97,7 +98,6 @@ TEST(ShadowsocksIdentityBenchmark, AuthenticationMatrix) {
                         process_memory.anonymous_resident_bytes, process_memory.file_resident_bytes);
                 }
             }
-            UserStore::ClearWorkerView();
         }
     }
 }
