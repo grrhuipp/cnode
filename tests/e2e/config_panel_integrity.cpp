@@ -16,15 +16,30 @@ public:
     }
     std::vector<std::pair<std::string, std::string>> Gets() { std::lock_guard lock(mutex_); return gets_; }
     void EmptyCycles(Child& child) {
-        const auto baseline = Posts();
-        Until([&] { if (!child.Running()) throw std::runtime_error("panel child exited"); return Posts() >= baseline + 2; }, 12s);
+        // Pull and push are both due every second. A POST alone does not mean
+        // the concurrent user-list request has finished before SIGTERM.
+        child.WaitForLog("Panel configuration ready:");
+        size_t posts, users;
+        {
+            std::lock_guard lock(mutex_);
+            posts = posts_.size() + 2;
+            users = user_responses_ + 2;
+        }
+        Until([&] {
+            if (!child.Running()) throw std::runtime_error("panel child exited");
+            std::lock_guard lock(mutex_);
+            return posts_.size() >= posts && user_responses_ >= users;
+        }, 12s);
     }
 private:
     void Serve(Socket& socket) {
         const auto request = ReadHttp(socket);
         if (request.method == "GET") {
             if (request.path.find("/config?") == std::string::npos) {
-                Reply(socket, 200, Json({{"users", Json::array({{{"id", 1}, {"uuid", UserA}}})}}).dump(), "users"); return;
+                Reply(socket, 200, Json({{"users", Json::array({{{"id", 1}, {"uuid", UserA}}})}}).dump(), "users");
+                std::lock_guard lock(mutex_);
+                ++user_responses_;
+                return;
             }
             std::string phase;
             unsigned interval;
@@ -45,18 +60,21 @@ private:
             return;
         }
         if (request.path.find("/push?") == std::string::npos) { Reply(socket, 200, R"({"data":true})"); return; }
-        const auto data = Json::parse(request.body);
+        auto data = Json::parse(request.body);
         std::string mode;
-        { std::lock_guard lock(mutex_); mode = mode_; posts_.push_back(data); }
+        { std::lock_guard lock(mutex_); mode = mode_; }
         if (data.empty() || mode == "ok") Reply(socket, 200, R"({"data":true})");
         else if (mode == "non2xx") Reply(socket, 503, R"({"message":"partial application is possible"})");
         else if (mode == "truncated") socket.Write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{");
         // lost: accept the full request and close without any response.
+        std::lock_guard lock(mutex_);
+        posts_.push_back(std::move(data));
     }
     uint16_t node_;
     std::mutex mutex_;
     std::string mode_ = "ok", rules_ = "none";
     unsigned push_interval_ = 1;
+    size_t user_responses_ = 0;
     std::vector<Json> posts_;
     std::vector<std::pair<std::string, std::string>> gets_;
     LoopServer server_;

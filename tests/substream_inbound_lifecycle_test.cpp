@@ -10,6 +10,7 @@
 #include "common/allocator.hpp"
 #include "common/mux_codec.hpp"
 #include "proxy/mux/mux_server.hpp"
+#include "proxy/mux/xudp.hpp"
 #include "common/session.hpp"
 #include "routing/dispatcher.hpp"
 #include "infra/config_types.hpp"
@@ -19,12 +20,15 @@
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/this_coro.hpp>
+#include <asio/use_future.hpp>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <optional>
 #include <utility>
 #include <stdexcept>
 #include <thread>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -48,17 +52,16 @@ class DomainFixture {
     using UserStore = app::UserStore;
 
 public:
-    explicit DomainFixture(net::io_context& io)
+    explicit DomainFixture(net::io_context& io, app::CoordinatorConfig config = {})
         : io_(io),
-          coordinator_(std::make_shared<app::GroupCoordinator>(io)) {
+          coordinator_(std::make_shared<app::GroupCoordinator>(io, std::move(config))) {
         coordinator_->RegisterWorker();
-        limiter_ = app::ConnectionLimiter::Acquire({}, coordinator_);
     }
     ~DomainFixture() { Shutdown(); }
     const UserStore::WorkerViews& Users() const noexcept { return users_; }
     net::any_io_executor Executor() { return io_.get_executor(); }
     app::GroupCoordinator& Coordinator() noexcept { return *coordinator_; }
-    app::ConnectionLimiter& Limiter() noexcept { return *limiter_; }
+    app::ConnectionLimiter& Limiter() noexcept { return coordinator_->Limiter(); }
 
     void InstallUsers(std::span<const UserStore::UserUpdate> updates) {
         users_.Install(UserStore::PrepareWorkerView(UserStore::PrepareUsers(updates)));
@@ -71,7 +74,6 @@ public:
         bool joined = false;
         net::co_spawn(io_, [this]() -> net::awaitable<void> {
             co_await coordinator_->AsyncJoin();
-            coordinator_->ReleaseServices();
             co_await coordinator_->Finalize();
         }, [&](std::exception_ptr error) { failure = error; joined = true; });
         io_.restart();
@@ -79,7 +81,6 @@ public:
         EXPECT_TRUE(joined);
         EXPECT_FALSE(failure);
         EXPECT_TRUE(io_.stopped());
-        limiter_.reset();
         coordinator_.reset();
     }
 
@@ -87,7 +88,6 @@ private:
     net::io_context& io_;
     UserStore::WorkerViews users_;
     std::shared_ptr<app::GroupCoordinator> coordinator_;
-    std::shared_ptr<app::ConnectionLimiter> limiter_;
 };
 
 void Frame(std::vector<uint8_t>& out, uint8_t command, uint32_t sid,
@@ -293,6 +293,239 @@ net::awaitable<common::RelayResult> RunMux(std::unique_ptr<transport::AsyncStrea
         proxy::MuxAllowedNetwork::Any);
 }
 
+class XudpAdmission : public testing::Test, public routing::Dispatcher {
+protected:
+    net::io_context control, worker, peer;
+    DomainFixture domain{control, {.capacity = 2, .session_capacity = 2}};
+    app::UserOnlineTracker tracker{domain.Coordinator()};
+    app::StatsShard stats;
+    const app::AdmissionEnvironment environment{
+        domain.Coordinator(), domain.Limiter(), tracker, stats, domain.Users()};
+    const routing::DispatchPolicy policy{{}, routing::ForceOutbound{"direct"}};
+    common::Context context;
+    infra::TimeoutsConfig timeouts;
+    StreamState stream{worker};
+    size_t dispatches = 0;
+    size_t active = 0;
+    std::vector<uint8_t> packets;
+    bool returned = false;
+
+    net::awaitable<common::RelayResult> Dispatch(net::io_context&,
+        const routing::DispatchPolicy&, routing::DispatchRequest request,
+        common::Context&, app::StatsShard&, const infra::TimeoutsConfig&) override {
+        ++dispatches;
+        ++active;
+        CleanupGuard release([this] { --active; });
+        for (;;) {
+            auto payload = co_await request.Endpoints().reader->ReadMultiBuffer();
+            if (payload.empty()) break;
+            const auto bytes = payload.FrontSpan();
+            EXPECT_EQ(bytes.size(), 1u);
+            if (!bytes.empty()) packets.push_back(bytes.front());
+        }
+        co_return common::RelayResult{};
+    }
+
+    void SetUp() override {
+        domain.Coordinator().RegisterWorker();
+        const std::array<net::io_context*, 2> workers{&worker, &peer};
+        common::InstallWorkerMesh<proxy::XudpRelay>(workers);
+        net::make_service<proxy::XudpSessionTable>(worker, 1);
+        context.inbound.tag = "mux";
+        context.inbound.source_ip = "127.0.0.1";
+        net::co_spawn(worker,
+            RunMux(std::make_unique<Stream>(stream), *this, {policy, true, false},
+                   worker, environment, context, stats, timeouts),
+            [this](std::exception_ptr error, common::RelayResult) {
+                EXPECT_FALSE(error);
+                returned = true;
+            });
+    }
+
+    void Drain() {
+        size_t ready;
+        do {
+            ready = 0;
+            for (auto* io : {&worker, &peer, &control}) {
+                if (io->stopped()) io->restart();
+                ready += io->poll();
+            }
+        } while (ready != 0);
+    }
+
+    void TearDown() override {
+        stream.closed = true;
+        stream.wake.cancel();
+        proxy::StopXudpSessions(worker);
+        bool joined = false;
+        net::co_spawn(worker, proxy::JoinXudpSessions(worker),
+            [&joined](std::exception_ptr error) {
+                EXPECT_FALSE(error);
+                joined = true;
+            });
+        Drain();
+        EXPECT_TRUE(returned);
+        EXPECT_TRUE(joined);
+        EXPECT_EQ(active, 0u);
+        common::StopWorkerMesh<proxy::XudpRelay>(worker);
+        common::StopWorkerMesh<proxy::XudpRelay>(peer);
+        Drain();
+    }
+
+    static void New(StreamState& stream, uint16_t sid, uint8_t id, uint8_t payload) {
+        std::array<uint8_t, common::kMaxFrameHeaderBytes> header{};
+        const proxy::XudpGlobalId global{id};
+        const auto size = common::EncodeNewHeaderTo(header, sid, common::NetworkType::UDP,
+            common::TargetAddress{"127.0.0.1", 53}, 1, true, {}, &global);
+        ASSERT_NE(size, 0u);
+        stream.input.insert(stream.input.end(), header.begin(), header.begin() + size);
+        stream.input.push_back(payload);
+        stream.wake.cancel();
+    }
+
+    void End(uint16_t sid, bool error = false) {
+        std::array<uint8_t, 6> frame{};
+        ASSERT_EQ(common::EncodeEndTo(frame, sid, error), frame.size());
+        stream.input.insert(stream.input.end(), frame.begin(), frame.end());
+        stream.wake.cancel();
+    }
+
+    void ExpectRefusal(uint16_t sid) {
+        std::array<uint8_t, 6> expected{};
+        ASSERT_EQ(common::EncodeEndTo(expected, sid, true), expected.size());
+        EXPECT_EQ(stream.output, std::vector<uint8_t>(expected.begin(), expected.end()));
+        EXPECT_FALSE(returned);
+    }
+};
+
+TEST_F(XudpAdmission, CompetingWorkersKeepOneFlowAndFindItFromAFullWorker) {
+    app::UserOnlineTracker other_tracker{domain.Coordinator()};
+    app::StatsShard other_stats;
+    const app::AdmissionEnvironment other_environment{
+        domain.Coordinator(), domain.Limiter(), other_tracker, other_stats, domain.Users()};
+    StreamState second(peer);
+    common::Context other_context;
+    other_context.inbound.tag = context.inbound.tag;
+    other_context.inbound.source_ip = context.inbound.source_ip;
+    net::make_service<proxy::XudpSessionTable>(peer, 1);
+    bool peer_returned = false;
+    net::co_spawn(peer,
+        RunMux(std::make_unique<Stream>(second), *this, {policy, true, false},
+               peer, other_environment, other_context, other_stats, timeouts),
+        [&peer_returned](std::exception_ptr error, common::RelayResult) {
+            EXPECT_FALSE(error);
+            peer_returned = true;
+        });
+    CleanupGuard cleanup([&] {
+        second.closed = true;
+        second.wake.cancel();
+        proxy::StopXudpSessions(peer);
+        bool joined = false;
+        net::co_spawn(peer, proxy::JoinXudpSessions(peer), [&joined](std::exception_ptr error) {
+            EXPECT_FALSE(error);
+            joined = true;
+        });
+        Drain();
+        EXPECT_TRUE(joined);
+        EXPECT_TRUE(peer_returned);
+    });
+
+    New(stream, 1, 7, 10);
+    New(second, 1, 7, 20);
+    worker.poll();
+    peer.poll();
+    // Both Mux carriers are waiting for the same key on separate Workers.
+    Drain();
+    EXPECT_EQ(dispatches, 1u);
+    ASSERT_FALSE(packets.empty());
+    EXPECT_EQ(packets.back(), 20u);
+
+    New(second, 2, 8, 30);
+    Drain();
+    EXPECT_EQ(active, 2u);
+    New(second, 3, 7, 40);
+    Drain();
+    EXPECT_EQ(dispatches, 2u);
+    EXPECT_EQ(packets.back(), 40u);
+}
+
+TEST_F(XudpAdmission, InFlightClaimUsesTheLastSlotAndOnlyOverflowIsPlainUdp) {
+    New(stream, 1, 7, 10);
+    New(stream, 2, 8, 20);
+    worker.poll();  // Both requests arrive before the coordinator runs.
+    Drain();
+    ASSERT_EQ(dispatches, 2u);
+    EXPECT_EQ(active, 2u);
+    End(1);
+    End(2);
+    Drain();
+    EXPECT_EQ(active, 1u);
+    New(stream, 3, 7, 30);
+    Drain();
+    EXPECT_EQ(dispatches, 2u);
+    ASSERT_EQ(packets.size(), 3u);
+    EXPECT_EQ(packets.back(), 30u);
+}
+
+TEST_F(XudpAdmission, FullDirectoryRejectsOneSubSessionAndReleasesItsLocalSlot) {
+    auto& coordinator = domain.Coordinator();
+    {
+        auto a = net::co_spawn(worker, app::ClaimSessionOwner(coordinator,
+            app::SessionOwnerKey{1}, app::SessionOwner{1, 1}), net::use_future);
+        auto b = net::co_spawn(worker, app::ClaimSessionOwner(coordinator,
+            app::SessionOwnerKey{2}, app::SessionOwner{1, 2}), net::use_future);
+        Drain();
+        const auto left = a.get();
+        const auto right = b.get();
+        ASSERT_TRUE(std::holds_alternative<app::SessionOwnership>(left));
+        ASSERT_TRUE(std::holds_alternative<app::SessionOwnership>(right));
+        New(stream, 1, 7, 10);
+        Drain();
+        EXPECT_EQ(dispatches, 0u);
+        ExpectRefusal(1);
+    }
+    New(stream, 2, 7, 20);
+    Drain();
+    End(2);
+    Drain();
+    EXPECT_EQ(packets, std::vector<uint8_t>{20});
+    EXPECT_EQ(active, 1u);
+}
+
+TEST_F(XudpAdmission, SaturatedCoordinatorAndCancellationCannotCreateUnregisteredFlows) {
+    auto& coordinator = domain.Coordinator();
+    auto a = net::co_spawn(worker, coordinator.PostCall([] {}), net::use_future);
+    auto b = net::co_spawn(worker, coordinator.PostCall([] {}), net::use_future);
+    worker.poll();
+    New(stream, 1, 7, 10);
+    worker.poll();
+    ExpectRefusal(1);
+    Drain();
+    a.get();
+    b.get();
+    New(stream, 2, 7, 20);
+    worker.poll();
+    End(2, true);
+    worker.poll();
+    Drain();
+    EXPECT_EQ(dispatches, 0u);
+    New(stream, 3, 7, 30);
+    Drain();
+    End(3);
+    Drain();
+    EXPECT_EQ(packets, std::vector<uint8_t>{30});
+    EXPECT_EQ(active, 1u);
+}
+
+TEST_F(XudpAdmission, StopWhileClaimIsInFlightCannotFallBackToPlainUdp) {
+    New(stream, 1, 9, 40);
+    worker.poll();
+    proxy::StopXudpSessions(worker);
+    Drain();
+    EXPECT_EQ(dispatches, 0u);
+    EXPECT_FALSE(returned);
+}
+
 void RunCase(int mode, bool blocked_writes, bool mux) {
     net::io_context io;
     DomainFixture domain(io);
@@ -470,7 +703,7 @@ TEST(AnyTlsAdmission, DeviceLimitRejectsBeforeSessionFramesOrResponses) {
     user.profile.email = "device-limit@test";
     user.profile.device_limit = 1;
     const app::UserSet users = app::PreparedAnyTlsUsers{user};
-    const std::array updates{app::UserStore::UserUpdate{"device-limit", users}};
+    const std::array updates{app::UserStore::UserUpdate{"replacement-port", users}};
     domain.InstallUsers(updates);
     app::UserOnlineTracker tracker(domain.Coordinator());
     app::StatsShard stats;
@@ -480,7 +713,8 @@ TEST(AnyTlsAdmission, DeviceLimitRejectsBeforeSessionFramesOrResponses) {
     Dispatcher dispatcher(io);
     routing::DispatchPolicy policy{{}, routing::ForceOutbound{"direct"}};
     common::Context context;
-    context.inbound.tag = "device-limit";
+    context.inbound.tag = "replacement-port";
+    context.inbound.accounting_key = "device-limit";
     context.inbound.source_ip = "192.0.2.2";
     infra::TimeoutsConfig timeouts;
     net::cancellation_signal cancellation;

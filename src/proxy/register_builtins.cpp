@@ -1,5 +1,6 @@
 #include "proxy/register_builtins.hpp"
 
+#include "coordinator_services.hpp"
 #include "mux/xudp.hpp"
 
 #include <mutex>
@@ -19,6 +20,10 @@ void RegisterVlessInbound();
 void RegisterVlessOutbound();
 void RegisterVmessInbound();
 void RegisterVmessOutbound();
+
+CoordinatorServicesPtr PrepareCoordinatorServices() {
+    return {new CoordinatorServices, [](CoordinatorServices* services) noexcept { delete services; }};
+}
 
 void EnsureBuiltinProtocolsRegistered() {
     static std::once_flag once;

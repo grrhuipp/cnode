@@ -50,6 +50,39 @@ TEST(UserOnlineTracker, ClosedCoordinatorDoesNotBecomeDeviceLimitRejection) {
     EXPECT_EQ(users.OnlineDeviceCount("tag", 42), 0u);
 }
 
+TEST(UserOnlineTracker, ExistingUnlimitedLeaseNeedsNoAllocationAndSurvivesRehash) {
+    net::io_context io;
+    auto coordinator = std::make_shared<app::GroupCoordinator>(io);
+    app::UserOnlineTracker tracker(*coordinator);
+    const std::string key = "panel/long-stable-reporting-key/42/";
+    auto first = tracker.TryConnectSessionSync(key, 7, "192.0.2.10", 0);
+    ASSERT_TRUE(first);
+    auto second = [&] {
+        common::ScopedOperatorNewProcessFault injection;
+        struct Reset {
+            bool previous = std::exchange(common::reject_next_process_allocation, true);
+            size_t rejections = common::rejected_process_allocations;
+            ~Reset() {
+                common::reject_next_process_allocation = previous;
+                common::rejected_process_allocations = rejections;
+            }
+        } reset;
+        return tracker.TryConnectSessionSync(key, 7, "192.0.2.10", 0);
+    }();
+    ASSERT_TRUE(second);
+    first.reset();
+    std::vector<app::UserOnlineSessionGuard> others;
+    for (int i = 0; i < 128; ++i) {
+        auto lease = tracker.TryConnectSessionSync(std::to_string(i), 7, "192.0.2.10", 0);
+        ASSERT_TRUE(lease);
+        others.push_back(std::move(*lease));
+    }
+    others.clear();
+    EXPECT_EQ(tracker.OnlineDeviceCount(key, 7), 1u);
+    second.reset();
+    EXPECT_TRUE(tracker.GetOnlineDevices(key).empty());
+}
+
 TEST(UserOnlineTracker, UnlimitedDeviceLimitShortCircuitsLocallyWithoutCoordinatorHop) {
     net::io_context worker, coordinator_io;
     auto coordinator = std::make_shared<app::GroupCoordinator>(coordinator_io);

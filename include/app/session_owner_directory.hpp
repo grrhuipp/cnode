@@ -1,21 +1,25 @@
 #pragma once
 
-#include "app/group_coordinator.hpp"
 #include "common/asio_types.hpp"
+#include "common/hash.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <optional>
+#include <unordered_map>
+#include <variant>
 
 namespace app {
 
-// Names one cross-connection session (an SS2022 session ID, an XUDP Global
-// ID) process-wide: a digest of its namespace and identity, so the directory
-// keeps no credential bytes.
+class GroupCoordinator;
+
+// A namespace and identity digest; the directory keeps no credential bytes.
 using SessionOwnerKey = std::array<uint8_t, 32>;
 
-// The Worker (mesh index) running a session, and the token naming the session
-// in that Worker's mesh messages.
+// Mesh index and the token naming the session in that Worker's messages.
 struct SessionOwner {
     uint32_t worker = 0;
     uint64_t token = 0;
@@ -23,59 +27,55 @@ struct SessionOwner {
     bool operator==(const SessionOwner&) const = default;
 };
 
-struct SessionClaim;
-
-// The first Worker to claim `key` owns it until its ownership is released;
-// later claims learn that owner. Runs on the coordinator; resumes on the
-// caller's executor.
-[[nodiscard]] net::awaitable<SessionClaim> ClaimSessionOwner(
-    GroupCoordinator& coordinator, const SessionOwnerKey& key, SessionOwner candidate);
-
-// Held by the owning Worker for as long as its session runs. Releasing posts
-// the removal reserved at claim time, so it neither allocates nor fails.
+// Only a successful insertion can issue this lease. Its reserved return is
+// independent of mailbox admission and also runs for undelivered results.
 class SessionOwnership final {
-public:
-    // The coordinator outlives every Worker session, as for all reserved
-    // operations.
-    struct ReleaseOperation final : GroupCoordinator::ReservedOperation {
-        GroupCoordinator* coordinator = nullptr;
-        SessionOwnerKey key{};
-        SessionOwner owner;
-        void Invoke() noexcept;
+    friend class SessionOwnerDirectory;
+    struct ReleaseOperation;
+    struct PostRelease {
+        void operator()(ReleaseOperation* operation) const noexcept;
     };
-
-    SessionOwnership() noexcept = default;
-    explicit SessionOwnership(std::unique_ptr<ReleaseOperation> release) noexcept
-        : release_(std::move(release)) {}
-    ~SessionOwnership() { Release(); }
-    SessionOwnership(SessionOwnership&& other) noexcept = default;
-    SessionOwnership& operator=(SessionOwnership&& other) noexcept {
-        if (this != &other) {
-            Release();
-            release_ = std::move(other.release_);
-        }
-        return *this;
-    }
-    SessionOwnership(const SessionOwnership&) = delete;
-    SessionOwnership& operator=(const SessionOwnership&) = delete;
-
-    [[nodiscard]] explicit operator bool() const noexcept { return release_ != nullptr; }
-    void Release() noexcept;
-    // Execution-context shutdown, the directory going with it: drops the
-    // ownership without posting its removal.
-    void Discard() noexcept { release_.reset(); }
-
-private:
-    std::unique_ptr<ReleaseOperation> release_;
+    explicit SessionOwnership(ReleaseOperation* operation) noexcept : release_(operation) {}
+    std::unique_ptr<ReleaseOperation, PostRelease> release_;
 };
 
-struct SessionClaim {
-    // Who runs the session now.
-    SessionOwner owner;
-    // Set when this claim made the candidate the owner. Empty with
-    // owner == candidate when the directory is full: the session then runs
-    // without cross-Worker continuity.
-    SessionOwnership ownership;
+enum class SessionClaimRejection : uint8_t {
+    Cancelled,
+    DirectoryFull,
+    QueueFull,
+    NoLocalCapacity,
+};
+
+// A lease grants creation; an owner identifies an existing session, even
+// when its Worker or token matches the candidate. Real failures retain their
+// exception for the request boundary, separately from cancellation and load.
+using SessionClaim = std::variant<SessionClaimRejection, SessionOwnership,
+                                  SessionOwner, std::exception_ptr>;
+
+// With no local capacity, omit the candidate: this still finds remote owners
+// but never registers an unserviceable token. The coordinator outlives every
+// claim and lease. The answer is delivered on the caller's executor.
+[[nodiscard]] net::awaitable<SessionClaim> ClaimSessionOwner(
+    GroupCoordinator& coordinator, SessionOwnerKey key, std::optional<SessionOwner> candidate);
+
+class SessionOwnerDirectory final {
+public:
+    static constexpr size_t kDefaultCapacity = 256 * 1024;
+    explicit SessionOwnerDirectory(size_t capacity = kDefaultCapacity) : capacity_(capacity) {}
+    SessionOwnerDirectory(const SessionOwnerDirectory&) = delete;
+    SessionOwnerDirectory& operator=(const SessionOwnerDirectory&) = delete;
+
+private:
+    friend struct SessionOwnership::ReleaseOperation;
+    friend net::awaitable<SessionClaim> ClaimSessionOwner(
+        GroupCoordinator&, SessionOwnerKey, std::optional<SessionOwner>);
+
+    [[nodiscard]] SessionClaim Claim(GroupCoordinator& coordinator, const SessionOwnerKey& key,
+                                     std::optional<SessionOwner> candidate);
+    void Release(const SessionOwnerKey& key, SessionOwner owner) noexcept;
+
+    const size_t capacity_;
+    std::unordered_map<SessionOwnerKey, SessionOwner, common::ProcessSipHash> entries_;
 };
 
 }  // namespace app

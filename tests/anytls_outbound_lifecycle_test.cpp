@@ -1368,7 +1368,7 @@ void RunPoolLifecycle(bool join_before_retirement) {
 
 void RunDomainPoolIsolation() {
     net::io_context io;
-    auto coordinator = std::make_shared<app::GroupCoordinator>(io, 2);
+    auto coordinator = std::make_shared<app::GroupCoordinator>(io, app::CoordinatorConfig{.capacity = 2});
     coordinator->RegisterWorker();
     app::DnsConfig dns_config;
     dns_config.servers = {{net::ip::address_v4::loopback(), 1}};
@@ -1431,7 +1431,6 @@ void RunDomainPoolIsolation() {
             coordinator->CloseAdmission();
             net::co_spawn(io, [&]() -> net::awaitable<void> {
                 co_await coordinator->AsyncJoin();
-                coordinator->ReleaseServices();
                 co_await coordinator->Finalize();
             }, [&](std::exception_ptr error) { finalized = !error; });
             io.restart();
@@ -1477,7 +1476,6 @@ void RunDomainPoolIsolation() {
     coordinator->CloseAdmission();
     net::co_spawn(io, [&]() -> net::awaitable<void> {
         co_await coordinator->AsyncJoin();
-        coordinator->ReleaseServices();
         co_await coordinator->Finalize();
     }, [&](std::exception_ptr error) { finalized = !error; });
     io.restart();

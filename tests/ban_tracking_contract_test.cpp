@@ -159,32 +159,32 @@ TEST(BanTrackingContract, CredentialFingerprintUsesTagBinaryInputAndPrivateSalt)
     auto coordinator = std::make_shared<app::GroupCoordinator>(io);
     auto other_coordinator = std::make_shared<app::GroupCoordinator>(other_io);
     const app::RateLimitConfig config;
-    auto limiter = app::ConnectionLimiter::Acquire(config, coordinator);
-    auto other_limiter = app::ConnectionLimiter::Acquire(config, other_coordinator);
+    auto& limiter = coordinator->Limiter();
+    auto& other_limiter = other_coordinator->Limiter();
     const std::array<uint8_t, 3> credential{'a', 0, 'b'};
-    const auto key = limiter->FingerprintCredential(kTag, credential, 1);
+    const auto key = limiter.FingerprintCredential(kTag, credential, 1);
 
     Core core(config);
     for (unsigned i = 0; i < 10; ++i)
         core.OnAuthFailTracked(std::nullopt, key, 100);
     EXPECT_EQ(core.CheckCredential(key, 100), Reason::CREDENTIAL_BANNED);
     EXPECT_EQ(core.CheckCredential(
-        limiter->FingerprintCredential(kTag, std::span(credential).first(1), 1), 100),
+        limiter.FingerprintCredential(kTag, std::span(credential).first(1), 1), 100),
         Reason::NONE);
     EXPECT_EQ(core.CheckCredential(
-        other_limiter->FingerprintCredential(kTag, credential, 1), 100), Reason::NONE);
+        other_limiter.FingerprintCredential(kTag, credential, 1), 100), Reason::NONE);
     const std::array<uint8_t, 2> bc{'b', 'c'};
     const std::array<uint8_t, 1> c{'c'};
-    const auto first_split = limiter->FingerprintCredential("a", bc, 1);
+    const auto first_split = limiter.FingerprintCredential("a", bc, 1);
     for (unsigned i = 0; i < 10; ++i)
         core.OnAuthFailTracked(std::nullopt, first_split, 100);
     EXPECT_EQ(core.CheckCredential(
-        limiter->FingerprintCredential("ab", c, 1), 100), Reason::NONE);
-    EXPECT_EQ(core.CheckCredential(limiter->FingerprintCredential(kOtherTag, credential, 1), 100),
+        limiter.FingerprintCredential("ab", c, 1), 100), Reason::NONE);
+    EXPECT_EQ(core.CheckCredential(limiter.FingerprintCredential(kOtherTag, credential, 1), 100),
               Reason::NONE);
     // Publishing a changed credential set invalidates the old negative cache,
     // while the old snapshot's key remains banned until its own expiry.
-    const auto updated_key = limiter->FingerprintCredential(kTag, credential, 2);
+    const auto updated_key = limiter.FingerprintCredential(kTag, credential, 2);
     EXPECT_EQ(core.CheckCredential(updated_key, 100), Reason::NONE);
     core.OnAuthFailTracked(std::nullopt, updated_key, 100);
     EXPECT_EQ(core.CheckCredential(updated_key, 100), Reason::NONE);
@@ -237,16 +237,15 @@ TEST(BanTrackingContract, ExplicitIPBanBypassStillEnforcesConnectionQuota) {
 
 TEST(BanTrackingContract, DisabledIPOnlyOperationsSkipClosedMailbox) {
     net::io_context io;
-    auto coordinator = std::make_shared<app::GroupCoordinator>(io);
-    app::RateLimitConfig config;
-    config.ip_ban.enabled = false;
-    auto limiter = app::ConnectionLimiter::Acquire(config, coordinator);
+    auto coordinator = std::make_shared<app::GroupCoordinator>(
+        io, app::CoordinatorConfig{.limits = {.ip_ban = {.enabled = false}}});
+    auto& limiter = coordinator->Limiter();
     coordinator->CloseAdmission();
     bool completed = false;
     std::exception_ptr failure;
     auto exercise = [&]() -> net::awaitable<void> {
-        EXPECT_FALSE(co_await limiter->IsBanned(kTag, kIP));
-        co_await limiter->OnAuthFailTracked(kTag, kIP);
+        EXPECT_FALSE(co_await limiter.IsBanned(kTag, kIP));
+        co_await limiter.OnAuthFailTracked(kTag, kIP);
         completed = true;
     };
     net::co_spawn(io, exercise(), [&](std::exception_ptr error) { failure = error; });
@@ -376,22 +375,21 @@ TEST(BanTrackingContract, ReconstructedLimiterStartsWithoutQuotasOrBans) {
 
 TEST(BanTrackingContract, ZeroActiveBanShortCircuitsLocallyUntilBanIssued) {
     net::io_context worker, coordinator_io;
-    auto coordinator = std::make_shared<app::GroupCoordinator>(coordinator_io);
-    app::RateLimitConfig config;
-    config.ip_ban = {.enabled = true, .failure_limit = 1,
-                     .window_seconds = 60, .ban_seconds = 180};
-    auto limiter = app::ConnectionLimiter::Acquire(config, coordinator);
+    auto coordinator = std::make_shared<app::GroupCoordinator>(
+        coordinator_io, app::CoordinatorConfig{.limits = {.ip_ban = {
+            .enabled = true, .failure_limit = 1, .window_seconds = 60, .ban_seconds = 180}}});
+    auto& limiter = coordinator->Limiter();
     const auto credential = Key(99);
 
     // coordinator_io is never driven here: zero active bans must short-circuit locally.
-    EXPECT_FALSE(limiter->TryReserve({
+    EXPECT_FALSE(limiter.TryReserve({
         .scope = app::ConnectionLimiter::ReservationScope::Physical,
         .tag = kTag, .ip = kIP, .check_ban = true}).has_value());
     bool checked = false;
     std::exception_ptr failure;
     net::co_spawn(worker, [&]() -> net::awaitable<void> {
-        EXPECT_FALSE(co_await limiter->IsBanned(kTag, kIP));
-        EXPECT_EQ(co_await limiter->CheckCredential(credential), Reason::NONE);
+        EXPECT_FALSE(co_await limiter.IsBanned(kTag, kIP));
+        EXPECT_EQ(co_await limiter.CheckCredential(credential), Reason::NONE);
         checked = true;
     }, [&](std::exception_ptr error) { failure = error; });
     worker.run();
@@ -402,9 +400,9 @@ TEST(BanTrackingContract, ZeroActiveBanShortCircuitsLocallyUntilBanIssued) {
     worker.restart();
     bool ban_observed = false;
     net::co_spawn(worker, [&]() -> net::awaitable<void> {
-        co_await limiter->OnAuthFailTracked(kTag, kIP);
-        EXPECT_TRUE(co_await limiter->IsBanned(kTag, kIP));
-        auto pending = limiter->TryReserve({
+        co_await limiter.OnAuthFailTracked(kTag, kIP);
+        EXPECT_TRUE(co_await limiter.IsBanned(kTag, kIP));
+        auto pending = limiter.TryReserve({
             .scope = app::ConnectionLimiter::ReservationScope::Physical,
             .tag = kTag, .ip = kIP, .check_ban = true});
         EXPECT_TRUE(pending.has_value());
@@ -426,7 +424,6 @@ TEST(BanTrackingContract, ZeroActiveBanShortCircuitsLocallyUntilBanIssued) {
     net::co_spawn(coordinator_io, [&]() -> net::awaitable<void> {
         co_await coordinator->AsyncJoin();
         co_await coordinator->Finalize();
-        coordinator->ReleaseServices();
         finalized = true;
     }, [&](std::exception_ptr error) { failure = error; });
     while (!finalized && !failure) coordinator_io.run_one();

@@ -603,14 +603,16 @@ net::awaitable<common::ErrorCode> SendXHttp1ClientRequest(
     co_return common::ErrorCode::OK;
 }
 
+}  // namespace
+
 // Coordinator-owned metadata only. Each admitted record reserves its own
 // retirement node: noexcept close cannot lose an event to mailbox exhaustion.
-class XHttpSessionDirectory final : public XHttpSessionCoordinator::DirectoryService {
+class XHttpSessionDirectory final {
     using Key = XHttpPacketSessionKey;
 
 public:
     XHttpSessionDirectory() = default;
-    ~XHttpSessionDirectory() noexcept override {
+    ~XHttpSessionDirectory() noexcept {
         // Domains retain their coordinator until session destructors finish.
         // Coordinator shutdown therefore has no concurrent producers.
         incoming_->closed.store(true, std::memory_order_release);
@@ -849,7 +851,9 @@ void XHttpSessionDirectory::Record::Retire(bool only_reserved) noexcept {
                std::memory_order_release, std::memory_order_relaxed));
 }
 
-}  // namespace
+XHttpDirectoryPtr MakeXHttpSessionDirectory() {
+    return {new XHttpSessionDirectory, [](XHttpSessionDirectory* directory) noexcept { delete directory; }};
+}
 
 net::awaitable<void> JoinXHttpClientTasks(net::execution_context& services) {
     if (net::has_service<XHttpClientTaskOwner>(services))
@@ -1419,25 +1423,13 @@ XHttpRequestMeta ParseXHttpRequestMeta(std::string_view base_path,
 
 namespace {
 
-XHttpSessionDirectory& SessionDirectory(XHttpSessionCoordinator& coordinator) {
-    auto* dir = coordinator.FindOrCreateXHttpDirectory(+[]()
-        -> std::unique_ptr<XHttpSessionCoordinator::DirectoryService> {
-        return std::make_unique<XHttpSessionDirectory>();
-    });
-    if (!dir) throw IoSystemError(io_error::operation_aborted, "XHTTP coordinator closed");
-    return static_cast<XHttpSessionDirectory&>(*dir);
-}
-
 // Removes a waiter that left; runs on the coordinator without allocating.
 struct AbandonOwnerWait final : XHttpSessionCoordinator::ReservedCleanup {
     XHttpSessionCoordinator* coordinator = nullptr;
     std::shared_ptr<XHttpSessionDirectory::Record> record;
     std::shared_ptr<XHttpSessionDirectory::OwnerWaiter> waiter;
     void Invoke() noexcept {
-        if (!coordinator || !coordinator->HasServices()) return;
-        try {
-            SessionDirectory(*coordinator).Abandon(*record, waiter);
-        } catch (...) {}
+        if (auto* directory = coordinator->XHttpDirectory()) directory->Abandon(*record, waiter);
     }
 };
 
@@ -1467,7 +1459,9 @@ struct AcquireSessionOp final : XHttpSessionCoordinator::Operation {
         , token(tok) {}
 
     void Execute() override {
-        result.emplace(SessionDirectory(coordinator).Acquire(
+        auto* directory = coordinator.XHttpDirectory();
+        if (!directory) throw IoSystemError(io_error::operation_aborted, "XHTTP coordinator closed");
+        result.emplace(directory->Acquire(
             session_namespace, session_id, access, current, bind_owner, token));
     }
 };

@@ -45,7 +45,13 @@ public:
 private:
     static constexpr size_t kBucketBits = 6;
     static constexpr size_t kBuckets = size_t{1} << kBucketBits;
-    using Bucket = std::unordered_map<std::string, Entry, TagHash, common::TransparentStringEq>;
+    // The immutable tag map is shared. Each Worker uses the same dense slots
+    // to address its own lease array without duplicating tags or hash nodes.
+    struct IndexedEntry {
+        Entry table;
+        size_t slot;
+    };
+    using Bucket = std::unordered_map<std::string, IndexedEntry, TagHash, common::TransparentStringEq>;
     struct Directory {
         std::array<std::shared_ptr<const Bucket>, kBuckets> buckets;
         size_t user_count = 0;
@@ -82,15 +88,17 @@ public:
                 old = std::move(copy);
             }
             const auto entry = bucket->find(lookup);
-            const auto previous_size = entry != bucket->end() ? entry->second.users->size() : 0;
+            const auto previous_size = entry != bucket->end() ? entry->second.table.users->size() : 0;
             const auto next_size = users ? users->size() : 0;
             if (users) {
                 if (entry != bucket->end()) {
-                    entry->second = Entry{std::move(users), revision};
+                    entry->second.table = Entry{std::move(users), revision};
                 } else {
-                    bucket->emplace(std::string(tag), Entry{std::move(users), revision});
+                    bucket->emplace(std::string(tag),
+                        IndexedEntry{{std::move(users), revision}, bucket->size()});
                 }
             } else {
+                if (entry->second.slot != bucket->size() - 1) needs_compaction_ = true;
                 bucket->erase(entry);
                 if (bucket->empty()) {
                     bucket = nullptr;
@@ -100,36 +108,90 @@ public:
             directory_->user_count = directory_->user_count - previous_size + next_size;
         }
 
+        // Once per batch, not once per deletion. Slots have no meaning outside
+        // their immutable bucket; Workers match existing owners by tag.
+        void CompactSlots() noexcept {
+            if (!needs_compaction_) return;
+            for (auto* bucket : edited_) {
+                if (!bucket) continue;
+                size_t slot = 0;
+                for (auto& item : *bucket) item.second.slot = slot++;
+            }
+        }
+
     private:
         TagIndex& index_;
         std::shared_ptr<Directory> directory_;
         std::array<Bucket*, kBuckets> edited_{};
+        bool needs_compaction_ = false;
     };
 
-    using WorkerIndex = std::unordered_map<std::string, Entry,
-        common::TransparentStringHash, common::TransparentStringEq>;
+    class WorkerIndex {
+        using Leases = std::vector<Entry>;
+        struct LocalDirectory {
+            std::shared_ptr<const Directory> source;
+            std::array<std::shared_ptr<const Leases>, kBuckets> buckets;
+        };
+        std::shared_ptr<const LocalDirectory> local_;
 
-    // Cold path only. A worker-local control block owns one immutable table
-    // reference. Neither a lookup nor a session alias touches its global count.
-    WorkerIndex PrepareWorkerIndex() const {
-        WorkerIndex index;
-        if (!directory_) return index;
-        size_t count = 0;
-        for (const auto& bucket : directory_->buckets) {
-            if (bucket) count += bucket->size();
-        }
-        index.reserve(count);
-        for (const auto& bucket : directory_->buckets) {
-            if (!bucket) continue;
-            for (const auto& [tag, entry] : *bucket) {
-                auto owner = std::make_shared<const std::shared_ptr<const Users>>(entry.users);
-                index.emplace(tag, Entry{
-                    std::shared_ptr<const Users>(std::move(owner), entry.users.get()),
-                    entry.revision});
+    public:
+        WorkerIndex() = default;
+
+        WorkerIndex(const TagIndex& next, const WorkerIndex& current) {
+            if (next.Size() == 0) return;
+            const auto* old = current.local_.get();
+            if (old && old->source == next.directory_) {
+                local_ = current.local_;
+                return;
             }
+            auto local = std::make_shared<LocalDirectory>();
+            local->source = next.directory_;
+            for (size_t i = 0; i < kBuckets; ++i) {
+                const auto& bucket = next.directory_->buckets[i];
+                if (!bucket) continue;
+                if (old && old->source->buckets[i] == bucket) {
+                    local->buckets[i] = old->buckets[i];
+                    continue;
+                }
+                auto leases = std::make_shared<Leases>(bucket->size());
+                for (const auto& [tag, record] : *bucket) {
+                    const auto& table = record.table;
+                    auto& lease = (*leases)[record.slot];
+                    const auto* previous = current.Find(tag);
+                    if (previous && previous->users == table.users &&
+                        previous->revision == table.revision) {
+                        lease = *previous;
+                        continue;
+                    }
+                    // A session alias owns only this Worker-local control block,
+                    // never the directory, its bucket, or any earlier publication.
+                    auto owner = std::make_shared<const std::shared_ptr<const Users>>(table.users);
+                    lease = Entry{std::shared_ptr<const Users>(std::move(owner), table.users.get()),
+                                  table.revision};
+                }
+                local->buckets[i] = std::move(leases);
+            }
+            local_ = std::move(local);
         }
-        return index;
-    }
+
+        [[nodiscard]] const Entry* Find(std::string_view tag) const noexcept {
+            if (!local_) return nullptr;
+            const TaggedLookup lookup(tag);
+            const auto index = BucketIndex(lookup);
+            const auto& bucket = local_->source->buckets[index];
+            if (!bucket) return nullptr;
+            const auto it = bucket->find(lookup);
+            return it == bucket->end() ? nullptr : &(*local_->buckets[index])[it->second.slot];
+        }
+
+        [[nodiscard]] WorkerIndex Pin(std::string_view tag) const {
+            const auto* entry = Find(tag);
+            if (!entry) return {};
+            TagIndex single;
+            Editor(single).Set(tag, entry->users, entry->revision);
+            return WorkerIndex(single, *this);
+        }
+    };
 
     size_t Size() const noexcept { return directory_ ? directory_->user_count : 0; }
 
@@ -163,13 +225,13 @@ struct UserStore::Snapshot {
 
 struct UserStore::WorkerLease {
     WorkerLease() = default;
-    explicit WorkerLease(const Snapshot& snapshot)
-        : vmess(snapshot.vmess.PrepareWorkerIndex()),
-          vless(snapshot.vless.PrepareWorkerIndex()),
-          trojan(snapshot.trojan.PrepareWorkerIndex()),
-          shadowsocks(snapshot.shadowsocks.PrepareWorkerIndex()),
-          anytls(snapshot.anytls.PrepareWorkerIndex()),
-          hysteria(snapshot.hysteria.PrepareWorkerIndex()) {}
+    WorkerLease(const Snapshot& snapshot, const WorkerLease& current)
+        : vmess(snapshot.vmess, current.vmess),
+          vless(snapshot.vless, current.vless),
+          trojan(snapshot.trojan, current.trojan),
+          shadowsocks(snapshot.shadowsocks, current.shadowsocks),
+          anytls(snapshot.anytls, current.anytls),
+          hysteria(snapshot.hysteria, current.hysteria) {}
 
     TagIndex<VmessUserMap>::WorkerIndex vmess;
     TagIndex<VlessUserMap>::WorkerIndex vless;
@@ -182,9 +244,30 @@ struct UserStore::WorkerLease {
 namespace {
 
 struct SnapshotEditor {
-    explicit SnapshotEditor(UserStore::Snapshot& snapshot) noexcept
-        : vmess(snapshot.vmess), vless(snapshot.vless), trojan(snapshot.trojan),
-          shadowsocks(snapshot.shadowsocks), anytls(snapshot.anytls), hysteria(snapshot.hysteria) {}
+private:
+    std::shared_ptr<UserStore::Snapshot> draft_;
+
+public:
+    SnapshotEditor(const UserStore::Snapshot& current,
+                   std::optional<UserStore::UserRemoval> removal)
+        : draft_(std::make_shared<UserStore::Snapshot>(current)),
+          vmess(draft_->vmess), vless(draft_->vless), trojan(draft_->trojan),
+          shadowsocks(draft_->shadowsocks), anytls(draft_->anytls), hysteria(draft_->hysteria) {
+        if (removal) {
+            VisitProtocol(*this, removal->protocol,
+                          [&removal](auto& index) { index.Set(removal->tag, {}); });
+        }
+    }
+
+    [[nodiscard]] UserStore::PublishedSnapshot Finish() && noexcept {
+        vmess.CompactSlots();
+        vless.CompactSlots();
+        trojan.CompactSlots();
+        shadowsocks.CompactSlots();
+        anytls.CompactSlots();
+        hysteria.CompactSlots();
+        return std::move(draft_);
+    }
 
     TagIndex<UserStore::VmessUserMap>::Editor vmess;
     TagIndex<UserStore::VlessUserMap>::Editor vless;
@@ -300,13 +383,10 @@ uint64_t NextCredentialRevision() {
 }
 
 template <typename Index>
-const typename Index::mapped_type* FindTable(
+const auto* FindTable(
     const UserStore::WorkerLease* view, Index UserStore::WorkerLease::* member,
     std::string_view tag) noexcept {
-    if (!view) return nullptr;
-    const auto& index = view->*member;
-    const auto it = index.find(tag);
-    return it == index.end() ? nullptr : &it->second;
+    return view ? (view->*member).Find(tag) : nullptr;
 }
 
 template <typename Credential, typename Entry, typename Key>
@@ -353,13 +433,14 @@ UserStore::PublishedSnapshot UserStore::CaptureSnapshot() {
     return GlobalSnapshot().load(std::memory_order_acquire);
 }
 
-UserStore::WorkerView UserStore::PrepareWorkerView(PublishedSnapshot snapshot) {
-    return snapshot ? std::make_shared<const WorkerLease>(*snapshot)
-                    : std::make_shared<const WorkerLease>();
+UserStore::WorkerView UserStore::PrepareWorkerView(const PublishedSnapshot& snapshot) {
+    return snapshot ? std::make_shared<const WorkerLease>(*snapshot, WorkerLease{})
+                    : WorkerView{};
 }
 
-void UserStore::WorkerViews::Stage(WorkerView candidate, const Publication& publication) noexcept {
-    candidate_ = std::move(candidate);
+void UserStore::WorkerViews::Stage(const Snapshot& snapshot, const Publication& publication) {
+    candidate_ = current_ ? std::make_shared<const WorkerLease>(snapshot, *current_)
+                          : std::make_shared<const WorkerLease>(snapshot, WorkerLease{});
     publication_ = &publication;
 }
 
@@ -380,8 +461,7 @@ UserStore::WorkerView UserStore::WorkerViews::Pin(
     if (!view) return {};
     auto pinned = std::make_shared<WorkerLease>();
     VisitProtocol(*pinned, protocol, [tag](auto& target, const auto& source) {
-        const auto it = source.find(tag);
-        if (it != source.end()) target.insert(*it);
+        target = source.Pin(tag);
     }, *view);
     return pinned;
 }
@@ -391,8 +471,8 @@ uint64_t UserStore::WorkerViews::CredentialRevision(
     const auto* view = Visible();
     if (!view) return 0;
     return VisitProtocol(*view, protocol, [tag](const auto& index) -> uint64_t {
-        const auto it = index.find(tag);
-        return it == index.end() ? 0 : it->second.revision;
+        const auto* entry = index.Find(tag);
+        return entry ? entry->revision : 0;
     });
 }
 
@@ -464,14 +544,9 @@ UserStore::PublishedSnapshot UserStore::StageTagUsers(
     std::optional<UserRemoval> removal) {
     auto current = CaptureSnapshot();
     if (!prepared && !removal) return current;
-    auto next = std::make_shared<Snapshot>(*current);
-    SnapshotEditor editor(*next);
-    if (removal) {
-        VisitProtocol(editor, removal->protocol,
-                      [&removal](auto& index) { index.Set(removal->tag, {}); });
-    }
+    SnapshotEditor editor(*current, removal);
     ApplyPreparedTagUsers(editor, tag, prepared);
-    return next;
+    return std::move(editor).Finish();
 }
 
 UserStore::PublishedSnapshot UserStore::PrepareUsers(
@@ -484,16 +559,11 @@ UserStore::PublishedSnapshot UserStore::PrepareUsers(
     std::span<const UserUpdate> updates, std::optional<UserRemoval> removal) {
     auto current = CaptureSnapshot();
     if (updates.empty() && !removal) return current;
-    auto next = std::make_shared<Snapshot>(*current);
-    SnapshotEditor editor(*next);
-    if (removal) {
-        VisitProtocol(editor, removal->protocol,
-                      [&removal](auto& index) { index.Set(removal->tag, {}); });
-    }
+    SnapshotEditor editor(*current, removal);
     for (const auto& [tag, borrowed_users] : updates) {
         ApplyPreparedTagUsers(editor, tag, BuildTagUsers(borrowed_users.get()));
     }
-    return next;
+    return std::move(editor).Finish();
 }
 
 UserStore::PublishedSnapshot UserStore::PrepareClearUsers(

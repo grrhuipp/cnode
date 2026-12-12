@@ -84,10 +84,10 @@ UserTrafficCounters SessionTrackingState::TakeTraffic(std::string_view accountin
         node->account->completed.download += down;
     }
 
-    result.users.reserve(bucket.traffic.size());
+    result.reserve(bucket.traffic.size());
     for (const auto& [user_id, account] : bucket.traffic) {
         if (account.completed.upload || account.completed.download) {
-            result.users.emplace(user_id, account.completed);
+            result.emplace(user_id, account.completed);
         }
     }
     for (auto it = bucket.traffic.begin(); it != bucket.traffic.end();) {

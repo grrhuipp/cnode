@@ -26,6 +26,7 @@
 #include <asio/detached.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
+#include <asio/use_future.hpp>
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,7 @@
 #include <new>
 #include <span>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -201,13 +203,11 @@ class UdpNativeLifecycleTest : public ::testing::Test {
 protected:
     ::net::io_context io;
     WorkerCoordinatorFixture coordinator{io};
-    std::shared_ptr<::app::ConnectionLimiter> limiter =
-        ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
     ::app::UserOnlineTracker tracker{*coordinator.Get()};
     ::app::StatsShard stats;
     ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment admission{
-        *coordinator.Get(), *limiter, tracker, stats, user_views};
+        *coordinator.Get(), coordinator.Get()->Limiter(), tracker, stats, user_views};
     ::app::RequestLoadState request_load{1024, 0};
     UdpNativeLifecycleTest() { coordinator.Get()->RegisterWorker(); }
     ::transport::TimeoutScheduler& scheduler = ::transport::TimeoutScheduler::ForIoContext(io);
@@ -570,14 +570,12 @@ INSTANTIATE_TEST_SUITE_P(IdentityDimensions, UdpHandoffNamespaceTest, ::testing:
 class UdpLocalProtocolTest : public ::testing::TestWithParam<const char*> {
 protected:
     ::net::io_context io;
-    WorkerCoordinatorFixture coordinator{io};
-    std::shared_ptr<::app::ConnectionLimiter> limiter =
-        ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
+    WorkerCoordinatorFixture coordinator{io, {}, 1};
     ::app::UserOnlineTracker tracker{*coordinator.Get()};
     ::app::StatsShard stats{};
     ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment admission{
-        *coordinator.Get(), *limiter, tracker, stats, user_views};
+        *coordinator.Get(), coordinator.Get()->Limiter(), tracker, stats, user_views};
     const ::app::PreparedInboundSettings configuration, other_configuration;
     const ::udp::endpoint first{::net::ip::address_v4::loopback(), 48234};
     const ::udp::endpoint second{::net::ip::address_v4::loopback(), 48235};
@@ -622,6 +620,106 @@ protected:
         request.payload = packet;
     }
 };
+
+TEST_P(UdpLocalProtocolTest, SharedClaimReservesBudgetAndFailureDoesNotConsumeReplay) {
+    struct RelayDispatcher final : routing::Dispatcher {
+        size_t dispatches = 0;
+        size_t received = 0;
+
+        net::awaitable<common::RelayResult> Dispatch(
+            net::io_context&, const routing::DispatchPolicy&, routing::DispatchRequest request,
+            common::Context&, app::StatsShard&, const infra::TimeoutsConfig&) override {
+            ++dispatches;
+            while (!(co_await request.Endpoints().reader->ReadMultiBuffer()).empty()) ++received;
+            co_return common::RelayResult{};
+        }
+    } dispatcher;
+    auto& control = *coordinator.Get();
+    control.RegisterWorker();
+    net::io_context peer;
+    const std::array<net::io_context*, 2> workers{&io, &peer};
+    common::InstallWorkerMesh<app::UdpSessionRelay>(workers);
+    auto& scheduler = transport::TimeoutScheduler::ForIoContext(io);
+    Reclaimer reclaimer{scheduler, nullptr, [](void*, std::exception_ptr) { std::terminate(); }};
+    app::UdpResourceBudget budget({.associations = 1, .datagrams = 1});
+    Ingress ingress("protocol-association", std::move(handler), reclaimer, budget, io);
+    app::ReceiverSettings receiver{
+        .inbound_tag = "protocol-association", .inbound_tags = {}, .protocol = "shadowsocks",
+        .stream_settings = {}, .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
+    app::RequestLoadState load{1024, 0};
+    const app::DatagramSessionEnvironment environment{
+        .timeouts = {}, .dispatcher = &dispatcher, .admission = &admission, .request_load = &load,
+        .handler = std::make_shared<app::InboundHandler>(std::move(receiver),
+            std::make_unique<proxy::SsInboundHandler>(admission, cipher), admission),
+        .prepared = std::make_shared<app::BuildRequest>(app::BuildRequest{
+            .tag = "protocol-association", .protocol = "shadowsocks",
+            .settings = std::make_shared<app::PreparedInboundSettings>()})};
+    auto socket = ingress.AttachSocket(Ingress::MakeSocket(io));
+    Encode(5);
+    const auto send = [&] {
+        ingress.ProcessDatagram(app::UdpDatagramContext{
+            .socket = socket.get(), .client_endpoint = first, .payload = packet,
+            .receiver = &environment.handler->ReceiverSettings(), .io_context = io,
+            .worker_id = 0, .environment = environment});
+    };
+    {
+        auto blocker = net::co_spawn(io, app::ClaimSessionOwner(
+            control, app::SessionOwnerKey{1}, app::SessionOwner{1, 1}), net::use_future);
+        io.poll();
+        const auto lease = blocker.get();
+        EXPECT_TRUE(std::holds_alternative<app::SessionOwnership>(lease));
+        send();
+        send();
+        EXPECT_EQ(budget.GetUsage().associations, 1u);
+        EXPECT_EQ(budget.GetUsage().datagrams, 1u);
+        io.poll();
+        EXPECT_EQ(dispatcher.dispatches, 0u);
+        EXPECT_EQ(budget.GetUsage().associations, 0u);
+        EXPECT_EQ(budget.GetUsage().datagrams, 0u);
+        EXPECT_EQ(stats.Snapshot().errors, 1u);
+    }
+
+    send();
+    ingress.CloseSocket(*socket);
+    io.poll();
+    EXPECT_EQ(dispatcher.dispatches, 0u);
+    EXPECT_EQ(budget.GetUsage().associations, 0u);
+    EXPECT_EQ(budget.GetUsage().datagrams, 0u);
+    socket = ingress.AttachSocket(Ingress::MakeSocket(io));
+    send();
+    io.poll();
+    EXPECT_EQ(dispatcher.dispatches, 1u);
+    EXPECT_EQ(dispatcher.received, 1u);
+    EXPECT_EQ(budget.GetUsage().associations, 1u);
+    send();
+    io.poll();
+    EXPECT_EQ(dispatcher.received, 1u);
+
+    ingress.CloseSocket(*socket);
+    io.poll();
+    const auto accepted = stats.Snapshot().connections_total;
+    socket = ingress.AttachSocket(Ingress::MakeSocket(io));
+    Encode(6);
+    control.CloseAdmission();
+    send();
+    io.poll();
+    EXPECT_EQ(stats.Snapshot().connections_total, accepted);
+    EXPECT_EQ(dispatcher.dispatches, 1u);
+    EXPECT_EQ(budget.GetUsage().associations, 0u);
+    EXPECT_EQ(budget.GetUsage().datagrams, 0u);
+
+    ingress.RequestStop();
+    bool joined = false;
+    net::co_spawn(io, ObserveJoin(ingress, joined), net::detached);
+    io.poll();
+    EXPECT_TRUE(joined);
+    EXPECT_EQ(budget.GetUsage().associations, 0u);
+    EXPECT_EQ(budget.GetUsage().datagrams, 0u);
+    app::StopUdpSessionRelayMesh(io);
+    app::StopUdpSessionRelayMesh(peer);
+    io.poll();
+    peer.poll();
+}
 
 TEST_P(UdpLocalProtocolTest, ColdAndWarmPacketsShareReplayAuthority) {
     Encode(0);

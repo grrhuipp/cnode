@@ -347,8 +347,8 @@ endfunction()
 set(CNODE_INSTRUMENTED_UNIT_NAMES
     allocator anytls_codec_errors buffer_ownership
     buffer_span_builder dispatcher_cancellation dns_cache dns_datagram
-    http_handshake_read_ahead quic_stream relay_initial_payload
-    substream_inbound_lifecycle tcp_read tls_record_buffer
+    http_handshake_read_ahead node_transaction quic_stream relay_initial_payload
+    substream_inbound_lifecycle tcp_read tls_record_buffer user_online_tracker
     uot_ss2022 vless_udp_framing ss2022_salt_pool worker_relay_backlog)
 set(CNODE_INSTRUMENTED_UNIT_SOURCES)
 foreach(name IN LISTS CNODE_INSTRUMENTED_UNIT_NAMES)
@@ -408,7 +408,7 @@ cnode_unit(awaitable_task_group LIBRARY cnode_asio)
 cnode_unit(shadowsocks_stream_crypto LIBRARY cnode_common SOURCES src/proxy/shadowsocks/shadowsocks_protocol.cpp)
 target_link_libraries(cnode_shadowsocks_stream_crypto_test PRIVATE cnode_buffer_fault_hook BLAKE3::blake3)
 cnode_unit(timeout_scheduler LIBRARY cnode_asio SOURCES
-    src/transport/timeout_scheduler.cpp src/app/group_coordinator.cpp src/infra/log.cpp)
+    src/transport/timeout_scheduler.cpp src/infra/log.cpp)
 target_link_libraries(cnode_timeout_scheduler_test PRIVATE
     tl::expected OpenSSL::Crypto concurrentqueue::concurrentqueue ZLIB::ZLIBSTATIC)
 cnode_unit(vmess_cipher LIBRARY cnode_asio SOURCES src/proxy/vmess/vmess_crypto.cpp)

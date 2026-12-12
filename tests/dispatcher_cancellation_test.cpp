@@ -363,9 +363,9 @@ void ExerciseDispatch(Case which, bool controlled, common::ErrorCode reason = co
     }
     const auto traffic = session_tracking.TakeTraffic(ctx.inbound.accounting_key);
     if (which == Case::RelaySuccess) {
-        const auto user = traffic.users.find(42);
-        EXPECT_NE(user, traffic.users.end());
-        if (user != traffic.users.end()) {
+        const auto user = traffic.find(42);
+        EXPECT_NE(user, traffic.end());
+        if (user != traffic.end()) {
             EXPECT_EQ(user->second.upload, 7u);
             EXPECT_EQ(user->second.download, 13u);
         }
@@ -466,8 +466,8 @@ void ExerciseSiblingIsolation(bool controlled) {
 
 void ExpectTraffic(const app::UserTrafficCounters& traffic, int64_t user_id,
                    uint64_t upload, uint64_t download) {
-    const auto user = traffic.users.find(user_id);
-    ASSERT_NE(user, traffic.users.end());
+    const auto user = traffic.find(user_id);
+    ASSERT_NE(user, traffic.end());
     EXPECT_EQ(user->second.upload, upload);
     EXPECT_EQ(user->second.download, download);
 }

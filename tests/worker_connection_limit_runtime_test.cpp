@@ -9,6 +9,7 @@
 #include "app/worker.hpp"
 #include "worker_coordinator_fixture.hpp"
 #include "common/allocator.hpp"
+#include "common/rule.hpp"
 #include "proxy/inbound_process.hpp"
 #include "transport/async_stream.hpp"
 
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 using namespace std::chrono_literals;
@@ -36,7 +38,8 @@ struct FixtureState {
     unsigned created = 0;
     unsigned destroyed = 0;
     bool wrong_thread = false;
-    std::weak_ptr<app::ConnectionLimiter> limiter;
+    const app::UserStore::WorkerViews* users = nullptr;
+    const app::ConnectionLimiter* limiter = nullptr;
 };
 thread_local FixtureState* fixture = nullptr;
 
@@ -86,10 +89,11 @@ void RegisterProtocol() {
                                      const app::BuildRequest&) -> std::unique_ptr<proxy::Inbound> {
                 auto* limiter = &environment.limiter;
                 if (!fixture) throw std::runtime_error("missing admission fixture");
+                fixture->users = &environment.users;
                 if (fixture->created == 0) {
-                    fixture->limiter = limiter->weak_from_this();
+                    fixture->limiter = limiter;
                 } else {
-                    EXPECT_EQ(fixture->limiter.lock().get(), limiter)
+                    EXPECT_EQ(fixture->limiter, limiter)
                         << "handler replacement changed the live admission actor";
                 }
                 return std::make_unique<HoldingInbound>(environment, *fixture);
@@ -107,7 +111,8 @@ net::awaitable<void> Pause(net::io_context& io) {
 
 app::InboundInstallFailure StageListener(
     app::Worker& worker, const std::shared_ptr<const app::Publication>& publication,
-    const std::string& tag, uint16_t port, std::string_view previous_tag = {}) {
+    const std::string& tag, uint16_t port, std::string_view previous_tag = {},
+    const app::UserStore::Snapshot* users = nullptr) {
     const auto listen = transport::InboundListen::Parse("127.0.0.1");
     if (!listen) throw std::runtime_error("invalid loopback fixture address");
     const app::PreparedInbound inbound{
@@ -122,7 +127,7 @@ app::InboundInstallFailure StageListener(
         .users = {}};
     const app::WorkerPublication candidate{
         .tag = inbound.binding.tag, .previous_tag = previous_tag, .inbound = &inbound, .rules = {}};
-    return worker.PreparePublication(publication, candidate, {}).failure;
+    return worker.PreparePublication(publication, candidate, users).failure;
 }
 
 app::InboundInstallFailure TryPublishListener(
@@ -193,10 +198,12 @@ TEST(WorkerPublication, DelayedRollbackAndCommitCannotFinalizeAnotherListener) {
             worker.StartRuntime();
             const auto local = net::ip::address_v4::loopback();
             const auto stage = [&](const char* tag, const auto& gate) {
+                const auto users = app::UserStore::PrepareUsers(tag, app::PreparedVlessUsers{
+                    app::PreparedVlessUser{.flow = {}, .profile = {.user_id = 17, .email = {}}}});
                 tcp::acceptor reserve(io, {local, 0});
                 const auto port = reserve.local_endpoint().port();
                 reserve.close();
-                if (StageListener(worker, gate, tag, port) != app::InboundInstallFailure::None)
+                if (StageListener(worker, gate, tag, port, {}, users.get()) != app::InboundInstallFailure::None)
                     throw std::runtime_error("listener staging failed");
                 return port;
             };
@@ -207,12 +214,33 @@ TEST(WorkerPublication, DelayedRollbackAndCommitCannotFinalizeAnotherListener) {
             first->Rollback();
             const auto live = stage("live", second);
             worker.FinishPublication(*first);
+            const auto& users = *state.users;
+            EXPECT_FALSE(users.FindVlessUser("discarded", {}));
+            EXPECT_FALSE(users.FindVlessUser("live", {}));
             second->Commit();
+            const auto session = users.FindVlessUser("live", {});
+            EXPECT_TRUE(session);
+
+            auto rules = std::make_shared<app::Publication>();
+            auto replacement = std::make_shared<std::vector<common::DetectRule>>();
+            replacement->push_back({common::LinearRegex::CompileOrThrow("^blocked:443$")});
+            const app::WorkerPublication rules_only{
+                .tag = "live", .previous_tag = "live", .rules = std::move(replacement)};
+            EXPECT_EQ(worker.PreparePublication(rules, rules_only, nullptr).failure,
+                      app::InboundInstallFailure::None);
+            worker.FinishPublication(*second);
+            rules->Commit();
+            const auto unchanged = users.FindVlessUser("live", {});
+            EXPECT_EQ(unchanged, session);
+            EXPECT_FALSE(session.owner_before(unchanged) || unchanged.owner_before(session));
+
             auto third = std::make_shared<app::Publication>();
             const auto aborted = stage("aborted", third);
-            worker.FinishPublication(*second);
+            worker.FinishPublication(*rules);
             third->Rollback();
             worker.FinishPublication(*third);
+            EXPECT_FALSE(users.FindVlessUser("aborted", {}));
+            EXPECT_EQ(users.FindVlessUser("live", {}), session);
 
             auto client = co_await Connect(io, live, true);
             tcp::acceptor reclaimed(io, {local, aborted});
@@ -306,7 +334,8 @@ net::awaitable<void> Exercise(net::io_context& io, app::Worker& worker, FixtureS
 void ExerciseWorkers(app::DNSWorker& dns, uint32_t global, uint32_t per_ip,
                      bool limited, bool replace_handler) {
     net::io_context control;
-    WorkerCoordinatorFixture control_fixture(control);
+    WorkerCoordinatorFixture control_fixture(control, {
+        .max_connections = global, .max_conn_per_ip = per_ip});
     auto coordinator = control_fixture.Get();
     coordinator->Start();
     std::exception_ptr control_failure;
@@ -316,7 +345,6 @@ void ExerciseWorkers(app::DNSWorker& dns, uint32_t global, uint32_t per_ip,
     });
     std::atomic<unsigned> ready{0};
     std::array<std::exception_ptr, 2> failures{};
-    std::array<std::weak_ptr<app::ConnectionLimiter>, 2> limiter_identities;
     std::array<std::thread, 2> threads;
     for (uint32_t id = 0; id < threads.size(); ++id) {
         threads[id] = std::thread([&, id] {
@@ -330,8 +358,6 @@ void ExerciseWorkers(app::DNSWorker& dns, uint32_t global, uint32_t per_ip,
                 } reset_fixture;
                 app::WorkerRuntimeConfig config;
                 config.workers = 2;
-                config.limits.max_connections = global;
-                config.limits.max_connections_per_ip = per_ip;
                 config.timeouts.idle = 0;
                 auto worker = std::make_unique<app::Worker>(id, io, config, stats, dns, coordinator);
                 net::co_spawn(io, Exercise(io, *worker, state, ready, limited, replace_handler),
@@ -342,7 +368,8 @@ void ExerciseWorkers(app::DNSWorker& dns, uint32_t global, uint32_t per_ip,
                 while (io.poll() != 0) {}
                 EXPECT_EQ(state.created, state.destroyed);
                 EXPECT_FALSE(state.wrong_thread);
-                limiter_identities[id] = state.limiter;
+                EXPECT_EQ(state.limiter, &coordinator->Limiter())
+                    << "Worker did not use the group admission budget";
             } catch (...) {
                 failures[id] = std::current_exception();
             }
@@ -352,7 +379,6 @@ void ExerciseWorkers(app::DNSWorker& dns, uint32_t global, uint32_t per_ip,
     net::co_spawn(control, [](std::shared_ptr<app::GroupCoordinator> owner) -> net::awaitable<void> {
         owner->CloseAdmission();
         co_await owner->AsyncJoin();
-        owner->ReleaseServices();
         co_await owner->Finalize();
     }(coordinator), [&](std::exception_ptr error) {
         if (error) control_failure = error;
@@ -360,11 +386,7 @@ void ExerciseWorkers(app::DNSWorker& dns, uint32_t global, uint32_t per_ip,
     control_thread.join();
     if (control_failure) std::rethrow_exception(control_failure);
     for (const auto& failure : failures) if (failure) std::rethrow_exception(failure);
-    EXPECT_TRUE((!limiter_identities[0].owner_before(limiter_identities[1]) &&
-            !limiter_identities[1].owner_before(limiter_identities[0]))) << "Workers did not share the same admission actor";
-    for (const auto& limiter : limiter_identities) {
-        EXPECT_TRUE((limiter.expired())) << "coordinator shutdown retained an admission actor or reservation return";
-    }
+    EXPECT_FALSE(coordinator->HasServices());
 }
 } // namespace
 

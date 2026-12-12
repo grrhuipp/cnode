@@ -1,6 +1,6 @@
 #include "body.hpp"
 #include "transport/buffered_stream_reader.hpp"
-#include "session_history.hpp"
+#include "../coordinator_services.hpp"
 #include "common/scoped_cleanse.hpp"
 
 #include "app/user_store.hpp"
@@ -1502,16 +1502,6 @@ void VmessHotUserCache::Cleanup(int64_t now) noexcept {
     size = write;
 }
 
-namespace {
-
-using SessionKey = std::array<uint8_t, 32>;
-
-struct HistoryService final : app::CoordinatorService {
-    VmessSessionHistory history;
-};
-
-}  // namespace
-
 std::shared_ptr<const app::UserStore::VmessCredential>
 FindByAuthIDForTag(
     const app::UserStore::WorkerViews& users,
@@ -1608,10 +1598,10 @@ net::awaitable<bool> RegisterSessionIfNew(
     std::memcpy(material.data(), user.uuid_bytes.data(), 16);
     std::memcpy(material.data() + 16, body_key.data(), 16);
     std::memcpy(material.data() + 32, body_iv.data(), 16);
-    const SessionKey key = SHA256Hash(material.data(), material.size());
+    const auto key = SHA256Hash(material.data(), material.size());
     OPENSSL_cleanse(material.data(), material.size());
     return coordinator.PostCall([&coordinator, key] {
-        return coordinator.ServiceOf<HistoryService>().history.AddIfNew(
+        return coordinator.Protocols().sessions.AddIfNew(
             key, VmessSessionHistory::Clock::now());
     });
 }

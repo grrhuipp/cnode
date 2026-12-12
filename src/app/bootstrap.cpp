@@ -303,7 +303,7 @@ std::unique_ptr<geo::GeoDatabase> LoadGeoDatabase(const infra::Config& config) {
         geoip_path, geoip_tags, geosite_path, geosite_tags);
 }
 
-uint32_t ComputePressureThreshold(const WorkerRuntimeConfig& config) {
+uint32_t ComputePressureThreshold(const infra::Config& config) {
     const uint32_t configured_max = config.limits.max_connections;
     const uint32_t workers = std::max<uint32_t>(1, config.workers);
     const uint64_t scaled_default = std::min<uint64_t>(
@@ -351,12 +351,11 @@ WorkerRuntimeConfig MakeWorkerRuntimeConfig(
     geo::GeoDatabase* geo_database) {
     WorkerRuntimeConfig runtime_config;
     runtime_config.timeouts = config.timeouts;
-    runtime_config.limits = config.limits;
     runtime_config.router = std::make_shared<const app::Router>(
         routing, geo_database);
     runtime_config.outbounds = std::move(outbounds);
     runtime_config.workers = config.workers;
-    runtime_config.pressure_threshold = ComputePressureThreshold(runtime_config);
+    runtime_config.pressure_threshold = ComputePressureThreshold(config);
     runtime_config.pressure_idle_timeout = ComputePressureIdleTimeout(runtime_config);
     return runtime_config;
 }
@@ -394,6 +393,7 @@ void SetupPanels(net::io_context& main_ctx,
 
 [[nodiscard]] WorkerPool CreateWorkerPool(
     const WorkerRuntimeConfig& runtime_config,
+    const infra::LimitsConfig& limits,
     ShardedStats& stats,
     app::DNSWorker& dns_worker,
     net::io_context& control_io) {
@@ -402,7 +402,12 @@ void SetupPanels(net::io_context& main_ctx,
     pool.workers.reserve(workers);
     pool.io_contexts.reserve(workers);
     pool.work_guards.reserve(workers);
-    auto coordinator = std::make_shared<GroupCoordinator>(control_io);
+    auto coordinator = std::make_shared<GroupCoordinator>(control_io, CoordinatorConfig{
+        .limits = {.max_connections = limits.max_connections,
+                   .max_conn_per_ip = limits.max_connections_per_ip,
+                   .ip_ban = limits.ip_ban},
+        .protocols = proxy::PrepareCoordinatorServices(),
+    });
 
     // 每个 Worker context 只由其数据线程运行（RunDataThread/RunEventLoop）。
     // hint 1 让本线程发起的 post 进入线程私有队列；它仍是加锁调度器与反应器，
@@ -482,7 +487,7 @@ struct PreparedStartupInputs {
         for (auto& inbound : inbounds) inbound.users.reset();
     }
     env.worker_pool = CreateWorkerPool(
-        worker_runtime_config, *env.stats, *env.dns_worker, *env.main_ctx);
+        worker_runtime_config, config.limits, *env.stats, *env.dns_worker, *env.main_ctx);
     env.tcp_probes = std::make_unique<TcpProbeListeners>(*env.main_ctx);
     env.controller = std::make_unique<controller::Controller>(
         *env.main_ctx, env.worker_pool.workers, *env.tcp_probes);
@@ -1015,10 +1020,7 @@ public:
         if (coordinator) {
             coordinator->CloseAdmission();
             try {
-                co_await net::co_spawn(coordinator->Reactor(),
-                    [coordinator]() -> net::awaitable<void> {
-                        co_await coordinator->AsyncJoin();
-                    }, net::use_awaitable);
+                co_await coordinator->AsyncJoin();
             } catch (...) { RecordFailure(std::current_exception()); }
         }
         for (size_t i = 0; i < started_threads; ++i) workers[i]->RequestStop();
@@ -1032,21 +1034,8 @@ public:
             }
         }
         if (coordinator) {
-            auto executor = coordinator->Reactor().get_executor();
             try {
-                co_await net::co_spawn(executor,
-                    [coordinator = std::move(coordinator)]() mutable -> net::awaitable<void> {
-                        try {
-                            co_await coordinator->Finalize();
-                        } catch (...) {
-                            coordinator->ReleaseServices();
-                            coordinator.reset();
-                            throw;
-                        }
-                        coordinator->ReleaseServices();
-                        coordinator.reset();
-                        co_return;
-                    }, net::use_awaitable);
+                co_await coordinator->Finalize();
             } catch (...) { RecordFailure(std::current_exception()); }
         }
         for (size_t i = 0; i < started_threads; ++i) env.worker_pool.work_guards[i].reset();

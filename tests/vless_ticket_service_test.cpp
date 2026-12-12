@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "proxy/vless/vless_encryption.hpp"
 #include "app/group_coordinator.hpp"
+#include "proxy/register_builtins.hpp"
 #include <asio/co_spawn.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/use_future.hpp>
@@ -38,7 +39,9 @@ protected:
     void SetUp() override {
         identity[0] = 7;
         nfs.bytes[0] = 31;
-        coordinator = std::make_shared<app::GroupCoordinator>(control, 1);
+        coordinator = std::make_shared<app::GroupCoordinator>(
+            control, app::CoordinatorConfig{
+                .capacity = 1, .protocols = proxy::PrepareCoordinatorServices()});
         coordinator->RegisterWorker();
         coordinator->RegisterWorker();
         worker0 = std::thread([this] { io0.run(); });
@@ -49,7 +52,6 @@ protected:
         auto stop = [](std::shared_ptr<app::GroupCoordinator> owner) -> net::awaitable<void> {
             owner->CloseAdmission();
             co_await owner->AsyncJoin();
-            owner->ReleaseServices();
             co_await owner->Finalize();
         };
         try {

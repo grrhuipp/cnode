@@ -1,77 +1,68 @@
 #include "app/session_owner_directory.hpp"
 
+#include "app/group_coordinator.hpp"
 #include "common/allocator.hpp"
-#include "common/hash.hpp"
+#include "common/error.hpp"
 
-#include <unordered_map>
-#include <utility>
+#include <asio/this_coro.hpp>
 
 namespace app {
-namespace {
 
-struct SessionOwnerKeyHash {
-    [[nodiscard]] size_t operator()(const SessionOwnerKey& key) const noexcept {
-        return static_cast<size_t>(common::ProcessSipHash24(key));
+struct SessionOwnership::ReleaseOperation final : GroupCoordinator::ReservedOperation {
+    ReleaseOperation(GroupCoordinator& coordinator, const SessionOwnerKey& key, SessionOwner owner)
+        : coordinator(coordinator), key(key), owner(owner) {}
+
+    void Invoke() noexcept {
+        if (coordinator.HasServices()) coordinator.SessionOwners().Release(key, owner);
     }
+
+    GroupCoordinator& coordinator;
+    SessionOwnerKey key;
+    SessionOwner owner;
 };
 
-// Coordinator-owned: which Worker runs each cross-connection session.
-class SessionOwnerDirectory final : public CoordinatorService {
-public:
-    SessionOwnerDirectory() = default;
-    ~SessionOwnerDirectory() noexcept override { entries_.clear(); }
-
-    // The current owner of `key`, and whether this claim made `candidate` it.
-    SessionClaim Claim(const SessionOwnerKey& key, SessionOwner candidate,
-                       std::unique_ptr<SessionOwnership::ReleaseOperation> release) {
-        if (const auto found = entries_.find(key); found != entries_.end()) {
-            return SessionClaim{.owner = found->second, .ownership = {}};
-        }
-        if (entries_.size() >= kCapacity) return SessionClaim{.owner = candidate, .ownership = {}};
-        entries_.emplace(key, candidate);
-        // Dropped undelivered, the claim releases what it registered.
-        return SessionClaim{.owner = candidate, .ownership = SessionOwnership(std::move(release))};
-    }
-
-    void Release(const SessionOwnerKey& key, SessionOwner owner) noexcept {
-        const auto found = entries_.find(key);
-        if (found == entries_.end() || found->second != owner) return;
-        entries_.erase(found);
-        common::MaybeShrinkHashContainer(entries_);
-    }
-
-private:
-    static constexpr size_t kCapacity = 256 * 1024;
-    std::unordered_map<SessionOwnerKey, SessionOwner, SessionOwnerKeyHash> entries_;
-};
-
-SessionOwnerDirectory& Directory(GroupCoordinator& coordinator) {
-    return coordinator.ServiceOf<SessionOwnerDirectory>();
+void SessionOwnership::PostRelease::operator()(ReleaseOperation* operation) const noexcept {
+    operation->coordinator.PostReserved(std::unique_ptr<ReleaseOperation>(operation));
 }
 
-}  // namespace
+SessionClaim SessionOwnerDirectory::Claim(GroupCoordinator& coordinator, const SessionOwnerKey& key,
+                                           std::optional<SessionOwner> candidate) {
+    if (const auto found = entries_.find(key); found != entries_.end()) return found->second;
+    if (!candidate) return SessionClaimRejection::NoLocalCapacity;
+    if (entries_.size() >= capacity_) return SessionClaimRejection::DirectoryFull;
 
-void SessionOwnership::ReleaseOperation::Invoke() noexcept {
-    if (!coordinator || !coordinator->HasServices()) return;
-    Directory(*coordinator).Release(key, owner);
+    // Prepare cleanup before publishing. Neither failure can leave a row or
+    // post a return for a token that was never announced.
+    auto release = std::make_unique<SessionOwnership::ReleaseOperation>(coordinator, key, *candidate);
+    entries_.emplace(key, *candidate);
+    return SessionOwnership(release.release());
 }
 
-void SessionOwnership::Release() noexcept {
-    if (!release_) return;
-    auto& coordinator = *release_->coordinator;
-    coordinator.PostReserved(std::move(release_));
+void SessionOwnerDirectory::Release(const SessionOwnerKey& key, SessionOwner owner) noexcept {
+    const auto found = entries_.find(key);
+    if (found == entries_.end() || found->second != owner) return;
+    entries_.erase(found);
+    common::MaybeShrinkHashContainer(entries_);
 }
 
 net::awaitable<SessionClaim> ClaimSessionOwner(
-    GroupCoordinator& coordinator, const SessionOwnerKey& key, SessionOwner candidate) {
-    auto release = std::make_unique<SessionOwnership::ReleaseOperation>();
-    release->coordinator = &coordinator;
-    release->key = key;
-    release->owner = candidate;
-    return coordinator.PostCall(
-        [&coordinator, key, candidate, release = std::move(release)]() mutable {
-            return Directory(coordinator).Claim(key, candidate, std::move(release));
+    GroupCoordinator& coordinator, SessionOwnerKey key, std::optional<SessionOwner> candidate) {
+    try {
+        auto result = co_await coordinator.PostCall([&coordinator, key, candidate] {
+            return coordinator.SessionOwners().Claim(coordinator, key, candidate);
         });
+        // An accepted mailbox call runs to completion even if the caller was
+        // cancelled. Drop its lease here rather than delivering a new session.
+        if ((co_await net::this_coro::cancellation_state).cancelled() != net::cancellation_type::none)
+            co_return SessionClaimRejection::Cancelled;
+        co_return result;
+    } catch (const WorkerMailboxFull&) {
+        co_return SessionClaimRejection::QueueFull;
+    } catch (...) {
+        auto error = std::current_exception();
+        if (common::IsOperationCancelled(error)) co_return SessionClaimRejection::Cancelled;
+        co_return error;
+    }
 }
 
 }  // namespace app

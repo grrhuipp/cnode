@@ -2,7 +2,6 @@
 #include "app/worker_extension.hpp"
 #include "app/group_coordinator.hpp"
 #include "app/prepared_inbound.hpp"
-#include "app/rate_limiter.hpp"
 #include "app/request_load.hpp"
 #include "transport/quic_listener.hpp"
 #include "common/awaitable_task_group.hpp"
@@ -294,7 +293,6 @@ struct app::Worker::RuntimeState {
         : io_context(io_context)
         , startup_config(std::make_unique<app::WorkerRuntimeConfig>(runtime_config))
         , timeouts(runtime_config.timeouts)
-        , user_views(app::UserStore::PrepareWorkerView(app::UserStore::CaptureSnapshot()))
         , stats(stats_ref)
         , request_load(runtime_config.pressure_threshold,
                        runtime_config.pressure_idle_timeout,
@@ -326,7 +324,6 @@ struct app::Worker::RuntimeState {
 
     // Constructed on this Worker's executor; outlives managers, retired
     // listeners and their request guards. Runtime teardown stays on that thread.
-    std::shared_ptr<app::ConnectionLimiter> connection_limiter;
     std::optional<UserOnlineTracker> online_users;
     std::optional<app::AdmissionEnvironment> admission;
 
@@ -383,11 +380,6 @@ Worker::Worker(uint32_t id, net::io_context& io_context,
     if (!group_coordinator_)
         throw std::invalid_argument("Worker requires a group coordinator");
     group_coordinator_->RegisterWorker();
-    runtime_->connection_limiter = ConnectionLimiter::Acquire(RateLimitConfig{
-        .max_connections = runtime_config.limits.max_connections,
-        .max_conn_per_ip = runtime_config.limits.max_connections_per_ip,
-        .ip_ban = runtime_config.limits.ip_ban,
-    }, group_coordinator_);
 }
 
 Worker::~Worker() = default;
@@ -566,9 +558,11 @@ void Worker::RuntimeState::Start(Worker& worker) {
             });
     session_tracking = std::make_unique<app::SessionTrackingState>();
     detect_rule_policy = std::make_unique<common::DetectRulePolicy>();
+    user_views.Install(UserStore::PrepareWorkerView(UserStore::CaptureSnapshot()));
     const auto* config = startup_config.get();
     online_users.emplace(*worker.group_coordinator_);
-    admission.emplace(*worker.group_coordinator_, *connection_limiter, *online_users, stats, user_views);
+    admission.emplace(*worker.group_coordinator_, worker.group_coordinator_->Limiter(),
+                      *online_users, stats, user_views);
     inbound_handlers = std::make_unique<InboundHandlerRegistry>(*admission);
     router = config->router
         ? config->router
@@ -1124,7 +1118,7 @@ void Worker::ListenerState::DrainDatagramSlot(
 PublicationPreparation Worker::PreparePublication(
     const std::shared_ptr<const Publication>& publication,
     const WorkerPublication& candidate,
-    UserStore::WorkerView users) {
+    const UserStore::Snapshot* users) {
     ThrowIfStopping();
     // 上一笔决定先于下一笔投递。即使收尾投递部分失败，也能在覆盖
     // 唯一候选槽前应用上一笔决定；仍在准备的事务绝不能被当作回滚。
@@ -1140,7 +1134,7 @@ PublicationPreparation Worker::PreparePublication(
     if (candidate.rules) {
         runtime_->detect_rule_policy->Prepare(candidate.tag, *candidate.rules);
     }
-    if (users) runtime_->user_views.Stage(std::move(users), *publication);
+    if (users) runtime_->user_views.Stage(*users, *publication);
     runtime_->dispatcher->SetPublication(publication.get());
     if (!candidate.inbound) return {};
     const auto failure = PrepareInboundPublication(
@@ -1173,15 +1167,15 @@ void Worker::ReleaseRetiredPublication(std::string_view tag) noexcept {
 // 数据收集（在 Worker 线程执行）
 // ============================================================================
 
-app::UserTrafficCounters Worker::TakeTraffic(std::string_view tag) {
+app::UserTrafficCounters Worker::TakeTraffic(std::string_view accounting_key) {
     if (!runtime_ || !runtime_->session_tracking) return app::UserTrafficCounters{};
-    return runtime_->session_tracking->TakeTraffic(tag);
+    return runtime_->session_tracking->TakeTraffic(accounting_key);
 }
 
-std::vector<OnlineDevice> Worker::GetOnlineDevices(std::string_view tag) const {
+std::vector<OnlineDevice> Worker::GetOnlineDevices(std::string_view accounting_key) const {
     if (!runtime_ || !runtime_->online_users) return {};
-    if (!runtime_->listener_state->listener_slots.contains(tag)) return {};
-    return runtime_->online_users->GetOnlineDevices(tag);
+    // A retired listener can still have live sessions on this Worker.
+    return runtime_->online_users->GetOnlineDevices(accounting_key);
 }
 
 // ============================================================================

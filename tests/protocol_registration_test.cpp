@@ -193,12 +193,11 @@ TEST(ProtocolRegistration, DuplicateInboundDoesNotReplacePublishedFactory) {
                  std::logic_error);
     ::net::io_context io;
     ::WorkerCoordinatorFixture coordinator(io);
-    auto limiter = ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
     ::app::UserOnlineTracker tracker(*coordinator.Get());
     ::app::StatsShard stats;
     const ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment environment{
-        *coordinator.Get(), *limiter, tracker, stats, user_views};
+        *coordinator.Get(), coordinator.Get()->Limiter(), tracker, stats, user_views};
     ::app::InboundHandlerRegistry registry(environment);
     EXPECT_TRUE(registry.NewHandler({.tag = "lifecycle-inbound", .protocol = "lifecycle-inbound", .settings = {}}));
 }
@@ -303,11 +302,11 @@ TEST_P(DatagramRegistration, ReportsCapabilityAndConstructionOutcome) {
     if (GetParam() != DatagramBuild::Unknown) RegisterProxy(protocol, registration);
     ::net::io_context io;
     ::WorkerCoordinatorFixture coordinator(io);
-    auto limiter = ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
     ::app::UserOnlineTracker tracker(*coordinator.Get());
     ::app::StatsShard stats;
     const UserStore::WorkerViews user_views;
-    const AdmissionEnvironment environment{*coordinator.Get(), *limiter, tracker, stats, user_views};
+    const AdmissionEnvironment environment{
+        *coordinator.Get(), coordinator.Get()->Limiter(), tracker, stats, user_views};
     InboundHandlerRegistry registry(environment);
     const BuildRequest request{.tag = {}, .protocol = protocol, .settings = {}};
     auto result = registry.NewDatagramHandler(request);

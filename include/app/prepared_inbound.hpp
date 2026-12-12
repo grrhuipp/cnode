@@ -129,7 +129,8 @@ struct PublicationPreparation {
 
 
 // Inbound binding must preserve Worker order for the SO_REUSEPORT QUIC group.
-// The plan and publication must outlive every accepted preparation operation.
+// The plan, publication and immutable user snapshot outlive every accepted
+// operation. A null snapshot leaves all Worker-local user leases untouched.
 net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
     std::span<const std::unique_ptr<Worker>> workers,
     const std::shared_ptr<const Publication>& publication,

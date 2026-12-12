@@ -2,6 +2,8 @@
 
 #include "app/session_owner_directory.hpp"
 #include "common/asio_types.hpp"
+#include "common/awaitable_task_group.hpp"
+#include "common/hash.hpp"
 #include "common/multi_buffer.hpp"
 #include "common/worker_mesh.hpp"
 #include "transport/link.hpp"
@@ -12,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -212,12 +215,43 @@ struct XudpDispatchEnvironment {
     const app::InboundHandler* inbound_owner;
 };
 
-// Carries one UDP sub-session that holds Global ID `global_id`: attaches it
-// to the flow of that ID wherever the flow runs, starting the flow here when
-// none runs. Returns when the sub-session ends or the flow leaves it; false
-// when no flow can take it (the Worker is full or stopping), so the caller
-// dispatches it as a plain UDP sub-session.
-[[nodiscard]] net::awaitable<bool> RunXudpSubSession(
+// Each row reserves one Worker slot, from the start of a claim until the
+// candidate loses or the admitted flow closes. Pending rows cannot dispatch.
+class XudpSessionTable final : public net::execution_context::service {
+public:
+    static net::execution_context::id id;
+    explicit XudpSessionTable(net::execution_context& context, size_t capacity = 16 * 1024)
+        : net::execution_context::service(context), capacity_(capacity) {}
+    ~XudpSessionTable() override;
+
+    [[nodiscard]] std::shared_ptr<XudpSession> Find(const app::SessionOwnerKey& key) const;
+    [[nodiscard]] std::shared_ptr<XudpSession> Reserve(
+        const XudpDispatchEnvironment& environment, const common::Context& sub_ctx,
+        const app::SessionOwnerKey& key, XudpRelay* relay);
+    void Erase(const app::SessionOwnerKey& key, const XudpSession* session) noexcept;
+    void Spawn(net::any_io_executor executor, net::awaitable<void> task,
+               common::CancellationSource& cancellation);
+
+    [[nodiscard]] bool Full() const noexcept { return sessions_.size() >= capacity_; }
+    [[nodiscard]] bool Stopping() const noexcept { return stopping_; }
+    void RequestStop() noexcept;
+    net::awaitable<void> Join();
+
+private:
+    void shutdown() override;
+
+    const size_t capacity_;
+    std::unordered_map<app::SessionOwnerKey, std::shared_ptr<XudpSession>,
+                       common::ProcessSipHash> sessions_;
+    std::optional<common::ResidentTaskGroup> tasks_;
+    bool stopping_ = false;
+};
+
+// Only a missing flow at the local Worker limit permits ordinary Mux UDP.
+// Neither a failed directory lookup nor a lost attachment has that meaning.
+enum class XudpSubSessionResult : uint8_t { Served, PlainUdp, Rejected, Cancelled };
+
+[[nodiscard]] net::awaitable<XudpSubSessionResult> RunXudpSubSession(
     const XudpDispatchEnvironment& environment, common::Context& sub_ctx,
     XudpGlobalId global_id, XudpClient& client, transport::MultiBufferReader& uplink);
 

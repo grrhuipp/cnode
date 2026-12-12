@@ -2,8 +2,9 @@
 #include "app/worker_extension.hpp"
 
 #include "app/inbound_handler.hpp"
+#include "app/group_coordinator.hpp"
+#include "app/inbound_admission.hpp"
 #include "common/allocator.hpp"
-#include "common/awaitable_task_group.hpp"
 #include "common/hash.hpp"
 #include "common/session.hpp"
 #include "infra/runtime_config_types.hpp"
@@ -19,18 +20,18 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <new>
 #include <optional>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 namespace proxy {
 namespace {
 
 using XudpKey = app::SessionOwnerKey;
 
-// Flows one Worker runs; beyond, sub-sessions dispatch as plain UDP.
-constexpr size_t kMaxFlows = 16 * 1024;
 // Uplink datagrams a flow holds for its outbound, and replies it holds while
 // no sub-session is attached; beyond, datagrams drop.
 constexpr size_t kMaxQueuedDatagrams = 256;
@@ -59,12 +60,6 @@ XudpKey MakeXudpKey(const common::Context& ctx, const XudpGlobalId& global_id) n
     SHA256_Final(key.data(), &context);
     return key;
 }
-
-struct XudpKeyHash {
-    [[nodiscard]] size_t operator()(const XudpKey& key) const noexcept {
-        return static_cast<size_t>(common::ProcessSipHash24(key));
-    }
-};
 
 // A bounded queue of single-Buffer datagrams.
 class DatagramQueue {
@@ -108,7 +103,7 @@ struct ChannelWait final : common::CancellationSubscription {
 private:
     void OnCancellation(common::Cancellation) noexcept override {
         cancelled = true;
-        (void)wake.try_send(IoErrorCode{});
+        common::TrySendNoexcept(wake);
     }
 };
 
@@ -132,8 +127,6 @@ private:
 
 }  // namespace
 
-class XudpSessionTable;
-
 // One XUDP flow, run by the Worker that started it: the outbound dispatch of
 // its first sub-session, kept across the sub-sessions that take it over.
 class XudpSession final : public transport::MultiBufferReader,
@@ -147,6 +140,8 @@ public:
 
     common::CancellationSource& Cancellation() noexcept override { return cancellation_; }
     [[nodiscard]] bool Closed() const noexcept { return closed_; }
+    [[nodiscard]] bool Pending() const noexcept { return relay_ && !ownership; }
+    [[nodiscard]] bool AttachedRemotely() const noexcept { return remote_.has_value(); }
 
     // Starts the dispatch, owned by the Worker's flow table.
     void Start();
@@ -158,7 +153,7 @@ public:
         local_ = nullptr;
         remote_.reset();
         TimeoutEvent::Cancel();
-        ownership.Discard();
+        ownership.reset();
         token = 0;
     }
 
@@ -186,7 +181,7 @@ public:
 
     // Set by its creator once the directory names this Worker its owner.
     uint64_t token = 0;
-    app::SessionOwnership ownership;
+    std::optional<app::SessionOwnership> ownership;
 
 private:
     struct Remote {
@@ -201,8 +196,8 @@ private:
     void DetachCurrentAttachment() noexcept;
     void Unattached() noexcept;
     void Deliver(common::MultiBuffer datagram) noexcept;
-    void WakeReader() noexcept { (void)reader_signal_.try_send(IoErrorCode{}); }
-    void WakeCarrier() noexcept { (void)room_signal_.try_send(IoErrorCode{}); }
+    void WakeReader() noexcept { common::TrySendNoexcept(reader_signal_); }
+    void WakeCarrier() noexcept { common::TrySendNoexcept(room_signal_); }
 
     net::io_context& io_context_;
     routing::Dispatcher& dispatcher_;
@@ -230,87 +225,69 @@ private:
     bool closed_ = false;
 };
 
-// The flows of one Worker, and the tasks running them.
-class XudpSessionTable final : public net::execution_context::service {
-public:
-    static net::execution_context::id id;
-    explicit XudpSessionTable(net::execution_context& context)
-        : net::execution_context::service(context) {}
+net::execution_context::id XudpSessionTable::id;
 
-    [[nodiscard]] std::shared_ptr<XudpSession> Find(const XudpKey& key) const {
-        const auto found = sessions_.find(key);
-        return found == sessions_.end() ? nullptr : found->second;
-    }
-    [[nodiscard]] bool Full() const noexcept { return sessions_.size() >= kMaxFlows; }
-    [[nodiscard]] bool Stopping() const noexcept { return stopping_; }
+XudpSessionTable::~XudpSessionTable() {
+    common::ExecutionServiceCache<XudpSessionTable>::Invalidate();
+}
 
-    void Insert(const XudpKey& key, std::shared_ptr<XudpSession> session) {
-        sessions_.insert_or_assign(key, std::move(session));
-    }
-    void Erase(const XudpKey& key, const XudpSession* session) noexcept {
-        const auto found = sessions_.find(key);
-        if (found == sessions_.end() || found->second.get() != session) return;
-        sessions_.erase(found);
-        common::MaybeShrinkHashContainer(sessions_);
-    }
+std::shared_ptr<XudpSession> XudpSessionTable::Find(const XudpKey& key) const {
+    const auto found = sessions_.find(key);
+    return found == sessions_.end() ? nullptr : found->second;
+}
 
-    void Spawn(net::any_io_executor executor, net::awaitable<void> task,
-               common::CancellationSource& cancellation) {
-        if (stopping_) throw IoSystemError(io_error::operation_aborted);
-        if (!tasks_) tasks_.emplace(std::move(executor));
-        tasks_->Spawn(std::move(task), &cancellation);
-    }
+std::shared_ptr<XudpSession> XudpSessionTable::Reserve(
+    const XudpDispatchEnvironment& environment, const common::Context& sub_ctx,
+    const XudpKey& key, XudpRelay* relay) {
+    if (Full()) return {};
+    auto flow = std::make_shared<XudpSession>(environment, sub_ctx, key, relay, *this);
+    if (!sessions_.try_emplace(key, flow).second) return {};
+    return flow;
+}
 
-    void RequestStop() noexcept {
-        stopping_ = true;
-        std::vector<std::shared_ptr<XudpSession>> open;
-        try {
-            open.reserve(sessions_.size());
-            for (const auto& [key, session] : sessions_) {
-                (void)key;
-                open.push_back(session);
-            }
-        } catch (...) {
-            // Without room for the snapshot, close them in place.
-            while (!sessions_.empty()) sessions_.begin()->second->Close();
-            return;
-        }
-        for (const auto& session : open) session->Close();
-    }
+void XudpSessionTable::Erase(const XudpKey& key, const XudpSession* session) noexcept {
+    const auto found = sessions_.find(key);
+    if (found == sessions_.end() || found->second.get() != session) return;
+    sessions_.erase(found);
+    common::MaybeShrinkHashContainer(sessions_);
+}
 
-    net::awaitable<void> Join() {
-        stopping_ = true;
-        if (tasks_) {
-            co_await tasks_->AsyncJoin();
-            tasks_.reset();
-        }
-    }
+void XudpSessionTable::Spawn(net::any_io_executor executor, net::awaitable<void> task,
+                             common::CancellationSource& cancellation) {
+    if (stopping_) throw IoSystemError(io_error::operation_aborted);
+    if (!tasks_) tasks_.emplace(std::move(executor));
+    tasks_->Spawn(std::move(task), &cancellation);
+}
 
-    ~XudpSessionTable() override {
-        common::ExecutionServiceCache<XudpSessionTable>::Invalidate();
+void XudpSessionTable::RequestStop() noexcept {
+    stopping_ = true;
+    // Unlink before notifying carriers; their cancellation can re-enter.
+    decltype(sessions_) open;
+    open.swap(sessions_);
+    for (const auto& [key, session] : open) {
+        (void)key;
+        session->Close();
     }
+}
 
-private:
-    void shutdown() override {
-        common::ExecutionServiceCache<XudpSessionTable>::Invalidate();
-        // Reached only without a Worker stop: the sub-sessions a flow points
-        // to may be gone, so flows are dropped without calling them.
-        auto sessions = std::move(sessions_);
-        sessions_.clear();
-        for (auto& [key, session] : sessions) {
-            (void)key;
-            session->Abandon();
-        }
-        sessions.clear();
+net::awaitable<void> XudpSessionTable::Join() {
+    RequestStop();
+    if (tasks_) {
+        co_await tasks_->AsyncJoin();
         tasks_.reset();
     }
+}
 
-    std::unordered_map<XudpKey, std::shared_ptr<XudpSession>, XudpKeyHash> sessions_;
-    std::optional<common::ResidentTaskGroup> tasks_;
-    bool stopping_ = false;
-};
-
-net::execution_context::id XudpSessionTable::id;
+void XudpSessionTable::shutdown() {
+    common::ExecutionServiceCache<XudpSessionTable>::Invalidate();
+    // Without a Worker stop the sub-sessions a flow points to may be gone.
+    for (const auto& [key, session] : sessions_) {
+        (void)key;
+        session->Abandon();
+    }
+    sessions_.clear();
+    tasks_.reset();
+}
 
 XudpSession::XudpSession(const XudpDispatchEnvironment& environment,
                          const common::Context& sub_ctx, const XudpKey& key,
@@ -350,7 +327,15 @@ net::awaitable<void> XudpSession::Run(std::shared_ptr<XudpSession> self) {
             admission_, dispatcher_, io_context_, policy_,
             std::move(request), ctx_, stats_, timeouts_);
     } catch (...) {
-        LOG_CONN_DEBUG(ctx_, "XUDP flow dispatch failed with an exception");
+        const auto error = app::ClassifyInboundAdmissionException(std::current_exception());
+        (void)app::RejectInbound(stats_, nullptr, error);
+        if (error != common::ErrorCode::CANCELLED) {
+            try {
+                LOG_CONN_WARN(ctx_, "XUDP dispatch failed > {}", common::ErrorCodeToString(error));
+            } catch (...) {
+                // A diagnostic allocation failure must not stop sibling flows.
+            }
+        }
     }
     self->Close();
 }
@@ -368,7 +353,7 @@ void XudpSession::Close() noexcept {
     WakeReader();
     WakeCarrier();
     table_.Erase(key_, this);
-    ownership.Release();
+    ownership.reset();
     if (relay_ && token != 0) relay_->ReleaseToken(std::exchange(token, 0));
 }
 
@@ -376,7 +361,7 @@ void XudpSession::DetachCurrentAttachment() noexcept {
     if (auto* client = std::exchange(local_, nullptr)) {
         client->ForgetReplyRoom();
         client->Release();
-        (void)reply_room_signal_.try_send(IoErrorCode{});
+        common::TrySendNoexcept(reply_room_signal_);
     }
     if (remote_) {
         const auto remote = *std::exchange(remote_, std::nullopt);
@@ -412,7 +397,7 @@ void XudpSession::DetachLocal(XudpClient& client) noexcept {
     if (local_ != &client) return;
     client.ForgetReplyRoom();
     local_ = nullptr;
-    (void)reply_room_signal_.try_send(IoErrorCode{});
+    common::TrySendNoexcept(reply_room_signal_);
     Unattached();
 }
 
@@ -792,18 +777,18 @@ net::awaitable<void> CarryLocal(std::shared_ptr<XudpSession> flow, XudpClient& c
     if (flow->Closed()) co_return;
     flow->AttachLocal(client);
     if (flow->Closed()) co_return;
-    try {
-        for (;;) {
-            auto datagram = co_await uplink.ReadMultiBuffer();
-            if (datagram.empty()) break;
-            if (!flow->UplinkReady(datagram, uplink.Cancellation()) &&
-                !co_await flow->AwaitUplinkRoom(datagram, uplink.Cancellation())) break;
-            flow->PushUplink(std::move(datagram));
-        }
-    } catch (...) {
-        // Cancelled: the flow moved on or the Mux connection ended.
+    struct Detach {
+        XudpSession& flow;
+        XudpClient& client;
+        ~Detach() { flow.DetachLocal(client); }
+    } detach{*flow, client};
+    for (;;) {
+        auto datagram = co_await uplink.ReadMultiBuffer();
+        if (datagram.empty()) break;
+        if (!flow->UplinkReady(datagram, uplink.Cancellation()) &&
+            !co_await flow->AwaitUplinkRoom(datagram, uplink.Cancellation())) break;
+        flow->PushUplink(std::move(datagram));
     }
-    flow->DetachLocal(client);
 }
 
 // Same toward a flow of another Worker. False when that Worker refused the
@@ -816,75 +801,98 @@ net::awaitable<bool> CarryRemote(XudpRelay& relay, uint32_t owner, uint64_t toke
         const XudpRelay::Attachment& attachment;
         ~CloseAttachment() { relay.Close(attachment); }
     } close{relay, attachment};
-    if (!co_await relay.AwaitAttached(attachment, uplink.Cancellation())) {
-        co_return uplink.Cancellation().Stopped();
-    }
-    try {
-        for (;;) {
-            auto datagram = co_await uplink.ReadMultiBuffer();
-            if (datagram.empty()) break;
-            relay.SendUplink(attachment, std::move(datagram));
-        }
-    } catch (...) {
-        // Cancelled: the flow moved on or the Mux connection ended.
+    if (!co_await relay.AwaitAttached(attachment, uplink.Cancellation())) co_return false;
+    for (;;) {
+        auto datagram = co_await uplink.ReadMultiBuffer();
+        if (datagram.empty()) break;
+        relay.SendUplink(attachment, std::move(datagram));
     }
     co_return true;
 }
 
 }  // namespace
 
-net::awaitable<bool> RunXudpSubSession(
+net::awaitable<XudpSubSessionResult> RunXudpSubSession(
     const XudpDispatchEnvironment& environment, common::Context& sub_ctx,
     XudpGlobalId global_id, XudpClient& client, transport::MultiBufferReader& uplink) {
+    using Result = XudpSubSessionResult;
     auto& table = common::ExecutionServiceCache<XudpSessionTable>::Use(environment.io_context);
     auto* relay = common::FindWorkerMesh<XudpRelay>(environment.io_context);
+    auto& coordinator = environment.admission.coordinator;
+    if (!relay && coordinator.WorkerCount() > 1) co_return Result::Rejected;
     const auto key = MakeXudpKey(sub_ctx, global_id);
-    // A claim lost to a flow that ends at once is retried; a flow keeps
-    // ending under it only on a misbehaving client.
+    const auto cancellation = co_await net::this_coro::cancellation_state;
+    const auto cancelled = [&]() noexcept {
+        return table.Stopping() || uplink.Cancellation().Stopped() ||
+            cancellation.cancelled() != net::cancellation_type::none;
+    };
+
+    // A flow can end between its directory lookup and the attachment.
     for (int attempt = 0; attempt < 3; ++attempt) {
-        if (table.Stopping()) co_return false;
-        if (auto flow = table.Find(key); flow && !flow->Closed()) {
-            co_await CarryLocal(std::move(flow), client, uplink);
-            co_return true;
+        if (cancelled()) co_return Result::Cancelled;
+        auto local = table.Find(key);
+        if (local && !local->Pending()) {
+            co_await CarryLocal(std::move(local), client, uplink);
+            co_return Result::Served;
         }
-        if (table.Full()) co_return false;
-        auto flow = std::make_shared<XudpSession>(environment, sub_ctx, key, relay, table);
+
+        // The first local candidate already reserved this key before yielding.
+        // A competing carrier may look up its owner but cannot launch a second
+        // candidate, or mistake the pending row for an admitted flow.
+        const bool competing = static_cast<bool>(local);
+        local.reset();
+        struct Candidate {
+            std::shared_ptr<XudpSession> flow;
+            ~Candidate() { if (flow) flow->Close(); }
+        } candidate{competing ? nullptr : table.Reserve(environment, sub_ctx, key, relay)};
+        auto& flow = candidate.flow;
         if (relay) {
-            // Bound before the directory can announce it: an attachment from
-            // another Worker may arrive before the claim returns here.
-            flow->token = relay->ReserveToken(*flow);
-            auto claim = co_await app::ClaimSessionOwner(
-                environment.admission.coordinator, key,
-                app::SessionOwner{relay->Index(), flow->token});
-            if (claim.owner.worker != relay->Index() || claim.owner.token != flow->token) {
-                // Never announced: nothing attached to this candidate.
-                relay->ReleaseToken(std::exchange(flow->token, 0));
-                flow.reset();
-                if (claim.owner.worker == relay->Index()) continue;
-                if (uplink.Cancellation().Stopped()) co_return true;
-                if (co_await CarryRemote(*relay, claim.owner.worker, claim.owner.token,
-                                         client, uplink)) {
-                    co_return true;
+            std::optional<app::SessionOwner> offer;
+            if (flow) {
+                flow->token = relay->ReserveToken(*flow);
+                offer = app::SessionOwner{relay->Index(), flow->token};
+            }
+            auto claim = co_await app::ClaimSessionOwner(coordinator, key, offer);
+            if (const auto* failure = std::get_if<std::exception_ptr>(&claim))
+                std::rethrow_exception(*failure);
+            if (cancelled()) co_return Result::Cancelled;
+            if (const auto* rejection = std::get_if<app::SessionClaimRejection>(&claim)) {
+                if (*rejection == app::SessionClaimRejection::Cancelled)
+                    co_return Result::Cancelled;
+                if (*rejection != app::SessionClaimRejection::NoLocalCapacity)
+                    co_return Result::Rejected;
+                if (competing || !table.Full() || table.Find(key)) continue;
+                co_return Result::PlainUdp;
+            }
+            if (const auto* owner = std::get_if<app::SessionOwner>(&claim)) {
+                if (flow) {
+                    flow->Close();
+                    flow.reset();
                 }
+                if (owner->worker == relay->Index()) continue;
+                if (co_await CarryRemote(*relay, owner->worker, owner->token, client, uplink))
+                    co_return Result::Served;
+                if (cancelled()) co_return Result::Cancelled;
                 continue;
             }
-            flow->ownership = std::move(claim.ownership);
-            if (table.Stopping()) {
-                flow->Close();
-                co_return false;
-            }
+            flow->ownership.emplace(std::get<app::SessionOwnership>(std::move(claim)));
+        } else if (!flow) {
+            co_return Result::PlainUdp;
         }
-        table.Insert(key, flow);
-        try {
-            flow->Start();
-        } catch (...) {
-            flow->Close();
-            throw;
+
+        flow->Start();
+        // A later carrier may already have attached through the announced
+        // token while our own answer was queued. Do not take it back from it.
+        if (flow->AttachedRemotely()) {
+            flow.reset();
+            co_return Result::Served;
         }
-        co_await CarryLocal(std::move(flow), client, uplink);
-        co_return true;
+        auto carry = CarryLocal(flow, client, uplink);
+        flow.reset();
+        co_await std::move(carry);
+        co_return Result::Served;
     }
-    co_return false;
+    co_return Result::Rejected;
 }
 
 void StopXudpSessions(net::io_context& io_context) noexcept {

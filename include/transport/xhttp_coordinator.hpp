@@ -6,6 +6,11 @@
 
 namespace transport {
 
+class XHttpSessionDirectory;
+using XHttpDirectoryPtr =
+    std::unique_ptr<XHttpSessionDirectory, void (*)(XHttpSessionDirectory*) noexcept>;
+[[nodiscard]] XHttpDirectoryPtr MakeXHttpSessionDirectory();
+
 // Narrow coordinator contract for cross-Worker XHTTP session ownership lookup
 // and cleanup, implemented by app::GroupCoordinator without exposing app/* to
 // the transport layer.
@@ -21,14 +26,9 @@ public:
         void (*complete)(ReservedCleanup*) noexcept = nullptr;
     };
 
-    struct DirectoryService {
-        virtual ~DirectoryService() noexcept = default;
-    };
-
     virtual ~XHttpSessionCoordinator() noexcept = default;
-    [[nodiscard]] virtual bool HasServices() const noexcept = 0;
-    [[nodiscard]] virtual DirectoryService* FindOrCreateXHttpDirectory(
-        std::unique_ptr<DirectoryService> (*create)()) = 0;
+    // Coordinator executor only. Null after the final reserved cleanup has drained.
+    [[nodiscard]] virtual XHttpSessionDirectory* XHttpDirectory() noexcept = 0;
     virtual net::awaitable<void> RunOnCoordinator(Operation& op) = 0;
     virtual void PostReservedCleanup(ReservedCleanup* node) noexcept = 0;
 };

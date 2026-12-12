@@ -441,7 +441,6 @@ TEST(XhttpSessionLifecycle, CrossWorkerUploadReachesDownlinkSession) {
     auto stop_future = net::co_spawn(control, [&]() -> net::awaitable<void> {
         coordinator->CloseAdmission();
         co_await coordinator->AsyncJoin();
-        coordinator->ReleaseServices();
         co_await coordinator->Finalize();
     }, net::use_future);
     stop_future.get();

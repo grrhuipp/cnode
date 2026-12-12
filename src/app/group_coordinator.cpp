@@ -1,4 +1,5 @@
 #include "app/group_coordinator.hpp"
+#include "app/rate_limiter.hpp"
 #include "common/error.hpp"
 
 #include <asio/this_coro.hpp>
@@ -8,6 +9,7 @@
 #include <unistd.h>
 #include <cerrno>
 #include <atomic>
+#include <stdexcept>
 #include <system_error>
 
 
@@ -31,33 +33,40 @@ struct app::GroupCoordinator::ReservedState {
 
 namespace app {
 
-GroupCoordinator::GroupCoordinator(net::io_context& io, size_t capacity)
-    : reactor_(io), mailbox_(io, capacity),
-      reserved_(std::make_unique<ReservedState>(io)) {}
+struct GroupCoordinator::Services {
+    Services(GroupCoordinator& owner, CoordinatorConfig&& config)
+        : protocols(std::move(config.protocols)), limiter(config.limits, owner),
+          sessions(config.session_capacity) {}
+
+    proxy::CoordinatorServicesPtr protocols;
+    ConnectionLimiter limiter;
+    OnlineDeviceCounts devices;
+    SessionOwnerDirectory sessions;
+    transport::XHttpDirectoryPtr xhttp = transport::MakeXHttpSessionDirectory();
+};
+
+GroupCoordinator::GroupCoordinator(net::io_context& io, CoordinatorConfig config)
+    : reactor_(io), mailbox_(io, config.capacity),
+      reserved_(std::make_unique<ReservedState>(io)),
+      services_(std::make_unique<Services>(*this, std::move(config))) {}
 
 GroupCoordinator::~GroupCoordinator() {
     if (reserved_->started.load(std::memory_order_relaxed) && !reserved_->joined)
         common::FailRuntime("group-coordinator", "reserved controls were not joined");
     DrainReserved();
-    ReleaseServices();
 }
 
-void GroupCoordinator::ReleaseServices() noexcept {
-    {
-        std::scoped_lock lock(limiter_mutex_);
-        connection_limiter_.reset();
-    }
-    services_active_ = false;
-    xhttp_directory_.reset();
-    while (!services_.empty()) services_.pop_back();
+ConnectionLimiter& GroupCoordinator::Limiter() noexcept { return services_->limiter; }
+OnlineDeviceCounts& GroupCoordinator::DeviceCounts() noexcept { return services_->devices; }
+SessionOwnerDirectory& GroupCoordinator::SessionOwners() noexcept { return services_->sessions; }
+
+proxy::CoordinatorServices& GroupCoordinator::Protocols() {
+    if (!services_->protocols) throw std::logic_error("missing coordinator protocol services");
+    return *services_->protocols;
 }
 
-transport::XHttpSessionCoordinator::DirectoryService*
-GroupCoordinator::FindOrCreateXHttpDirectory(
-    std::unique_ptr<DirectoryService> (*create)()) {
-    if (!services_active_) return nullptr;
-    if (!xhttp_directory_) xhttp_directory_ = create();
-    return xhttp_directory_.get();
+transport::XHttpSessionDirectory* GroupCoordinator::XHttpDirectory() noexcept {
+    return services_ ? services_->xhttp.get() : nullptr;
 }
 
 net::awaitable<void> GroupCoordinator::RunOnCoordinator(Operation& op) {
@@ -158,6 +167,8 @@ net::awaitable<void> GroupCoordinator::AsyncJoin() {
 net::awaitable<void> GroupCoordinator::Finalize() {
     co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
     if (reserved_->joined) co_return;
+    if (!mailbox_.IsClosed() || mailbox_.Outstanding() != 0)
+        throw std::logic_error("finalizing coordinator before admission drained");
     reserved_->stopping = true;
     IoErrorCode error;
     if (reserved_->started.load(std::memory_order_relaxed)) {
@@ -166,6 +177,7 @@ net::awaitable<void> GroupCoordinator::Finalize() {
     }
     DrainReserved();
     reserved_->joined = true;
+    services_.reset();
 }
 
 }  // namespace app

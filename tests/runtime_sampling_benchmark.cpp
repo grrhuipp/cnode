@@ -15,7 +15,10 @@
 #include <cinttypes>
 #include <cstdio>
 #include <ctime>
+#include <span>
 #include <tuple>
+#include <variant>
+#include <vector>
 #include <asio/steady_timer.hpp>
 
 namespace {
@@ -44,7 +47,7 @@ TEST_P(RuntimeSamplingBenchmark, EstablishedVlessSessions) {
         const auto idle_rss = ResidentBytes();
         constexpr size_t warmup = 16;
         for (size_t index = 0; index < warmup; ++index)
-            (void)fixture.worker.CollectRuntimeStats(resources);
+            (void)fixture.worker->CollectRuntimeStats(resources);
         std::vector<double> latency(rounds);
         const auto warm_rss = ResidentBytes();
         benchmark::AllocationCounts counts;
@@ -55,7 +58,7 @@ TEST_P(RuntimeSamplingBenchmark, EstablishedVlessSessions) {
             benchmark::AllocationCountScope allocation_scope(counts);
             for (size_t index = 0; index < rounds; ++index) {
                 const auto sample_start = std::chrono::steady_clock::now();
-                const auto sample = fixture.worker.CollectRuntimeStats(resources);
+                const auto sample = fixture.worker->CollectRuntimeStats(resources);
                 latency[index] = std::chrono::duration<double, std::nano>(
                     std::chrono::steady_clock::now() - sample_start).count();
                 Require(sample.active_connections == sessions && sample.stats.connections_total == sessions,
@@ -92,4 +95,67 @@ TEST_P(RuntimeSamplingBenchmark, EstablishedVlessSessions) {
 INSTANTIATE_TEST_SUITE_P(SessionCountsAndRounds, RuntimeSamplingBenchmark,
     testing::Combine(testing::Values(size_t{0}, size_t{1}, size_t{64}, size_t{512}),
                      testing::Values(size_t{64}, size_t{256}), testing::Bool()));
+
+// 单执行器便于完整统计主控与 Worker 两侧分配。计时含两次真实邮箱投递，
+// 不含静态安装、旧连接转发及新凭据回环认证，不代表跨线程唤醒延迟。
+class WorkerUserPublicationBenchmark : public testing::TestWithParam<size_t> {};
+
+TEST_P(WorkerUserPublicationBenchmark, ReplaceOneTag) {
+    using Store = app::UserStore;
+    struct Restore {
+        Store::PublishedSnapshot original = Store::CaptureSnapshot();
+        ~Restore() { Store::CommitSnapshot(std::move(original)); }
+    } restore;
+    const auto others = GetParam();
+    app::UserSet users = app::PreparedVlessUsers{app::PreparedVlessUser{
+        .uuid_bytes = runtime_sampling::kUuid, .flow = {}, .profile = {.user_id = 1, .email = {}}}};
+    auto& uuid = std::get<app::PreparedVlessUsers>(users).front().uuid_bytes;
+    std::vector<std::string> tags;
+    std::vector<Store::UserUpdate> initial;
+    tags.reserve(others);
+    initial.reserve(others);
+    for (size_t i = 0; i < others; ++i) {
+        tags.push_back("worker-account/" + std::to_string(i));
+        initial.push_back({tags.back(), users});
+    }
+    Store::CommitSnapshot(Store::PrepareUsers(initial));
+    runtime_sampling::Fixture fixture;
+    fixture.Run([&]() -> net::awaitable<void> {
+        co_await fixture.Open();
+        const std::span workers(&fixture.worker, 1);
+        const bool stopping = false;
+        const app::WorkerPublication plan{.tag = "sampling", .previous_tag = "sampling", .rules = {}};
+        const auto publish = [&]() -> net::awaitable<void> {
+            ++uuid.front();
+            auto candidate = Store::StageTagUsers(plan.tag, Store::BuildTagUsers(users));
+            auto gate = std::make_shared<app::Publication>();
+            const auto prepared = co_await app::PreparePublicationOnWorkers(
+                workers, gate, plan, candidate, stopping);
+            Require(prepared.failure == app::InboundInstallFailure::None, "user publication failed");
+            gate->Commit(std::move(candidate));
+            co_await app::FinishPublicationOnWorkers(
+                fixture.io.get_executor(), workers, *gate, stopping);
+        };
+        constexpr size_t warmup = 8;
+        constexpr size_t rounds = 128;
+        for (size_t i = 0; i < warmup; ++i) co_await publish();
+        benchmark::AllocationCounts counts;
+        const auto start = std::chrono::steady_clock::now();
+        {
+            benchmark::AllocationCountScope scope(counts);
+            for (size_t i = 0; i < rounds; ++i) co_await publish();
+        }
+        const auto elapsed = std::chrono::duration<double, std::nano>(
+            std::chrono::steady_clock::now() - start).count();
+        co_await fixture.Transfer(0, 127, 61);
+        co_await fixture.Open(uuid);
+        std::printf("user-publication other_tags=%zu workers=1 rounds=%zu warmup=%zu "
+                    "scope=global_worker_mailbox_commit_finish wall_ns_per_update=%.3f "
+                    "cxx_new_calls=%" PRIu64 " cxx_new_bytes=%" PRIu64 "\n",
+                    others, rounds, warmup, elapsed / rounds, counts.cpp_calls, counts.cpp_bytes);
+    });
+}
+
+INSTANTIATE_TEST_SUITE_P(OtherTags, WorkerUserPublicationBenchmark,
+    testing::Values(size_t{0}, size_t{1024}));
 } // namespace

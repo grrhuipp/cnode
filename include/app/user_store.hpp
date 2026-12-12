@@ -342,7 +342,8 @@ public:
     [[nodiscard]] static PublishedSnapshot PrepareClearUsers(
         UserProtocol protocol, std::string_view tag);
     static void CommitSnapshot(PublishedSnapshot snapshot) noexcept;
-    [[nodiscard]] static WorkerView PrepareWorkerView(PublishedSnapshot snapshot);
+    // Full install for a new Worker. Subsequent publications use WorkerViews::Stage.
+    [[nodiscard]] static WorkerView PrepareWorkerView(const PublishedSnapshot& snapshot);
     [[nodiscard]] static size_t TotalUsers();
 
     struct UserUpdate {
@@ -360,7 +361,9 @@ public:
         WorkerViews& operator=(const WorkerViews&) = delete;
 
         void Install(WorkerView current) noexcept { current_ = std::move(current); }
-        void Stage(WorkerView candidate, const Publication& publication) noexcept;
+        // On the owner executor, after finishing any previous publication.
+        // Throws before staging on allocation failure. The gate outlives Finish.
+        void Stage(const Snapshot& snapshot, const Publication& publication);
         void Finish() noexcept;
         // Retiring datagram decoders must not see new credentials, even when
         // the old protocol/tag had no users.

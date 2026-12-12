@@ -1,6 +1,7 @@
 #include "mux_server.hpp"
 #include "common/mux_codec.hpp"
 #include "app/relay.hpp"
+#include "app/inbound_admission.hpp"
 #include "../inbound_process.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "app/stats.hpp"
@@ -783,12 +784,21 @@ net::awaitable<void> RunSubDispatch(
     };
 
     try {
-        if (global_id && co_await RunXudpSubSession(
+        if (global_id) {
+            const auto outcome = co_await RunXudpSubSession(
                 XudpDispatchEnvironment{io_context, dispatcher, settings.dispatch_policy,
                     environment, stats, timeouts, settings.inbound_owner},
-                sub->ctx, *global_id, static_cast<UdpSubState&>(*sub), *sub)) {
-            sub->MarkDispatchDone();
-            co_return;
+                sub->ctx, *global_id, static_cast<UdpSubState&>(*sub), *sub);
+            if (outcome != XudpSubSessionResult::PlainUdp) {
+                if (outcome == XudpSubSessionResult::Rejected) {
+                    stats.OnError();
+                    sub->Reject();
+                } else if (outcome == XudpSubSessionResult::Cancelled) {
+                    sub->Cancel();
+                }
+                sub->MarkDispatchDone();
+                co_return;
+            }
         }
         routing::DispatchRequest request{link};
         request.udp_carrier = routing::UdpCarrier::PerPacketLink;
@@ -798,8 +808,18 @@ net::awaitable<void> RunSubDispatch(
             sub->Reject();
         }
     } catch (...) {
-        LOG_CONN_DEBUG(sub->ctx, "sub-session dispatch failed with an exception");
-        sub->Cancel();
+        const auto error = app::ClassifyInboundAdmissionException(std::current_exception());
+        if (error == common::ErrorCode::CANCELLED) {
+            sub->Cancel();
+        } else {
+            sub->Reject();
+            (void)app::RejectInbound(stats, nullptr, error);
+            try {
+                LOG_CONN_WARN(sub->ctx, "Mux sub-session failed > {}", common::ErrorCodeToString(error));
+            } catch (...) {
+                // Do not let diagnostic allocation failure cancel the carrier.
+            }
+        }
     }
 
     sub->MarkDispatchDone();

@@ -1,21 +1,136 @@
 #include "app/udp_ingress.hpp"
 #include "proxy/mux/xudp.hpp"
+#include "worker_coordinator_fixture.hpp"
 
 #include <gtest/gtest.h>
+#include <asio/bind_cancellation_slot.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/post.hpp>
+#include <asio/use_future.hpp>
 
 #include <array>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
+#include <new>
 #include <optional>
+#include <thread>
 #include <utility>
+#include <variant>
 
 namespace {
 
 using namespace std::chrono_literals;
+
+TEST(SessionOwnerDirectory, RacingWorkersShareOneOwnerEvenAtCapacity) {
+    net::io_context control, first, second;
+    WorkerCoordinatorFixture fixture(control, {}, 1);
+    auto& coordinator = *fixture.Get();
+    coordinator.RegisterWorker();
+    coordinator.RegisterWorker();
+    const app::SessionOwnerKey key{1};
+    const app::SessionOwner left{0, 11}, right{1, 22};
+    auto a = net::co_spawn(first, app::ClaimSessionOwner(coordinator, key, left), net::use_future);
+    auto b = net::co_spawn(second, app::ClaimSessionOwner(coordinator, key, right), net::use_future);
+
+    // Neither Worker can observe an answer before both claims have been sent.
+    std::barrier phase(3);
+    const auto worker = [&phase](net::io_context& io) {
+        phase.arrive_and_wait();
+        io.poll();
+        phase.arrive_and_wait();
+        io.run();
+    };
+    {
+        std::jthread first_thread(worker, std::ref(first));
+        std::jthread second_thread(worker, std::ref(second));
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+        control.poll();
+    }
+    auto first_result = a.get();
+    auto second_result = b.get();
+    const bool first_won = std::holds_alternative<app::SessionOwnership>(first_result);
+    auto& winner = first_won ? first_result : second_result;
+    auto& other = first_won ? second_result : first_result;
+    ASSERT_TRUE(std::holds_alternative<app::SessionOwnership>(winner));
+    ASSERT_TRUE(std::holds_alternative<app::SessionOwner>(other));
+    EXPECT_EQ(std::get<app::SessionOwner>(other), first_won ? left : right);
+
+    const auto claim = [&](app::SessionOwnerKey id, app::SessionOwner owner) {
+        auto answer = net::co_spawn(control,
+            app::ClaimSessionOwner(coordinator, id, owner), net::use_future);
+        control.poll();
+        return answer.get();
+    };
+    const auto same = claim(key, first_won ? left : right);
+    EXPECT_TRUE(std::holds_alternative<app::SessionOwner>(same));
+    const app::SessionOwnerKey next{2};
+    EXPECT_EQ(std::get<app::SessionClaimRejection>(claim(next, right)),
+              app::SessionClaimRejection::DirectoryFull);
+    winner = app::SessionClaimRejection::Cancelled;
+    EXPECT_TRUE(std::holds_alternative<app::SessionOwnership>(claim(next, right)));
+}
+
+TEST(SessionOwnerDirectory, CancellationAfterRegistrationReturnsTheUndeliveredLease) {
+    net::io_context control, worker;
+    WorkerCoordinatorFixture fixture(control);
+    auto& coordinator = *fixture.Get();
+    const app::SessionOwnerKey key{3};
+    const app::SessionOwner owner{0, 7};
+    net::cancellation_signal cancellation;
+    std::optional<app::SessionClaim> result;
+    net::co_spawn(worker, app::ClaimSessionOwner(coordinator, key, owner),
+        net::bind_cancellation_slot(cancellation.slot(),
+            [&](std::exception_ptr error, app::SessionClaim answer) {
+                EXPECT_FALSE(error);
+                result.emplace(std::move(answer));
+            }));
+    worker.poll();
+    // The cancellation runs on the caller after registration but ahead of
+    // the result the coordinator is about to enqueue behind it.
+    net::post(worker, [&cancellation] { cancellation.emit(net::cancellation_type::terminal); });
+    control.poll();
+    worker.poll();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(std::get<app::SessionClaimRejection>(*result),
+              app::SessionClaimRejection::Cancelled);
+    auto retry = net::co_spawn(control,
+        app::ClaimSessionOwner(coordinator, key, owner), net::use_future);
+    control.poll();
+    EXPECT_TRUE(std::holds_alternative<app::SessionOwnership>(retry.get()));
+}
+
+TEST(SessionOwnerDirectory, FailedRegistrationDoesNotOccupyTheKeyOrHideTheError) {
+    net::io_context control, worker;
+    WorkerCoordinatorFixture fixture(control);
+    auto& coordinator = *fixture.Get();
+    coordinator.Start();
+    control.poll();
+    const app::SessionOwnerKey key{4};
+    const app::SessionOwner owner{0, 9};
+    auto result = net::co_spawn(worker, app::ClaimSessionOwner(coordinator, key, owner),
+                                net::use_future);
+    worker.poll();
+    {
+        common::ScopedOperatorNewProcessFault fault;
+        common::reject_next_process_allocation = true;
+        control.poll();
+        common::reject_next_process_allocation = false;
+    }
+    worker.poll();
+    auto failure = result.get();
+    ASSERT_TRUE(std::holds_alternative<std::exception_ptr>(failure));
+    EXPECT_THROW(std::rethrow_exception(std::get<std::exception_ptr>(failure)), std::bad_alloc);
+    auto retry = net::co_spawn(control,
+        app::ClaimSessionOwner(coordinator, key, owner), net::use_future);
+    control.poll();
+    EXPECT_TRUE(std::holds_alternative<app::SessionOwnership>(retry.get()));
+}
 
 // Two Workers' io_contexts driven on the test thread. The second one is
 // not polled while a test floods it: its rings fill, so every further

@@ -1,7 +1,6 @@
 #include "app/rate_limiter.hpp"
 #include "connection_limiter_core.hpp"
 
-#include <stdexcept>
 #include <utility>
 
 namespace app {
@@ -19,8 +18,8 @@ const char* ConnectionLimiter::RejectReasonToString(RejectReason reason) noexcep
 // 族底座计数：物理连接存活时，底座由物理连接与首个并发子流共用；之后每个
 // 并发子流各加一份。最后一个持有者退出时归还底座。
 void ConnectionLimiter::Return::Invoke() noexcept {
-    if (!admitted) return;
-    auto& core = *owner->core_;
+    if (!coordinator->HasServices()) return;
+    auto& core = *coordinator->Limiter().core_;
     if (ip_hash) core.ReleaseHash(ip_hash);
     if (physical) {
         family->physical = false;
@@ -36,23 +35,9 @@ void ConnectionLimiter::Return::Invoke() noexcept {
     }
 }
 
-std::shared_ptr<ConnectionLimiter> ConnectionLimiter::Acquire(
-    const RateLimitConfig& config, std::shared_ptr<GroupCoordinator> coordinator) {
-    if (!coordinator) throw std::invalid_argument("missing admission coordinator");
-    auto* target = coordinator.get();
-    return target->AcquireConnectionLimiter([&config, coordinator = std::move(coordinator)]() mutable {
-        return std::shared_ptr<ConnectionLimiter>(
-            new ConnectionLimiter(config, std::move(coordinator)));
-    });
-}
-
-ConnectionLimiter::ConnectionLimiter(
-    const RateLimitConfig& config, std::shared_ptr<GroupCoordinator> coordinator)
-    : config_(config),
-      core_(std::make_unique<ConnectionLimiterCore>(config)),
-      coordinator_(std::move(coordinator)) {
-    if (!coordinator_) throw std::invalid_argument("missing admission coordinator");
-}
+ConnectionLimiter::ConnectionLimiter(const RateLimitConfig& config, GroupCoordinator& coordinator)
+    : config_(config), core_(std::make_unique<ConnectionLimiterCore>(config)),
+      coordinator_(coordinator) {}
 
 ConnectionLimiter::~ConnectionLimiter() = default;
 
@@ -60,7 +45,7 @@ std::optional<net::awaitable<ConnectionLimiter::Admission>> ConnectionLimiter::T
     ReservationRequest request) {
     const bool ban_configured = request.check_ban && core_->TracksAuthBan() && !request.ip.empty();
     const bool has_active_ban = ban_configured && core_->HasActiveIpBan();
-    const bool tracks_ban = has_active_ban || (ban_configured && coordinator_->AdmissionClosed());
+    const bool tracks_ban = has_active_ban || (ban_configured && coordinator_.AdmissionClosed());
     const bool tracks_connections =
         core_->TracksGlobalConnections() || core_->TracksIpConnections();
     if (request.scope == ReservationScope::Physical ||
@@ -82,24 +67,24 @@ net::awaitable<ConnectionLimiter::Admission> ConnectionLimiter::ReservePhysical(
     std::string_view tag, std::string_view ip, bool check_ban, bool client_ip) {
     const auto ban_key = check_ban ? core_->ComputeIpBanKey(tag, ip) : std::nullopt;
     if (!core_->TracksGlobalConnections() && !core_->TracksIpConnections()) {
-        return coordinator_->PostCall(
-            [self = shared_from_this(), ban_key]() {
+        return coordinator_.PostCall(
+            [this, ban_key]() {
                 const auto reason = ban_key
-                    ? self->core_->CheckIPBan(*ban_key)
+                    ? core_->CheckIPBan(*ban_key)
                     : RejectReason::NONE;
                 return Admission{reason, Reservation{}};
             });
     }
     const uint64_t ip_hash = client_ip ? ConnectionLimiterCore::IpHash(ip) : 0;
     auto node = std::make_unique<Return>();
-    node->owner = shared_from_this();
+    node->coordinator = &coordinator_;
     node->family = std::make_shared<Family>();
     node->physical = true;
     auto reservation = Reservation(std::move(node));
-    return coordinator_->PostCall(
-        [reservation = std::move(reservation), ban_key, ip_hash]() mutable {
+    return coordinator_.PostCall(
+        [this, reservation = std::move(reservation), ban_key, ip_hash]() mutable {
             auto& node = *reservation.node_;
-            auto& core = *node.owner->core_;
+            auto& core = *core_;
             if (ban_key) {
                 const auto reason = core.CheckIPBan(*ban_key);
                 if (reason != RejectReason::NONE)
@@ -127,7 +112,7 @@ bool ConnectionLimiter::HasActiveIpBan() const noexcept {
 }
 
 bool ConnectionLimiter::AdmissionClosed() const noexcept {
-    return coordinator_->AdmissionClosed();
+    return coordinator_.AdmissionClosed();
 }
 
 AuthCredentialKey ConnectionLimiter::FingerprintCredential(
@@ -139,7 +124,7 @@ AuthCredentialKey ConnectionLimiter::FingerprintCredential(
 net::awaitable<ConnectionLimiter::RejectReason> ConnectionLimiter::CheckCredential(
     AuthCredentialKey credential) {
     if (!core_->HasActiveCredentialBan()) {
-        if (coordinator_->AdmissionClosed()) {
+        if (coordinator_.AdmissionClosed()) {
             return []() -> net::awaitable<RejectReason> {
                 throw IoSystemError(net::error::operation_aborted);
                 co_return RejectReason::NONE;
@@ -147,9 +132,9 @@ net::awaitable<ConnectionLimiter::RejectReason> ConnectionLimiter::CheckCredenti
         }
         return []() -> net::awaitable<RejectReason> { co_return RejectReason::NONE; }();
     }
-    return coordinator_->PostCall(
-        [self = shared_from_this(), credential] {
-            return self->core_->CheckCredential(credential);
+    return coordinator_.PostCall(
+        [this, credential] {
+            return core_->CheckCredential(credential);
         });
 }
 
@@ -157,7 +142,7 @@ net::awaitable<bool> ConnectionLimiter::IsBanned(std::string_view tag, std::stri
     if (!core_->TracksAuthBan() || ip.empty())
         return []() -> net::awaitable<bool> { co_return false; }();
     if (!core_->HasActiveIpBan()) {
-        if (coordinator_->AdmissionClosed()) {
+        if (coordinator_.AdmissionClosed()) {
             return []() -> net::awaitable<bool> {
                 throw IoSystemError(net::error::operation_aborted);
                 co_return false;
@@ -168,8 +153,8 @@ net::awaitable<bool> ConnectionLimiter::IsBanned(std::string_view tag, std::stri
     const auto ban_key = core_->ComputeIpBanKey(tag, ip);
     if (!ban_key)
         return []() -> net::awaitable<bool> { co_return false; }();
-    return coordinator_->PostCall([self = shared_from_this(), ban_key = *ban_key] {
-        return self->core_->CheckIPBan(ban_key) == RejectReason::IP_BANNED;
+    return coordinator_.PostCall([this, ban_key = *ban_key] {
+        return core_->CheckIPBan(ban_key) == RejectReason::IP_BANNED;
     });
 }
 
@@ -179,8 +164,8 @@ net::awaitable<void> ConnectionLimiter::OnAuthFailTracked(
     const auto ip_ban_key = core_->ComputeIpBanKey(tag, ip);
     if (!ip_ban_key && !credential)
         return []() -> net::awaitable<void> { co_return; }();
-    return coordinator_->PostCall([self = shared_from_this(), ip_ban_key, credential] {
-        self->core_->OnAuthFailTracked(ip_ban_key, credential);
+    return coordinator_.PostCall([this, ip_ban_key, credential] {
+        core_->OnAuthFailTracked(ip_ban_key, credential);
     });
 }
 
@@ -196,14 +181,14 @@ net::awaitable<ConnectionLimiter::Admission> ConnectionLimiter::Reserve(
     const uint64_t ip_hash = core_->TracksIpConnections()
         ? ConnectionLimiterCore::IpHash(ip) : 0;
     auto node = std::make_unique<Return>();
-    node->owner = shared_from_this();
+    node->coordinator = &coordinator_;
     node->family = std::move(family);
     node->child = logical && node->family;
     auto reservation = Reservation(std::move(node));
-    return coordinator_->PostCall([reservation = std::move(reservation),
+    return coordinator_.PostCall([this, reservation = std::move(reservation),
         ip_hash, ban_key]() mutable {
         auto& node = *reservation.node_;
-        auto& core = *node.owner->core_;
+        auto& core = *core_;
         auto* family = node.family.get();
         const bool extra_global = node.child &&
             (family->children != 0 || !family->physical);

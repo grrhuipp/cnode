@@ -17,7 +17,7 @@ namespace {
 
 TEST(ExecutorBenchmark, NativeIoContextDispatch) {
     net::io_context worker;
-    auto coordinator = std::make_shared<app::GroupCoordinator>(worker, 64);
+    auto coordinator = std::make_shared<app::GroupCoordinator>(worker, app::CoordinatorConfig{.capacity = 64});
     coordinator->RegisterWorker();
 
     constexpr std::size_t kIterations = 10000;
@@ -36,7 +36,6 @@ TEST(ExecutorBenchmark, NativeIoContextDispatch) {
         worker,
         [coordinator]() -> net::awaitable<void> {
             co_await coordinator->AsyncJoin();
-            coordinator->ReleaseServices();
             co_await coordinator->Finalize();
         },
         [](std::exception_ptr) {});

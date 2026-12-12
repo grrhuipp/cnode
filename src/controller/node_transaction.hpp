@@ -132,6 +132,41 @@ struct NodeState {
             : fallback_seconds);
 }
 
+// Both operations run on the control loop. Only the push coroutine owns the
+// deadline. A notification merely prompts a re-read of the committed interval;
+// neither preparation nor retirement can suspend reporting on a live node.
+class PanelPushSchedule {
+public:
+    explicit PanelPushSchedule(net::any_io_executor executor) : timer_(std::move(executor)) {}
+    PanelPushSchedule(const PanelPushSchedule&) = delete;
+    PanelPushSchedule& operator=(const PanelPushSchedule&) = delete;
+
+    void Notify() noexcept { timer_.cancel(); }
+
+    net::awaitable<void> Wait(const NodeState& node) {
+        using Clock = std::chrono::steady_clock;
+        const auto cancellation = co_await net::this_coro::cancellation_state;
+        auto due = Clock::time_point::max();
+        for (;;) {
+            if (node.committed) {
+                const auto interval = PanelInterval(node.committed->config.PushInterval,
+                                                    common::kPanelPushInterval);
+                due = std::min(due, Clock::now() + interval);
+            }
+            timer_.expires_at(due);
+            auto [error] = co_await timer_.async_wait(net::as_tuple(net::use_awaitable));
+            if (!error) co_return;
+            if (error != net::error::operation_aborted ||
+                cancellation.cancelled() != net::cancellation_type::none) {
+                throw IoSystemError(error);
+            }
+        }
+    }
+
+private:
+    net::steady_timer timer_;
+};
+
 struct OnlineSnapshot {
     std::vector<api::OnlineUser> entries;
     size_t user_count = 0;
@@ -306,19 +341,15 @@ net::awaitable<void> CleanPendingNodeRuntime(Runtime& runtime, NodeState& state)
 // failure drops that batch per UniProxy additive push semantics.
 class TrafficLedger {
 public:
-    void MergeWorkerDelta(const app::UserTrafficCounters& taken) {
-        for (const auto& [uid, delta] : taken) {
-            if (delta.upload == 0 && delta.download == 0) continue;
-            auto& total = pending_[uid];
-            total.UID = uid;
-            AddClamped(total.Upload, delta.upload);
-            AddClamped(total.Download, delta.download);
-        }
+    [[nodiscard]] std::span<app::UserTrafficCounters> BeginCollection(size_t worker_count) {
+        // Reconcile an interrupted collection before allowing any overwrite.
+        MergeCollected();
+        collected_.resize(worker_count);
+        return collected_;
     }
 
-    [[nodiscard]] bool Empty() const noexcept { return pending_.empty(); }
-
     [[nodiscard]] std::vector<api::UserTraffic> TakeForReport() {
+        MergeCollected();
         std::vector<api::UserTraffic> traffic;
         if (pending_.empty()) return traffic;
         traffic.reserve(pending_.size());
@@ -326,19 +357,38 @@ public:
             (void)uid;
             traffic.push_back(value);
         }
-        std::unordered_map<int64_t, api::UserTraffic>{}.swap(pending_);
         // The push body lists users in ascending uid, independent of hash order.
         std::ranges::sort(traffic, {}, &api::UserTraffic::UID);
+        std::unordered_map<int64_t, api::UserTraffic>{}.swap(pending_);
         return traffic;
     }
 
 private:
+    void MergeCollected() {
+        for (auto& users : collected_) {
+            while (!users.empty()) {
+                const auto entry = users.begin();
+                const auto& [uid, delta] = *entry;
+                if (delta.upload || delta.download) {
+                    // Allocation can fail only before this UID is credited.
+                    auto& total = pending_[uid];
+                    total.UID = uid;
+                    AddClamped(total.Upload, delta.upload);
+                    AddClamped(total.Download, delta.download);
+                }
+                users.erase(entry);
+            }
+        }
+        collected_.clear();
+    }
+
     static void AddClamped(int64_t& total, uint64_t delta) noexcept {
         constexpr auto kMax = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
         const auto current = static_cast<uint64_t>(total);
         total = static_cast<int64_t>(delta > kMax - current ? kMax : current + delta);
     }
 
+    std::vector<app::UserTrafficCounters> collected_;
     std::unordered_map<int64_t, api::UserTraffic> pending_;
 };
 
@@ -363,8 +413,13 @@ net::awaitable<void> ApplyNodeChange(
         .outbound = different_tag || old->outbound != next->outbound ? next->outbound.get() : nullptr,
         .rules = different_tag || old->rules != next->rules ? std::optional{next->rules} : std::nullopt,
     };
-    if (!plan.inbound && !plan.outbound && !change.users && !plan.rules) {
+    const auto commit_snapshot = [&]() noexcept {
+        const bool reschedule = !old || old->config.PushInterval != next->config.PushInterval;
         state.committed = std::move(next);
+        if (reschedule) runtime.NotifyPushSchedule();
+    };
+    if (!plan.inbound && !plan.outbound && !change.users && !plan.rules) {
+        commit_snapshot();
         co_return;
     }
 
@@ -382,7 +437,7 @@ net::awaitable<void> ApplyNodeChange(
         // No suspension or throwing operations split the data-plane gate and
         // the last committed panel snapshot, including both validators.
         state.pending->gate->Commit(std::move(users));
-        state.committed = std::move(next);
+        commit_snapshot();
     } catch (...) {
         state.pending->gate->Rollback();
         failure = std::current_exception();

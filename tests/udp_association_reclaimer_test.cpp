@@ -164,18 +164,16 @@ public:
 struct DatagramSource {
     explicit DatagramSource(::net::io_context& io)
         : coordinator(io),
-          limiter(::app::ConnectionLimiter::Acquire({}, coordinator.Get())),
           online_users(*coordinator.Get()) {
         coordinator.Get()->RegisterWorker();
     }
     WorkerCoordinatorFixture coordinator;
-    std::shared_ptr<::app::ConnectionLimiter> limiter;
     ::app::UserOnlineTracker online_users;
     DatagramDispatcher dispatcher;
     ::app::StatsShard stats;
     const ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment admission{
-        *coordinator.Get(), *limiter, online_users, stats, user_views};
+        *coordinator.Get(), coordinator.Get()->Limiter(), online_users, stats, user_views};
     ::app::RequestLoadState request_load{1024, 0};
     ::app::ReceiverSettings receiver{
         .inbound_tag = {}, .inbound_tags = {}, .protocol = {},

@@ -63,17 +63,12 @@ namespace {
 // so spoofed forwarded/PROXY headers cannot grow memory unboundedly.
 constexpr size_t kMaxTrackedIpsPerUnlimitedUser = 4096;
 
-enum class AcquireIpStatus : uint8_t {
-    Tracked,
-    UntrackedCapReached,
-    LimitExceeded,
-};
-
-AcquireIpStatus AcquireDeviceCount(OnlineDeviceCounts& devices,
-                                   std::string_view tag,
-                                   uint64_t user_id,
-                                   const OnlineClientIpKey& ip_key,
-                                   uint32_t device_limit) {
+// At capacity an unlimited mirror skips the IP; a quota owner denies admission.
+const std::string* AcquireDeviceCount(OnlineDeviceCounts& devices,
+                                      std::string_view tag,
+                                      uint64_t user_id,
+                                      const OnlineClientIpKey& ip_key,
+                                      size_t limit) {
     auto tag_it = devices.find(tag);
     bool tag_inserted = false;
     if (tag_it == devices.end()) {
@@ -87,16 +82,7 @@ AcquireIpStatus AcquireDeviceCount(OnlineDeviceCounts& devices,
             if (const auto ip_it = all_ips.find(ip_key); ip_it != all_ips.end()) {
                 ++ip_it->second;
             } else {
-                if (device_limit != 0 && all_ips.size() >= device_limit) {
-                    if (user_inserted && all_ips.empty()) tag_it->second.erase(user_it);
-                    if (tag_inserted && tag_it->second.empty()) devices.erase(tag_it);
-                    return AcquireIpStatus::LimitExceeded;
-                }
-                if (device_limit == 0 && all_ips.size() >= kMaxTrackedIpsPerUnlimitedUser) {
-                    if (user_inserted && all_ips.empty()) tag_it->second.erase(user_it);
-                    if (tag_inserted && tag_it->second.empty()) devices.erase(tag_it);
-                    return AcquireIpStatus::UntrackedCapReached;
-                }
+                if (all_ips.size() >= limit) return nullptr;
                 all_ips.emplace(ip_key, 1u);
             }
         } catch (...) {
@@ -107,7 +93,7 @@ AcquireIpStatus AcquireDeviceCount(OnlineDeviceCounts& devices,
         if (tag_inserted && tag_it->second.empty()) devices.erase(tag_it);
         throw;
     }
-    return AcquireIpStatus::Tracked;
+    return &tag_it->first;
 }
 
 void ReleaseDeviceCount(OnlineDeviceCounts& devices,
@@ -134,14 +120,6 @@ void ReleaseDeviceCount(OnlineDeviceCounts& devices,
     }
 }
 
-struct DeviceQuota final : CoordinatorService {
-    OnlineDeviceCounts devices;
-
-    void Release(std::string_view tag, uint64_t user, const OnlineClientIpKey& ip_key) noexcept {
-        ReleaseDeviceCount(devices, tag, user, ip_key);
-    }
-};
-
 }  // namespace
 
 struct UserOnlineTracker::DeviceReservation final : GroupCoordinator::ReservedOperation {
@@ -150,10 +128,9 @@ struct UserOnlineTracker::DeviceReservation final : GroupCoordinator::ReservedOp
     OnlineClientIpKey ip_key;
     uint64_t user = 0;
     bool admitted = false;
-    bool local_tracked = false;
     void Invoke() noexcept {
         if (!coordinator || !coordinator->HasServices()) return;
-        coordinator->ServiceOf<DeviceQuota>().Release(tag, user, ip_key);
+        ReleaseDeviceCount(coordinator->DeviceCounts(), tag, user, ip_key);
     }
 };
 
@@ -169,52 +146,35 @@ void UserOnlineTracker::DeviceReservationDeleter::operator()(
 }
 
 void UserOnlineSessionGuard::Reset() noexcept {
-    if (auto* tracker = std::exchange(tracker_, nullptr)) {
-        if (quota_reservation_) {
-            if (quota_reservation_->local_tracked) {
-                tracker->OnUserDisconnectedKey(
-                    quota_reservation_->tag,
-                    quota_reservation_->user,
-                    quota_reservation_->ip_key);
-            }
-        } else if (local_user_id_ != 0) {
-            tracker->OnUserDisconnectedKey(local_tag_, local_user_id_, local_ip_);
-        }
+    if (const auto* tag = std::exchange(local_tag_, nullptr)) {
+        ReleaseDeviceCount(tracker_->devices_, *tag, local_user_id_, local_ip_);
     }
     quota_reservation_.reset();
-    local_tag_.clear();
-    local_ip_ = {};
-    local_user_id_ = 0;
 }
 
-std::optional<std::optional<UserOnlineSessionGuard>> UserOnlineTracker::TryConnectSessionSync(
+UserOnlineSessionGuard UserOnlineTracker::TrackLocal(
+    std::string_view tag, uint64_t user_id, const OnlineClientIpKey& ip_key) {
+    UserOnlineSessionGuard guard;
+    guard.local_tag_ = AcquireDeviceCount(devices_, tag, user_id, ip_key, kMaxTrackedIpsPerUnlimitedUser);
+    guard.tracker_ = this;
+    guard.local_user_id_ = user_id;
+    guard.local_ip_ = ip_key;
+    return guard;
+}
+
+std::optional<UserOnlineSessionGuard> UserOnlineTracker::TryConnectSessionSync(
     std::string_view tag,
     int64_t user_id,
     std::string_view client_ip,
     uint32_t device_limit) {
-    if (user_id <= 0 || client_ip.empty()) {
-        return std::optional<UserOnlineSessionGuard>(std::in_place);
-    }
+    if (user_id <= 0 || client_ip.empty()) return UserOnlineSessionGuard{};
+    if (device_limit != 0) return std::nullopt;
     const auto ip_key = OnlineClientIpKey::From(client_ip);
-    if (ip_key.Empty()) {
-        return std::optional<UserOnlineSessionGuard>(std::in_place);
-    }
-    if (device_limit != 0) {
-        return std::nullopt;
-    }
+    if (ip_key.Empty()) return UserOnlineSessionGuard{};
     if (coordinator_.AdmissionClosed()) {
         throw IoSystemError(net::error::operation_aborted);
     }
-    const auto uid = static_cast<uint64_t>(user_id);
-    const auto status = AcquireDeviceCount(devices_, tag, uid, ip_key, 0);
-    std::optional<UserOnlineSessionGuard> guard(std::in_place);
-    if (status == AcquireIpStatus::Tracked) {
-        guard->local_tag_.assign(tag);
-        guard->local_ip_ = ip_key;
-        guard->local_user_id_ = uid;
-        guard->Arm(*this);
-    }
-    return guard;
+    return TrackLocal(tag, static_cast<uint64_t>(user_id), ip_key);
 }
 
 net::awaitable<std::optional<UserOnlineSessionGuard>> UserOnlineTracker::TryConnectSession(
@@ -226,6 +186,7 @@ net::awaitable<std::optional<UserOnlineSessionGuard>> UserOnlineTracker::TryConn
         co_return std::move(*sync);
     }
     const auto ip_key = OnlineClientIpKey::From(client_ip);
+    if (ip_key.Empty()) co_return UserOnlineSessionGuard{};
     const auto uid = static_cast<uint64_t>(user_id);
     ReservationPtr reservation(new DeviceReservation());
     reservation->coordinator = &coordinator_;
@@ -234,39 +195,18 @@ net::awaitable<std::optional<UserOnlineSessionGuard>> UserOnlineTracker::TryConn
     reservation->user = uid;
     reservation = co_await coordinator_.PostCall(
         [reservation = std::move(reservation), device_limit]() mutable -> ReservationPtr {
-            auto& quota = reservation->coordinator->ServiceOf<DeviceQuota>();
-            if (AcquireDeviceCount(
-                    quota.devices,
-                    reservation->tag,
-                    reservation->user,
-                    reservation->ip_key,
-                    device_limit) != AcquireIpStatus::Tracked) {
+            if (!AcquireDeviceCount(reservation->coordinator->DeviceCounts(),
+                                    reservation->tag, reservation->user,
+                                    reservation->ip_key, device_limit)) {
                 return nullptr;
             }
             reservation->admitted = true;
             return std::move(reservation);
         });
     if (!reservation) co_return std::nullopt;
-    reservation->local_tracked =
-        AcquireDeviceCount(devices_, reservation->tag, uid, reservation->ip_key, 0) ==
-        AcquireIpStatus::Tracked;
-    std::optional<UserOnlineSessionGuard> guard(std::in_place);
-    guard->quota_reservation_ = std::move(reservation);
-    guard->Arm(*this);
+    auto guard = TrackLocal(reservation->tag, uid, reservation->ip_key);
+    guard.quota_reservation_ = std::move(reservation);
     co_return std::move(guard);
-}
-
-void UserOnlineTracker::OnUserDisconnectedKey(std::string_view tag,
-                                              uint64_t user_id,
-                                              const OnlineClientIpKey& ip_key) noexcept {
-    if (ip_key.Empty()) return;
-    ReleaseDeviceCount(devices_, tag, user_id, ip_key);
-}
-
-void UserOnlineTracker::OnUserDisconnected(std::string_view tag,
-                                           uint64_t user_id,
-                                           std::string_view client_ip) noexcept {
-    OnUserDisconnectedKey(tag, user_id, OnlineClientIpKey::From(client_ip));
 }
 
 size_t UserOnlineTracker::OnlineDeviceCount(std::string_view tag,

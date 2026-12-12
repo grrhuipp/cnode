@@ -1,4 +1,5 @@
 #include "ss_salt_pool.hpp"
+#include "../coordinator_services.hpp"
 #include "app/group_coordinator.hpp"
 
 #include <algorithm>
@@ -26,18 +27,12 @@ Ss2022SaltAdmission Ss2022SaltPool::Admit(
     }
 }
 
-namespace {
-struct SaltPoolService final : app::CoordinatorService {
-    Ss2022SaltPool pool;
-};
-}  // namespace
-
 net::awaitable<Ss2022SaltAdmission> AdmitSs2022RequestSalt(
     app::GroupCoordinator& coordinator, const KeyBytes& salt) {
     // Copy the small key, not a borrowed worker-side buffer, into owner work.
     try {
         co_return co_await coordinator.PostCall([&coordinator, salt] {
-            return coordinator.ServiceOf<SaltPoolService>().pool.Admit(
+            return coordinator.Protocols().salts.Admit(
                 salt.span(), Ss2022SaltPool::Clock::now());
         });
     } catch (const app::WorkerMailboxFull&) {

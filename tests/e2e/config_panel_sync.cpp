@@ -17,6 +17,15 @@ public:
             }) >= 3;
         }, 12s);
     }
+    void WaitForRetiredDevice(Child& child) {
+        Until([&] {
+            if (!child.Running()) throw std::runtime_error("node exited before online report");
+            std::lock_guard lock(mutex_);
+            return !alive_.empty();
+        }, 6s);
+        std::lock_guard lock(mutex_);
+        EXPECT_EQ(alive_, Json({{"1", Json::array({"127.0.0.1_1"})}}));
+    }
     void WaitForValidators(Child& child, std::string_view phase,
                            std::string_view config, std::string_view user_list) {
         Until([&] {
@@ -37,7 +46,14 @@ public:
 private:
     void Serve(Socket& socket) {
         const auto request = ReadHttp(socket);
-        if (request.method != "GET") { Reply(socket, 200, R"({"data":true})"); return; }
+        if (request.method != "GET") {
+            if (request.path.find("/alive?") != std::string::npos) {
+                std::lock_guard lock(mutex_);
+                alive_ = Json::parse(request.body);
+            }
+            Reply(socket, 200, R"({"data":true})");
+            return;
+        }
         const bool config = request.path.find("/config?") != std::string::npos;
         const auto found = request.headers.find("if-none-match");
         const std::string etag = found == request.headers.end() ? "" : found->second;
@@ -72,7 +88,8 @@ private:
                 {"network", upgrade ? "httpupgrade" : "TCP"}, {"tls", "0"},
                 {"routes", routes}, {"networkSettings", upgrade
                     ? Json{{"path", "/new"}} : Json::array()},
-                {"base_config", {{"pull_interval", "1"}, {"push_interval", "3600"}}}}).dump(), validator);
+                {"base_config", {{"pull_interval", "1"},
+                                 {"push_interval", phase == "rejected-update" ? "1" : "3600"}}}}).dump(), validator);
             return;
         }
         if (phase == "user404" || phase == "user500" || phase == "config-updated-user500") {
@@ -135,6 +152,7 @@ private:
     uint16_t node_, blocked_;
     std::mutex mutex_;
     std::string phase_ = "ready", pull_phase_ = "ready";
+    Json alive_;
     std::vector<Request> requests_;
     LoopServer server_;
 };
@@ -240,6 +258,8 @@ TEST(PanelUserSync, FailedThenSuccessfulRolloverDoesNotInterruptAnAdmittedRelay)
     panel.WaitForValidators(*child, "rejected-update",
         "config-" + std::to_string(replacement), "users-v2");
     EXPECT_FALSE(Listening(node));
+    // No authenticated user has connected to the new port yet.
+    panel.WaitForRetiredDevice(*child);
     EXPECT_TRUE(Echo(replacement, echo.Port(), UserB));
     EXPECT_FALSE(Echo(replacement, echo.Port(), UserA));
     EXPECT_FALSE(Echo(replacement, echo.Port(), UserB, "127.0.0.2"));

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/stats.hpp"
 #include "app/worker_mailbox.hpp"
 #include "app/user_store.hpp"
 #include "app/outbound_handler.hpp"
@@ -29,8 +30,6 @@ struct PreparedOutboundConfig;
 class DNSWorker;
 class Router;
 struct PortBinding;
-struct StatsShard;
-struct UserTrafficCounters;
 class Publication;
 struct PublicationPreparation;
 struct WorkerPublication;
@@ -38,14 +37,12 @@ struct PreparedInbound;
 enum class InboundInstallFailure : uint8_t;
 struct WorkerRuntimeConfig {
     infra::TimeoutsConfig timeouts;
-    infra::LimitsConfig limits;
     std::vector<PreparedOutboundConfig> outbounds;
     std::shared_ptr<const app::Router> router;
     uint32_t workers = 0;
     uint32_t pressure_threshold = 1;
     uint32_t pressure_idle_timeout = 0;
 };
-struct WorkerRuntimeStatsSnapshot;
 
 // ============================================================================
 // Worker - 同构运行时边界（SO_REUSEPORT：每 Worker 独立 accept）
@@ -116,17 +113,16 @@ public:
     [[nodiscard]] PublicationPreparation PreparePublication(
         const std::shared_ptr<const Publication>& publication,
         const WorkerPublication& candidate,
-        UserStore::WorkerView users);
+        const UserStore::Snapshot* users);
     void FinishPublication(const Publication& publication);
 
     // ── 数据收集（在所属 Worker 线程执行，无竞争）──
 
     // Moves the pending deltas out of this Worker; the caller owns them whether
     // or not the panel accepts the report.
-    [[nodiscard]] app::UserTrafficCounters TakeTraffic(std::string_view tag);
+    [[nodiscard]] app::UserTrafficCounters TakeTraffic(std::string_view accounting_key);
 
-    // 协议类型由 inbound handler 的 ReceiverSettings 自动判断，无需外部传入。
-    [[nodiscard]] std::vector<OnlineDevice> GetOnlineDevices(std::string_view tag) const;
+    [[nodiscard]] std::vector<OnlineDevice> GetOnlineDevices(std::string_view accounting_key) const;
 
     // Resource traversal is requested only by the low-frequency diagnostics loop.
     [[nodiscard]] WorkerRuntimeStatsSnapshot CollectRuntimeStats(bool include_resources) const;

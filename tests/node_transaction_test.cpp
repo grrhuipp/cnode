@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include "common/session.hpp"
 #include "controller/node_transaction.hpp"
+#include "proxy/register_builtins.hpp"
 #include <asio/co_spawn.hpp>
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/cancellation_signal.hpp>
@@ -89,10 +91,15 @@ struct Runtime {
     std::vector<std::string> calls;
     net::steady_timer* prepare_wait = nullptr;
     net::steady_timer* finish_wait = nullptr;
+    PanelPushSchedule* push_schedule = nullptr;
     std::map<const PendingNodePublication*, Resources> staged;
     bool closed = false;
 
     [[nodiscard]] bool IsStopping() const noexcept { return closed; }
+
+    void NotifyPushSchedule() noexcept {
+        if (push_schedule) push_schedule->Notify();
+    }
 
     [[nodiscard]] Resources Visible(const std::string& tag) const {
         for (const auto& [publication, candidate] : staged) {
@@ -247,6 +254,94 @@ TEST(NodeTransaction, CommittedResourcesAreVisibleWhileRetirementIsPending) {
     EXPECT_FALSE(state.HasPendingCleanup());
     EXPECT_FALSE(state.ConflictsWithEndpoint(old->inbound->binding.Claim()));
     ExpectMatches(runtime, *next);
+}
+
+TEST(NodeTransaction, FirstCommitAndShorterIntervalWakePushBeforeRetirementFinishes) {
+    using namespace std::chrono_literals;
+    net::io_context io;
+    PanelPushSchedule schedule(io.get_executor());
+    Runtime runtime;
+    runtime.push_schedule = &schedule;
+    NodeState state;
+    auto due = net::co_spawn(io, schedule.Wait(state), net::use_future);
+    io.poll();
+    EXPECT_EQ(due.wait_for(0s), std::future_status::timeout);
+
+    auto first = net::co_spawn(io, Publish(runtime, state, Snapshot(1000)), net::use_future);
+    io.poll();
+    ASSERT_EQ(first.wait_for(0s), std::future_status::ready);
+    first.get();
+    EXPECT_EQ(due.wait_for(0s), std::future_status::timeout);
+
+    auto shorter = std::make_shared<NodeSnapshot>(*state.committed);
+    shorter->config.PushInterval = 1;
+    auto changed = net::co_spawn(io, Publish(runtime, state, shorter), net::use_future);
+    io.poll();
+    ASSERT_EQ(changed.wait_for(0s), std::future_status::ready);
+    changed.get();
+    net::steady_timer finish(io, net::steady_timer::time_point::max());
+    runtime.finish_wait = &finish;
+    auto rollover = net::co_spawn(io, Publish(runtime, state, Snapshot(2000)), net::use_future);
+    io.poll();
+    ASSERT_TRUE(state.HasPendingCleanup());
+    ASSERT_EQ(state.committed->config.Port, 2000);
+    EXPECT_EQ(due.wait_for(0s), std::future_status::timeout);
+    // The first deadline was shortened, then the interval grew while a new
+    // endpoint was retiring. The deadline must neither move back nor park.
+    const auto limit = std::chrono::steady_clock::now() + 3s;
+    while (due.wait_for(0s) != std::future_status::ready && io.run_one_until(limit)) {}
+    ASSERT_EQ(due.wait_for(0s), std::future_status::ready);
+    EXPECT_NO_THROW(due.get());
+    EXPECT_TRUE(state.HasPendingCleanup());
+    finish.cancel();
+    io.run();
+    EXPECT_THROW(rollover.get(), std::system_error);
+}
+
+TEST(NodeTransaction, FirstReportUsesLiveConfigurationWhileReplacementIsPreparing) {
+    using namespace std::chrono_literals;
+    net::io_context io;
+    PanelPushSchedule schedule(io.get_executor());
+    Runtime runtime;
+    runtime.push_schedule = &schedule;
+    NodeState state;
+    auto due = net::co_spawn(io, schedule.Wait(state), net::use_future);
+    io.poll();
+    auto initial = std::make_shared<NodeSnapshot>(*Snapshot(1000));
+    initial->config.PushInterval = 1;
+    auto first = net::co_spawn(io, Publish(runtime, state, initial), net::use_future);
+    io.poll();
+    ASSERT_EQ(first.wait_for(0s), std::future_status::ready);
+    first.get();
+
+    net::steady_timer prepare(io, net::steady_timer::time_point::max());
+    runtime.prepare_wait = &prepare;
+    auto replacement = net::co_spawn(io, Publish(runtime, state, Snapshot(2000)), net::use_future);
+    io.poll();
+    ASSERT_TRUE(state.HasPendingCleanup());
+    const auto limit = std::chrono::steady_clock::now() + 3s;
+    while (due.wait_for(0s) != std::future_status::ready && io.run_one_until(limit)) {}
+    ASSERT_EQ(due.wait_for(0s), std::future_status::ready);
+    EXPECT_NO_THROW(due.get());
+    EXPECT_EQ(state.committed, initial);
+    prepare.cancel();
+    io.run();
+    EXPECT_NO_THROW(replacement.get());
+    EXPECT_EQ(state.committed->config.Port, 2000);
+}
+
+TEST(NodeTransaction, PushWaitStopsEvenWhenNoConfigurationHasCommitted) {
+    net::io_context io;
+    PanelPushSchedule schedule(io.get_executor());
+    NodeState state;
+    net::cancellation_signal stop;
+    auto waiting = net::co_spawn(io, schedule.Wait(state),
+        net::bind_cancellation_slot(stop.slot(), net::use_future));
+    io.poll();
+    stop.emit(net::cancellation_type::terminal);
+    io.run_for(std::chrono::seconds(1));
+    ASSERT_EQ(waiting.wait_for(std::chrono::seconds::zero()), std::future_status::ready);
+    EXPECT_THROW(waiting.get(), IoSystemError);
 }
 
 TEST(NodeTransaction, RefreshDoesNotRebuildTheListenerOrOutbound) {
@@ -640,27 +735,18 @@ TEST(NodeTransaction, CloseCancelsQueuedPublicationBeforeAnyMutation) {
 
 TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
     TrafficLedger ledger;
-    EXPECT_TRUE(ledger.Empty());
+    auto partial = ledger.BeginCollection(2);
+    partial[0].emplace(10, app::UserTraffic{100, 200});
+    partial[0].emplace(20, app::UserTraffic{50, 0});
+    partial[0].emplace(30, app::UserTraffic{0, 0});
 
-    app::UserTrafficCounters worker0_partial;
-    worker0_partial.users.emplace(10, app::UserTraffic{100, 200});
-    worker0_partial.users.emplace(20, app::UserTraffic{50, 0});
-    worker0_partial.users.emplace(30, app::UserTraffic{0, 0});
-    ledger.MergeWorkerDelta(worker0_partial);
-    EXPECT_FALSE(ledger.Empty());
-
-    // Simulate a subsequent cycle after an interrupted multi-worker collection:
-    // previously harvested deltas remain intact and accumulate with new deltas.
-    app::UserTrafficCounters worker0_retry;
-    worker0_retry.users.emplace(10, app::UserTraffic{10, 20});
-    app::UserTrafficCounters worker1_retry;
-    worker1_retry.users.emplace(10, app::UserTraffic{30, 40});
-    worker1_retry.users.emplace(20, app::UserTraffic{5, 15});
-    ledger.MergeWorkerDelta(worker0_retry);
-    ledger.MergeWorkerDelta(worker1_retry);
+    // Worker 1 could not return its counters last cycle.
+    auto retry = ledger.BeginCollection(2);
+    retry[0].emplace(10, app::UserTraffic{10, 20});
+    retry[1].emplace(10, app::UserTraffic{30, 40});
+    retry[1].emplace(20, app::UserTraffic{5, 15});
 
     const auto batch = ledger.TakeForReport();
-    EXPECT_TRUE(ledger.Empty());
     EXPECT_TRUE(ledger.TakeForReport().empty());
     ASSERT_EQ(batch.size(), 2u);
     EXPECT_EQ(batch[0].UID, 10);
@@ -669,6 +755,69 @@ TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
     EXPECT_EQ(batch[1].UID, 20);
     EXPECT_EQ(batch[1].Upload, 55);
     EXPECT_EQ(batch[1].Download, 15);
+}
+
+TEST(NodeTransaction, FailedCollectionOrMergeKeepsEveryDeltaExactlyOnce) {
+    struct Budget {
+        common::ScopedOperatorNewProcessFault injection;
+        std::ptrdiff_t previous = common::process_allocation_budget;
+        size_t rejections = common::rejected_process_allocations;
+        ~Budget() {
+            common::process_allocation_budget = previous;
+            common::rejected_process_allocations = rejections;
+        }
+    };
+    constexpr std::string_view key = "panel/report/1/";
+    for (std::ptrdiff_t allowed = 0; allowed < 32; ++allowed) {
+        TrafficLedger ledger;
+        app::SessionTrackingState first, second;
+        app::SessionTrackingState::ActiveSession a, b, c;
+        common::Traffic left, right, completed;
+        first.RegisterActiveSession(a, key, 10, left);
+        second.RegisterActiveSession(b, key, 10, right);
+        second.RegisterActiveSession(c, key, 20, completed);
+        left.bytes_up = 100;
+        left.bytes_down = 1;
+        right.bytes_up = 30;
+        right.bytes_down = 2;
+        completed.bytes_up = 50;
+        completed.bytes_down = UINT64_MAX;
+        second.UnregisterActiveSession(c);
+
+        auto collect = [&] {
+            auto slots = ledger.BeginCollection(2);
+            slots[0] = first.TakeTraffic(key);
+            slots[1] = second.TakeTraffic(key);
+            return ledger.TakeForReport();
+        };
+        std::vector<api::UserTraffic> batch;
+        bool retried = false;
+        try {
+            Budget budget;
+            common::process_allocation_budget = allowed;
+            batch = collect();
+        } catch (const std::bad_alloc&) {
+            retried = true;
+            right.bytes_up += 7;
+            right.bytes_down += 4;
+            batch = collect();
+        }
+        first.UnregisterActiveSession(a);
+        second.UnregisterActiveSession(b);
+        ASSERT_EQ(batch.size(), 2u);
+        EXPECT_EQ(batch[0].UID, 10);
+        EXPECT_EQ(batch[0].Upload, retried ? 137 : 130);
+        EXPECT_EQ(batch[0].Download, retried ? 7 : 3);
+        EXPECT_EQ(batch[1].UID, 20);
+        EXPECT_EQ(batch[1].Upload, 50);
+        EXPECT_EQ(batch[1].Download, INT64_MAX);
+        EXPECT_TRUE(collect().empty());
+        if (!retried) {
+            EXPECT_GT(allowed, 0);
+            return;
+        }
+    }
+    FAIL() << "small report never completed within the allocation sweep";
 }
 
 TEST(NodeTransaction, EmptyUserDeltaClearsUsersWithoutReplacingEndpointOrReplayingOnRulesChange) {
@@ -686,6 +835,7 @@ TEST(NodeTransaction, EmptyUserDeltaClearsUsersWithoutReplacingEndpointOrReplayi
     EXPECT_FALSE(RunNodeRuntimeOperation(Publish(runtime, state, rules)));
     ExpectMatches(runtime, *rules);
 
+    proxy::EnsureBuiltinProtocolsRegistered();
     const transport::InboundListen wildcard;
     EXPECT_FALSE(state.ConflictsWithEndpoint(app::RegisteredListeners("hysteria2")->Claim(443, wildcard)));
     EXPECT_TRUE(state.ConflictsWithEndpoint(app::RegisteredListeners("trojan")->Claim(443, wildcard)));

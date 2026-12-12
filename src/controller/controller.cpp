@@ -175,12 +175,11 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
     net::awaitable<void> PanelStatusLoop(const PanelRuntime& panel) const;
     net::awaitable<void> NodeInfoMonitor(PanelRuntime& panel);
     void LogPanelStatus(const PanelRuntime& panel) const;
-    net::awaitable<void> UserInfoMonitor(PanelRuntime& panel,
-                                         std::string tag);
+    net::awaitable<void> UserInfoMonitor(PanelRuntime& panel);
 
     net::awaitable<void> CollectTraffic(PanelRuntime& panel);
     net::awaitable<controller::OnlineSnapshot>
-    GetOnlineSnapshot(const std::string& tag);
+    GetOnlineSnapshot(std::string_view accounting_key);
     [[nodiscard]] net::any_io_executor PreparationExecutor();
 
     net::io_context&                       io_context_;
@@ -215,9 +214,7 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
         controller::NodeMutationGate::Participant mutation;
         controller::TrafficLedger traffic_ledger;
         NodeStats stats;
-        net::steady_timer push_timer;
-        std::chrono::steady_clock::time_point next_push =
-            std::chrono::steady_clock::time_point::max();
+        controller::PanelPushSchedule push_schedule;
         // Active loops retain Impl, which owns these address-stable entities.
         std::weak_ptr<common::MonitorLoop> pull_loop;
         std::weak_ptr<common::MonitorLoop> push_loop;
@@ -375,7 +372,7 @@ public:
         app::UserStore::PublishedSnapshot users;
         if (index) {
             std::optional<app::UserStore::UserRemoval> removal;
-            if (old && old->tag != plan.tag) {
+            if (old && (old->tag != plan.tag || old->user_protocol != index.protocol)) {
                 removal.emplace(app::UserStore::UserRemoval{old->user_protocol, old->tag});
             }
             users = app::UserStore::StageTagUsers(plan.tag, index, removal);
@@ -405,6 +402,7 @@ public:
     }
 
     [[nodiscard]] bool IsStopping() const noexcept { return stopping_; }
+    void NotifyPushSchedule() noexcept { panel_.push_schedule.Notify(); }
 
 private:
     net::io_context& io_context_;
@@ -467,7 +465,7 @@ Controller::Impl::PanelRuntime::PanelRuntime(
     , log_context{config.Name, config.APIHost, node_id, config.NodeType}
     , accounting_key(common::BuildPanelNodeAccountingKey(config.Name, node_id))
     , mutation(gate, executor)
-    , push_timer(std::move(executor)) {}
+    , push_schedule(std::move(executor)) {}
 
 void Controller::Impl::AddPanel(std::unique_ptr<api::API> panel,
                                 const infra::PanelConfig& panel_config) {
@@ -545,7 +543,6 @@ void Controller::Impl::RequestStop() noexcept {
     stopping_ = true;
     node_mutations_.Close();
     for (const auto& panel : panels_) {
-        panel->push_timer.cancel();
         if (auto loop = panel->pull_loop.lock()) loop->RequestStop();
         if (auto loop = panel->push_loop.lock()) loop->RequestStop();
         if (auto loop = panel->status_loop.lock()) loop->RequestStop();
@@ -589,29 +586,11 @@ std::vector<Controller::NodeStatsInfo> Controller::Impl::GetNodeStats() const {
 
 net::awaitable<void> Controller::Impl::PanelPullLoop(
     PanelRuntime& panel) {
-    using Clock = std::chrono::steady_clock;
     const auto& log_context = panel.log_context;
     net::steady_timer timer(io_context_);
-
-    const auto interval = [&](bool pull) {
-        if (panel.node.committed) {
-            return pull
-                ? controller::PanelInterval(
-                      panel.node.committed->config.PullInterval,
-                      common::kPanelPullInterval)
-                : controller::PanelInterval(
-                      panel.node.committed->config.PushInterval,
-                      common::kPanelPushInterval);
-        }
-        return std::chrono::seconds(
-            pull ? common::kPanelPullInterval
-                 : common::kPanelPushInterval);
-    };
-
     size_t cleanup_retries = 0;
     for (;;) {
         if (stopping_) co_return;
-        const bool had_pending_cleanup = panel.node.HasPendingCleanup();
         try {
             co_await NodeInfoMonitor(panel);
         } catch (const std::exception& e) {
@@ -630,35 +609,19 @@ net::awaitable<void> Controller::Impl::PanelPullLoop(
             }
         }
 
-        const auto now = Clock::now();
-        std::chrono::seconds pull_delay = interval(true);
+        auto pull_delay = controller::PanelInterval(
+            panel.node.committed ? panel.node.committed->config.PullInterval : 0,
+            common::kPanelPullInterval);
         if (panel.node.HasPendingCleanup()) {
             pull_delay = cleanup_retries == 0
                 ? std::chrono::seconds::zero()
-                : std::min(interval(true), std::chrono::seconds(1));
+                : std::min(pull_delay, std::chrono::seconds(1));
             ++cleanup_retries;
         } else {
             cleanup_retries = 0;
         }
 
-        if (panel.node.committed) {
-            const auto scheduled_push = now + interval(false);
-            const auto previous_push = panel.next_push;
-            if (panel.next_push == Clock::time_point::max()) {
-                panel.next_push = scheduled_push;
-            } else {
-                panel.next_push = std::min(panel.next_push, scheduled_push);
-            }
-            if (panel.next_push < previous_push ||
-                (had_pending_cleanup && !panel.node.HasPendingCleanup())) {
-                panel.push_timer.cancel();
-            }
-        } else if (panel.next_push != Clock::time_point::max()) {
-            panel.next_push = Clock::time_point::max();
-            panel.push_timer.cancel();
-        }
-
-        timer.expires_at(now + pull_delay);
+        timer.expires_after(pull_delay);
         auto [wait_ec] = co_await timer.async_wait(net::as_tuple(net::use_awaitable));
         if (wait_ec && stopping_) co_return;
     }
@@ -666,39 +629,12 @@ net::awaitable<void> Controller::Impl::PanelPullLoop(
 
 net::awaitable<void> Controller::Impl::PanelPushLoop(
     PanelRuntime& panel) {
-    using Clock = std::chrono::steady_clock;
     const auto& log_context = panel.log_context;
-    const auto push_interval = [&] {
-        return panel.node.committed
-            ? controller::PanelInterval(
-                  panel.node.committed->config.PushInterval,
-                  common::kPanelPushInterval)
-            : std::chrono::seconds(common::kPanelPushInterval);
-    };
-
-    for (;;) {
+    while (!stopping_) {
+        co_await panel.push_schedule.Wait(panel.node);
         if (stopping_) co_return;
-        const auto now = Clock::now();
-        if (!panel.node.committed ||
-            panel.node.HasPendingCleanup() ||
-            panel.next_push == Clock::time_point::max()) {
-            panel.push_timer.expires_at(Clock::time_point::max());
-            auto [wait_ec] = co_await panel.push_timer.async_wait(
-                net::as_tuple(net::use_awaitable));
-            if (wait_ec && stopping_) co_return;
-            continue;
-        }
-        if (now < panel.next_push) {
-            panel.push_timer.expires_at(panel.next_push);
-            auto [wait_ec] = co_await panel.push_timer.async_wait(
-                net::as_tuple(net::use_awaitable));
-            if (wait_ec && stopping_) co_return;
-            continue;
-        }
-
-        const std::string tag = panel.node.committed->tag;
         try {
-            co_await UserInfoMonitor(panel, tag);
+            co_await UserInfoMonitor(panel);
         } catch (const std::exception& e) {
             if (stopping_) throw;
             LOG_PANEL_WARN(log_context, "Panel report unavailable: operation=push reason={}", e.what());
@@ -706,7 +642,6 @@ net::awaitable<void> Controller::Impl::PanelPushLoop(
             if (stopping_) throw;
             LOG_PANEL_WARN(log_context, "Panel report unavailable: operation=push reason=unknown error");
         }
-        panel.next_push = Clock::now() + push_interval();
     }
 }
 
@@ -873,27 +808,15 @@ net::awaitable<void> TakeWorkerTraffic(
 
 net::awaitable<void>
 Controller::Impl::CollectTraffic(PanelRuntime& panel) {
-    // Fan out traffic takes across all Workers in parallel on the control
-    // channel without letting stopping_ short-circuit final shutdown flushes.
-    // Every Worker delta already destructively taken is merged into
-    // panel.traffic_ledger BEFORE any partial failure propagates.
-    std::vector<app::UserTrafficCounters> per_worker(workers_.size());
-    std::exception_ptr failure;
-    try {
-        std::vector<net::awaitable<void>> tasks;
-        tasks.reserve(workers_.size());
-        const std::string_view key(panel.accounting_key);
-        for (size_t i = 0; i < workers_.size(); ++i) {
-            tasks.push_back(TakeWorkerTraffic(*workers_[i], key, per_worker[i]));
-        }
-        co_await app::RunAwaitableBatch(io_context_.get_executor(), std::move(tasks));
-    } catch (...) {
-        failure = std::current_exception();
+    // Reserve each destination before any destructive take. The batch joins
+    // all started tasks on failure; filled slots stay owned by this panel.
+    auto slots = panel.traffic_ledger.BeginCollection(workers_.size());
+    std::vector<net::awaitable<void>> tasks;
+    tasks.reserve(workers_.size());
+    for (size_t i = 0; i < workers_.size(); ++i) {
+        tasks.push_back(TakeWorkerTraffic(*workers_[i], panel.accounting_key, slots[i]));
     }
-    for (const auto& taken : per_worker) {
-        panel.traffic_ledger.MergeWorkerDelta(taken);
-    }
-    if (failure) std::rethrow_exception(failure);
+    co_await app::RunAwaitableBatch(io_context_.get_executor(), std::move(tasks));
 }
 
 net::awaitable<void> Controller::Impl::FlushTraffic() {
@@ -909,7 +832,14 @@ net::awaitable<void> Controller::Impl::FlushTraffic() {
             if (!failure) failure = std::current_exception();
             LOG_PANEL_ERROR(panel->log_context, "Final traffic collection failed: unknown error");
         }
-        auto traffic = panel->traffic_ledger.TakeForReport();
+        std::vector<api::UserTraffic> traffic;
+        try {
+            traffic = panel->traffic_ledger.TakeForReport();
+        } catch (const std::exception& error) {
+            if (!failure) failure = std::current_exception();
+            LOG_PANEL_ERROR(panel->log_context, "Final traffic aggregation failed: {}", error.what());
+            continue;
+        }
         if (traffic.empty()) continue;
         bool accepted = false;
         try {
@@ -923,11 +853,11 @@ net::awaitable<void> Controller::Impl::FlushTraffic() {
 }
 
 net::awaitable<controller::OnlineSnapshot>
-Controller::Impl::GetOnlineSnapshot(const std::string& tag) {
+Controller::Impl::GetOnlineSnapshot(std::string_view accounting_key) {
     auto per_worker = co_await app::PostToEachWorker(io_context_.get_executor(), workers_, stopping_,
-        [&tag](app::Worker& worker, size_t) {
-            return worker.PostCall([&worker, t = std::string_view(tag)] {
-                return worker.GetOnlineDevices(t);
+        [accounting_key](app::Worker& worker, size_t) {
+            return worker.PostCall([&worker, accounting_key] {
+                return worker.GetOnlineDevices(accounting_key);
             });
         });
     app::ThrowIfStopping(stopping_);
@@ -947,8 +877,7 @@ Controller::Impl::GetOnlineSnapshot(const std::string& tag) {
     co_return controller::BuildOnlineSnapshot(std::move(devices));
 }
 
-net::awaitable<void> Controller::Impl::UserInfoMonitor(PanelRuntime& panel,
-                                                       std::string tag) {
+net::awaitable<void> Controller::Impl::UserInfoMonitor(PanelRuntime& panel) {
     const auto& log_context = panel.log_context;
 
     app::ThrowIfStopping(stopping_);
@@ -960,6 +889,8 @@ net::awaitable<void> Controller::Impl::UserInfoMonitor(PanelRuntime& panel,
         // staged in panel.traffic_ledger for the next push or FlushTraffic().
         co_await net::co_spawn(io_context_, CollectTraffic(panel),
             net::bind_cancellation_slot(net::cancellation_slot{}, net::use_awaitable));
+        app::ThrowIfStopping(stopping_);
+        traffic = panel.traffic_ledger.TakeForReport();
         collected = true;
     } catch (const std::exception& e) {
         if (stopping_) throw;
@@ -968,7 +899,6 @@ net::awaitable<void> Controller::Impl::UserInfoMonitor(PanelRuntime& panel,
     app::ThrowIfStopping(stopping_);
     bool traffic_ok = false;
     if (collected) {
-        traffic = panel.traffic_ledger.TakeForReport();
         try {
             // An empty push still clears the panel's previous online-user count.
             traffic_ok = co_await panel.client->ReportUserTraffic(traffic);
@@ -993,7 +923,7 @@ net::awaitable<void> Controller::Impl::UserInfoMonitor(PanelRuntime& panel,
 
     const size_t traffic_users = traffic.size();
     std::vector<api::UserTraffic>{}.swap(traffic);
-    auto online = co_await GetOnlineSnapshot(tag);
+    auto online = co_await GetOnlineSnapshot(panel.accounting_key);
     ns.online_count = online.user_count;
 
     app::ThrowIfStopping(stopping_);

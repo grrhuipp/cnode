@@ -1,6 +1,5 @@
 #pragma once
 
-#include "infra/runtime_config_types.hpp"
 #include "app/group_coordinator.hpp"
 
 #include <array>
@@ -22,12 +21,6 @@ namespace app {
 
 using AuthCredentialKey = std::array<uint8_t, 32>;
 
-struct RateLimitConfig {
-    uint32_t max_connections = 0; // 全局最大连接数 (0=不限制)
-    uint32_t max_conn_per_ip = 0; // 单 IP 最大并发连接 (0=不限制)
-    infra::AuthFailureLimitConfig ip_ban{};
-};
-
 // Lease shared by one physical connection and its logical children; carried in
 // common::Inbound so protocol substreams reserve against the same family.
 // 物理连接与并发子流共用一个"底座"额度：全局额度总是如此；物理连接占用按 IP
@@ -45,7 +38,7 @@ class ConnectionLimiterCore;
 // The control actor owns the only table. Reservations preallocate their return
 // node before admission; destruction publishes metadata without allocation,
 // waiting, or competing for bounded business-call capacity.
-class ConnectionLimiter final : public std::enable_shared_from_this<ConnectionLimiter> {
+class ConnectionLimiter final {
 public:
     enum class RejectReason : uint8_t {
         NONE = 0,
@@ -57,9 +50,10 @@ public:
     [[nodiscard]] static const char* RejectReasonToString(RejectReason reason) noexcept;
     using Family = ConnectionFamily;
 private:
-    // 归还节点只在协调器上执行（PostReserved），实现见 rate_limiter.cpp。
+    // Worker shutdown returns all leases before the coordinator's final drain.
+    // A return borrows the owner rather than keeping a reference cycle alive.
     struct Return final : GroupCoordinator::ReservedOperation {
-        std::shared_ptr<ConnectionLimiter> owner;
+        GroupCoordinator* coordinator = nullptr;
         std::shared_ptr<Family> family;
         uint64_t ip_hash = 0; // 独立计入的按 IP 槽位；0 = 未计入
         bool physical = false;
@@ -91,8 +85,7 @@ public:
         void Reset() noexcept {
             if (!node_) return;
             if (!node_->admitted) { node_.reset(); return; }
-            auto coordinator = node_->owner->coordinator_;
-            coordinator->PostReserved(std::move(node_));
+            node_->coordinator->PostReserved(std::move(node_));
         }
         std::unique_ptr<Return> node_;
     };
@@ -101,8 +94,6 @@ public:
         Reservation reservation;
     };
 
-    static std::shared_ptr<ConnectionLimiter> Acquire(
-        const RateLimitConfig& config, std::shared_ptr<GroupCoordinator> coordinator);
     ~ConnectionLimiter();
     ConnectionLimiter(const ConnectionLimiter&) = delete;
     ConnectionLimiter& operator=(const ConnectionLimiter&) = delete;
@@ -135,7 +126,8 @@ public:
         std::string_view tag, std::string_view ip,
         std::optional<AuthCredentialKey> credential = std::nullopt);
 private:
-    ConnectionLimiter(const RateLimitConfig& config, std::shared_ptr<GroupCoordinator> coordinator);
+    friend class GroupCoordinator;
+    ConnectionLimiter(const RateLimitConfig& config, GroupCoordinator& coordinator);
     net::awaitable<Admission> ReservePhysical(
         std::string_view tag, std::string_view ip, bool check_ban, bool client_ip);
     net::awaitable<Admission> Reserve(std::shared_ptr<Family> family,
@@ -144,7 +136,7 @@ private:
     const RateLimitConfig config_;
     // 可变表只在协调器执行器上访问；指纹上下文构造后只读。
     const std::unique_ptr<ConnectionLimiterCore> core_;
-    std::shared_ptr<GroupCoordinator> coordinator_;
+    GroupCoordinator& coordinator_;
 };
 
 }  // namespace app

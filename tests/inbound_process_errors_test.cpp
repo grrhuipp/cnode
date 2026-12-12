@@ -38,14 +38,14 @@ struct State { int fault = 0; int active = 0; bool destroyed = false; int id = 0
 template<class Scenario>
 void RunFixture(const app::RateLimitConfig& config, Scenario scenario) {
     net::io_context io;
-    auto coordinator = std::make_shared<app::GroupCoordinator>(io);
+    auto coordinator = std::make_shared<app::GroupCoordinator>(
+        io, app::CoordinatorConfig{.limits = config});
     coordinator->RegisterWorker();
-    auto limiter = app::ConnectionLimiter::Acquire(config, coordinator);
     app::UserOnlineTracker tracker(*coordinator);
     app::StatsShard stats;
     const app::UserStore::WorkerViews user_views;
     const app::AdmissionEnvironment environment{
-        *coordinator, *limiter, tracker, stats, user_views};
+        *coordinator, coordinator->Limiter(), tracker, stats, user_views};
     bool finalized = false;
     std::exception_ptr failure;
     bool expired = false;
@@ -67,9 +67,7 @@ void RunFixture(const app::RateLimitConfig& config, Scenario scenario) {
         co_await net::post(io, net::use_awaitable);
         coordinator->CloseAdmission();
         co_await coordinator->AsyncJoin();
-        coordinator->ReleaseServices();
         co_await coordinator->Finalize();
-        limiter.reset();
         finalized = true;
     };
     net::co_spawn(io, run(), net::bind_cancellation_slot(cancellation.slot(),

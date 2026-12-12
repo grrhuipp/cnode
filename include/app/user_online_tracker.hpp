@@ -71,8 +71,8 @@ struct OnlineClientIpKeyHash {
     }
 };
 
-// tag -> user id -> client IP -> live session count. The Worker-local view and
-// the coordinator-owned quota use the same shape.
+// Panel node accounting key (static inbound: tag) -> UID -> IP -> live sessions.
+// The Worker-local view and the coordinator-owned quota use the same identity.
 using OnlineDeviceCounts = std::unordered_map<
     std::string,
     std::unordered_map<uint64_t,
@@ -91,7 +91,7 @@ public:
     UserOnlineTracker& operator=(const UserOnlineTracker&) = delete;
     // Synchronous fast path when device_limit == 0 or user_id <= 0 / empty IP;
     // returns std::nullopt when coordinator quota reservation is required.
-    [[nodiscard]] std::optional<std::optional<UserOnlineSessionGuard>> TryConnectSessionSync(
+    [[nodiscard]] std::optional<UserOnlineSessionGuard> TryConnectSessionSync(
         std::string_view tag,
         int64_t user_id,
         std::string_view client_ip,
@@ -103,11 +103,6 @@ public:
         int64_t user_id,
         std::string_view client_ip,
         uint32_t device_limit);
-
-    // 只做查找与摘除，不分配。
-    void OnUserDisconnected(std::string_view tag,
-                            uint64_t user_id,
-                            std::string_view client_ip) noexcept;
 
     [[nodiscard]] size_t OnlineDeviceCount(std::string_view tag,
                                            uint64_t user_id) const;
@@ -121,9 +116,8 @@ private:
     };
     using ReservationPtr = std::unique_ptr<DeviceReservation, DeviceReservationDeleter>;
 
-    void OnUserDisconnectedKey(std::string_view tag,
-                               uint64_t user_id,
-                               const OnlineClientIpKey& ip_key) noexcept;
+    [[nodiscard]] UserOnlineSessionGuard TrackLocal(
+        std::string_view tag, uint64_t user_id, const OnlineClientIpKey& ip_key);
 
     GroupCoordinator& coordinator_;
     OnlineDeviceCounts devices_;
@@ -143,11 +137,9 @@ public:
     UserOnlineSessionGuard(UserOnlineSessionGuard&& other) noexcept
         : tracker_(std::exchange(other.tracker_, nullptr))
         , quota_reservation_(std::move(other.quota_reservation_))
-        , local_tag_(std::move(other.local_tag_))
+        , local_tag_(std::exchange(other.local_tag_, nullptr))
         , local_ip_(other.local_ip_)
-        , local_user_id_(std::exchange(other.local_user_id_, 0)) {
-        other.local_ip_ = {};
-    }
+        , local_user_id_(other.local_user_id_) {}
 
     UserOnlineSessionGuard& operator=(UserOnlineSessionGuard&& other) noexcept {
         if (this == &other) {
@@ -156,20 +148,21 @@ public:
         Reset();
         tracker_ = std::exchange(other.tracker_, nullptr);
         quota_reservation_ = std::move(other.quota_reservation_);
-        local_tag_ = std::move(other.local_tag_);
-        local_ip_ = std::exchange(other.local_ip_, {});
-        local_user_id_ = std::exchange(other.local_user_id_, 0);
+        local_tag_ = std::exchange(other.local_tag_, nullptr);
+        local_ip_ = other.local_ip_;
+        local_user_id_ = other.local_user_id_;
         return *this;
     }
 
 private:
     friend class UserOnlineTracker;
-    void Arm(UserOnlineTracker& tracker) noexcept { tracker_ = &tracker; }
     void Reset() noexcept;
 
     UserOnlineTracker* tracker_ = nullptr;
     UserOnlineTracker::ReservationPtr quota_reservation_;
-    std::string local_tag_;
+    // The owned count pins this Worker-local map node through rehash and
+    // prevents erasure until the last lease releases it.
+    const std::string* local_tag_ = nullptr;
     OnlineClientIpKey local_ip_;
     uint64_t local_user_id_ = 0;
 };

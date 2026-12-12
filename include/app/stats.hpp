@@ -302,18 +302,7 @@ struct UserTraffic {
     uint64_t download = 0;
 };
 
-struct UserTrafficCounters {
-    std::unordered_map<int64_t, UserTraffic> users;
-
-    [[nodiscard]] bool empty() const noexcept { return users.empty(); }
-    [[nodiscard]] size_t size() const noexcept { return users.size(); }
-
-    auto begin() noexcept { return users.begin(); }
-    auto end() noexcept { return users.end(); }
-    auto begin() const noexcept { return users.begin(); }
-    auto end() const noexcept { return users.end(); }
-};
-
+using UserTrafficCounters = std::unordered_map<int64_t, UserTraffic>;
 
 class SessionTrackingState {
     struct Account {
@@ -345,15 +334,14 @@ public:
     SessionTrackingState& operator=(SessionTrackingState&&) = delete;
 
     void RegisterActiveSession(ActiveSession& node,
-                               std::string_view tag,
+                               std::string_view accounting_key,
                                int64_t user_id,
                                common::Traffic& traffic);
 
     void UnregisterActiveSession(ActiveSession& node) noexcept;
 
-    // Moves every pending delta of `tag` out of the ledger. Live sessions keep
-    // counting from here; only idle accounts are released.
-    [[nodiscard]] UserTrafficCounters TakeTraffic(std::string_view tag);
+    // Live sessions keep counting from this take; only idle accounts are released.
+    [[nodiscard]] UserTrafficCounters TakeTraffic(std::string_view accounting_key);
 
 private:
     struct AccountBucket {

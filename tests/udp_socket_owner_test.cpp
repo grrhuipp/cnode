@@ -160,8 +160,6 @@ protected:
     std::array<uint8_t, 1> callback_payload{0x5a};
     ::net::io_context io_context;
     WorkerCoordinatorFixture coordinator{io_context};
-    std::shared_ptr<::app::ConnectionLimiter> limiter =
-        ::app::ConnectionLimiter::Acquire({}, coordinator.Get());
     ::app::UserOnlineTracker online_users{*coordinator.Get()};
     UdpSocketFixtures sockets{io_context};
     UdpReplyPeer large_sink{io_context}, moved_sink{io_context};
@@ -181,7 +179,7 @@ protected:
     ::app::StatsShard uplink_stats;
     const ::app::UserStore::WorkerViews user_views;
     const ::app::AdmissionEnvironment admission{
-        *coordinator.Get(), *limiter, online_users, uplink_stats, user_views};
+        *coordinator.Get(), coordinator.Get()->Limiter(), online_users, uplink_stats, user_views};
     ::app::RequestLoadState request_load{1024, 0};
     const ::app::DatagramSessionEnvironment uplink_environment{
         .timeouts = {}, .dispatcher = &uplink_dispatcher,

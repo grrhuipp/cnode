@@ -4,6 +4,7 @@
 #include "app/prepared_inbound.hpp"
 #include "app/user_store.hpp"
 #include <array>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -30,9 +31,10 @@ class UserStoreBatch : public ::testing::Test {
 protected:
     UserStore::WorkerViews views;
     void Commit(UserStore::PublishedSnapshot snapshot) {
-        auto view = UserStore::PrepareWorkerView(snapshot);
-        UserStore::CommitSnapshot(std::move(snapshot));
-        views.Install(std::move(view));
+        Publication publication;
+        views.Stage(*snapshot, publication);
+        publication.Commit(std::move(snapshot));
+        views.Finish();
     }
     void SetUp() override { previous_ = UserStore::CaptureSnapshot(); }
     void TearDown() override {
@@ -199,12 +201,12 @@ TEST_F(UserStoreBatch, StagedReplacementAndRemovalBecomeVisibleTogether) {
     const auto old_credential = views.FindTrojanUser("previous", "old");
     ASSERT_TRUE(old_credential);
     const auto original_revision = views.CredentialRevision(UserProtocol::Trojan, "previous");
-    const UserStore::UserUpdate addition{"candidate", next_users};
-    const auto candidate = UserStore::PrepareUsers(
-        std::span(&addition, 1), UserStore::UserRemoval{UserProtocol::Trojan, "previous"});
+    const auto candidate = UserStore::StageTagUsers(
+        "candidate", UserStore::BuildTagUsers(next_users),
+        UserStore::UserRemoval{UserProtocol::Trojan, "previous"});
 
     Publication abandoned;
-    views.Stage(UserStore::PrepareWorkerView(candidate), abandoned);
+    views.Stage(*candidate, abandoned);
     EXPECT_TRUE(views.FindTrojanUser("previous", "old"));
     EXPECT_FALSE(views.FindVlessUser("candidate", {}));
     abandoned.Rollback();
@@ -212,9 +214,9 @@ TEST_F(UserStoreBatch, StagedReplacementAndRemovalBecomeVisibleTogether) {
     EXPECT_EQ(views.CredentialRevision(UserProtocol::Trojan, "previous"), original_revision);
 
     Publication update;
-    views.Stage(UserStore::PrepareWorkerView(candidate), update);
+    views.Stage(*candidate, update);
     EXPECT_FALSE(views.FindVlessUser("candidate", {}));
-    update.Commit();
+    update.Commit(candidate);
     EXPECT_FALSE(views.FindTrojanUser("previous", "old"));
     EXPECT_EQ(views.CredentialRevision(UserProtocol::Trojan, "previous"), 0);
     const auto new_credential = views.FindVlessUser("candidate", {});
@@ -224,6 +226,78 @@ TEST_F(UserStoreBatch, StagedReplacementAndRemovalBecomeVisibleTogether) {
     EXPECT_FALSE(views.FindTrojanUser("previous", "old"));
     EXPECT_EQ(views.FindVlessUser("candidate", {}), new_credential);
     EXPECT_EQ(old_credential->profile.user_id, 101);
+
+    const UserStore::WorkerViews retired(views.Pin(UserProtocol::Vless, "candidate"));
+    const UserStore::WorkerViews absent(views.Pin(UserProtocol::Trojan, "candidate"));
+    Commit(UserStore::StageTagUsers("candidate", UserStore::BuildTagUsers(old_users),
+        UserStore::UserRemoval{UserProtocol::Vless, "candidate"}));
+    EXPECT_FALSE(views.FindVlessUser("candidate", {}));
+    EXPECT_TRUE(views.FindTrojanUser("candidate", "old"));
+    EXPECT_EQ(retired.FindVlessUser("candidate", {}), new_credential);
+    EXPECT_FALSE(absent.FindTrojanUser("candidate", "old"));
+    Commit(UserStore::StageTagUsers("candidate", UserStore::BuildTagUsers(PreparedTrojanUsers{})));
+    EXPECT_FALSE(views.FindTrojanUser("candidate", "old"));
+    EXPECT_EQ(retired.FindVlessUser("candidate", {}), new_credential);
+}
+
+TEST_F(UserStoreBatch, FailedSecondWorkerPreparationPreservesBothLocalOwnersAndAllowsRetry) {
+    const UserSet users = PreparedTrojanUsers{PreparedTrojanUser{
+        .password_hash = "before", .profile = {.user_id = 101, .email = {}}}};
+    Commit(UserStore::PrepareUsers("before", users));
+    const auto original = UserStore::CaptureSnapshot();
+    UserStore::WorkerViews other(UserStore::PrepareWorkerView(original));
+    const auto first = views.FindTrojanUser("before", "before");
+    const auto second = other.FindTrojanUser("before", "before");
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first, second);
+    EXPECT_TRUE(first.owner_before(second) || second.owner_before(first));
+    const auto next = UserStore::StageTagUsers("after", UserStore::BuildTagUsers(
+        PreparedVlessUsers{PreparedVlessUser{.flow = {}, .profile = {.user_id = 202, .email = {}}}}),
+        UserStore::UserRemoval{UserProtocol::Trojan, "before"});
+
+    for (std::ptrdiff_t limit = 0; limit < 64; ++limit) {
+        Publication publication;
+        views.Stage(*next, publication);
+        bool failed = false;
+        fail_after = limit;
+        try {
+            other.Stage(*next, publication);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        fail_after = -1;
+        if (failed) {
+            publication.Rollback();
+            views.Finish();
+            other.Finish();
+            EXPECT_EQ(UserStore::CaptureSnapshot(), original);
+            const auto current = views.FindTrojanUser("before", "before");
+            const auto peer = other.FindTrojanUser("before", "before");
+            EXPECT_FALSE(first.owner_before(current) || current.owner_before(first));
+            EXPECT_FALSE(second.owner_before(peer) || peer.owner_before(second));
+            EXPECT_FALSE(views.FindVlessUser("after", {}));
+            EXPECT_FALSE(other.FindVlessUser("after", {}));
+            continue;
+        }
+
+        EXPECT_GT(limit, 0);
+        publication.Commit(next);
+        other.Finish();
+        EXPECT_FALSE(views.FindTrojanUser("before", "before"));
+        EXPECT_FALSE(other.FindTrojanUser("before", "before"));
+        const auto new_first = views.FindVlessUser("after", {});
+        const auto new_second = other.FindVlessUser("after", {});
+        ASSERT_TRUE(new_first);
+        EXPECT_EQ(new_first, new_second);
+        EXPECT_TRUE(new_first.owner_before(new_second) || new_second.owner_before(new_first));
+        EXPECT_EQ(views.CredentialRevision(UserProtocol::Vless, "after"),
+                  other.CredentialRevision(UserProtocol::Vless, "after"));
+        views.Finish();
+        EXPECT_EQ(first->profile.user_id, 101);
+        EXPECT_EQ(second->profile.user_id, 101);
+        return;
+    }
+    FAIL() << "single rename did not fit the preparation budget";
 }
 
 TEST_F(UserStoreBatch, SingleTagUpdateFitsSmallAllocationBudgetWithManyOtherTags) {
@@ -241,22 +315,76 @@ TEST_F(UserStoreBatch, SingleTagUpdateFitsSmallAllocationBudgetWithManyOtherTags
     }
     Commit(UserStore::PrepareUsers(updates));
     const auto original_count = UserStore::TotalUsers();
-    UserStore::PublishedSnapshot candidate;
+    std::array<UserStore::WorkerViews, 3> peers;
+    for (auto& peer : peers) peer.Install(UserStore::PrepareWorkerView(UserStore::CaptureSnapshot()));
+    std::vector<std::weak_ptr<const UserStore::VmessUserMap>> original;
+    for (const auto& tag : tags) original.push_back(views.VmessUsers(tag).users);
+
+    // 同一预算包含全局准备、四份 Worker 候选、共同提交和本地收尾。
     fail_after = 96;
     try {
-        candidate = UserStore::PrepareUsers(tags[0], next_users);
+        auto candidate = UserStore::StageTagUsers(tags[0], UserStore::BuildTagUsers(next_users));
+        Publication publication;
+        views.Stage(*candidate, publication);
+        for (auto& peer : peers) peer.Stage(*candidate, publication);
+        publication.Commit(std::move(candidate));
+        views.Finish();
+        for (auto& peer : peers) peer.Finish();
     } catch (...) {
         fail_after = -1;
         throw;
     }
     fail_after = -1;
-    Commit(std::move(candidate));
     const auto updated = views.VmessUsers(tags[0]);
-    const auto untouched = views.VmessUsers(tags[1]);
     ASSERT_EQ(updated.size(), 1);
-    ASSERT_EQ(untouched.size(), 1);
     EXPECT_EQ(updated[0].profile.user_id, 202);
-    EXPECT_EQ(untouched[0].profile.user_id, 101);
+    EXPECT_TRUE(original[0].expired());
+    for (const auto& peer : peers) {
+        const auto local = peer.VmessUsers(tags[0]);
+        EXPECT_EQ(local.users, updated.users);
+        EXPECT_EQ(local.revision, updated.revision);
+        EXPECT_TRUE(local.users.owner_before(updated.users) || updated.users.owner_before(local.users));
+    }
+    for (size_t i = 1; i < tags.size(); ++i) {
+        const auto untouched = views.VmessUsers(tags[i]);
+        ASSERT_EQ(untouched.size(), 1);
+        EXPECT_EQ(untouched[0].profile.user_id, 101);
+        EXPECT_FALSE(original[i].owner_before(untouched.users) ||
+                     untouched.users.owner_before(original[i]));
+    }
     EXPECT_EQ(UserStore::TotalUsers(), original_count);
+}
+
+TEST_F(UserStoreBatch, PinnedTagReleasesRemovedSiblingsAndSurvivorsKeepTheirOwners) {
+    std::array<std::string, 256> tags;
+    std::array<std::weak_ptr<const UserStore::TrojanUserMap>, 256> tables;
+    std::array<std::weak_ptr<const UserStore::TrojanCredential>, 256> owners;
+    for (size_t i = 0; i < tags.size(); ++i) {
+        tags[i] = "entry/" + std::to_string(i);
+        const auto prepared = UserStore::BuildTagUsers(PreparedTrojanUsers{PreparedTrojanUser{
+            .password_hash = tags[i], .profile = {.user_id = static_cast<int64_t>(i), .email = {}}}});
+        tables[i] = std::get<std::shared_ptr<const UserStore::TrojanUserMap>>(prepared.payload);
+        Commit(UserStore::StageTagUsers(tags[i], prepared));
+        owners[i] = views.FindTrojanUser(tags[i], tags[i]);
+    }
+    const UserStore::WorkerViews retired(views.Pin(UserProtocol::Trojan, tags[0]));
+    const UserSet empty = PreparedTrojanUsers{};
+    std::vector<UserStore::UserUpdate> updates;
+    for (size_t i = 0; i < tags.size(); i += 2) updates.push_back({tags[i], empty});
+    Commit(UserStore::PrepareUsers(updates));
+    for (size_t i = 0; i < tags.size(); ++i) {
+        const auto user = views.FindTrojanUser(tags[i], tags[i]);
+        if (i % 2 == 0) {
+            EXPECT_FALSE(user);
+            EXPECT_EQ(owners[i].expired(), i != 0);
+            EXPECT_EQ(tables[i].expired(), i != 0);
+        } else {
+            ASSERT_TRUE(user);
+            EXPECT_EQ(user->profile.user_id, static_cast<int64_t>(i));
+            EXPECT_FALSE(owners[i].expired());
+        }
+    }
+    EXPECT_TRUE(retired.FindTrojanUser(tags[0], tags[0]));
+    EXPECT_FALSE(retired.FindTrojanUser(tags[1], tags[1]));
 }
 }  // namespace

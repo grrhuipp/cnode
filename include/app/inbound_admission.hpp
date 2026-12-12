@@ -263,17 +263,11 @@ public:
     TryAdmitSync() {
         try {
             auto sync = environment_->online_users.TryConnectSessionSync(
-                ctx_->inbound.tag, user_id_, ctx_->inbound.source_ip, device_limit_);
+                DeviceScope(*ctx_), user_id_, ctx_->inbound.source_ip, device_limit_);
             if (!sync) return std::nullopt;
-            if (!*sync) {
-                LOG_CONN_DEBUG(*ctx_, "User {} exceeded device limit ({})", user_id_, device_limit_);
-                LOG_ACCESS(common::FormatAccessLog(*ctx_, common::AccessStatus::Rejected, "device limit"));
-                return tl::expected<UserOnlineSessionGuard, common::ErrorCode>(
-                    tl::unexpected(common::ErrorCode::PERMISSION_DENIED));
-            }
             LOG_CONN_DEBUG(*ctx_, "authentication succeeded from {}:{}",
                            ctx_->inbound.source_ip, ctx_->inbound.source_port);
-            return tl::expected<UserOnlineSessionGuard, common::ErrorCode>(std::move(**sync));
+            return tl::expected<UserOnlineSessionGuard, common::ErrorCode>(std::move(*sync));
         } catch (...) {
             return tl::expected<UserOnlineSessionGuard, common::ErrorCode>(
                 tl::unexpected(ClassifyInboundAdmissionException(std::current_exception())));
@@ -291,12 +285,17 @@ private:
                          const common::UserProfile& profile) noexcept
         : environment_(&environment), ctx_(&ctx), user_id_(profile.user_id), device_limit_(profile.device_limit) {}
 
+    static std::string_view DeviceScope(const common::Context& ctx) noexcept {
+        const auto& inbound = ctx.inbound;
+        return inbound.accounting_key.empty() ? inbound.tag : inbound.accounting_key;
+    }
+
     static net::awaitable<tl::expected<UserOnlineSessionGuard, common::ErrorCode>> AdmitSession(
         const AdmissionEnvironment& environment, common::Context& ctx,
         int64_t user_id, uint32_t device_limit) {
         try {
             auto session = co_await environment.online_users.TryConnectSession(
-                ctx.inbound.tag, user_id, ctx.inbound.source_ip, device_limit);
+                DeviceScope(ctx), user_id, ctx.inbound.source_ip, device_limit);
             if (!session) {
                 LOG_CONN_DEBUG(ctx, "User {} exceeded device limit ({})", user_id, device_limit);
                 LOG_ACCESS(common::FormatAccessLog(ctx, common::AccessStatus::Rejected, "device limit"));

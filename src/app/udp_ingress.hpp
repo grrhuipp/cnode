@@ -395,7 +395,8 @@ public:
         ::proxy::InboundDatagramOwner session_owner,
         std::chrono::steady_clock::time_point last_active,
         std::chrono::seconds idle_timeout,
-        std::shared_ptr<UdpHandoffRecord> record = {});
+        std::shared_ptr<UdpHandoffRecord> record = {},
+        UdpResourceBudget::AssociationLease association = {});
     void CleanupClientSessions(SocketState& socket) noexcept;
     void CleanupAllClientSessions() noexcept;
 
@@ -422,12 +423,14 @@ private:
     void ProcessDecoded(const UdpDatagramContext& datagram,
         proxy::InboundDatagramResult decoded,
         std::chrono::steady_clock::time_point now,
-        std::shared_ptr<UdpHandoffRecord> record = {});
+        std::shared_ptr<UdpHandoffRecord> record = {},
+        UdpResourceBudget::AssociationLease association = {});
 
     // A datagram of a replay-protected protocol session, run by this Worker.
     void DeliverSessionDatagram(const UdpDatagramContext& datagram,
         const UdpHandoffIdentity& identity, proxy::InboundDatagramResult decoded,
-        std::chrono::steady_clock::time_point now);
+        std::chrono::steady_clock::time_point now,
+        UdpResourceBudget::AssociationLease association = {});
     // With other Workers present: forwards a datagram of a session another
     // Worker runs, or queues it while the directory decides who runs it.
     // False when this Worker runs the session.
@@ -436,8 +439,6 @@ private:
     struct PendingSessionClaim;
     void StartSessionClaim(const UdpDatagramContext& datagram,
         const UdpHandoffIdentity& identity, proxy::InboundDatagramResult& decoded);
-    net::awaitable<void> RunSessionClaim(UdpHandoffIdentity identity,
-        SessionOwnerKey key, uint64_t token, GroupCoordinator& coordinator);
     void ResolveSessionClaim(const UdpHandoffIdentity& identity, SessionClaim claim);
     void ReleaseOwnedSession(ClientSession& session) noexcept;
     void RegisterNativeJob(const ClientSessionPtr& session);
@@ -640,7 +641,7 @@ private:
     // name it by, the directory entry that told them, and every Worker that
     // did forward, each of which learns when the session ends.
     uint64_t relay_token_ = 0;
-    SessionOwnership ownership_;
+    std::optional<SessionOwnership> ownership_;
     std::vector<uint32_t> relay_sources_;
 };
 

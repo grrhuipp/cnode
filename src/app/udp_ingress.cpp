@@ -2,6 +2,7 @@
 #include "app/relay.hpp"
 #include "udp_session_relay.hpp"
 #include "app/inbound_handler.hpp"
+#include "app/group_coordinator.hpp"
 #include "app/request_load.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "app/inbound_admission.hpp"
@@ -42,7 +43,16 @@ UdpIngress::PendingUdpReply::SendBuffers() const noexcept {
 
 namespace {
 
-using app::NativeAssociationAdmission;
+void ReportSessionClaimFailure(StatsShard& stats, std::exception_ptr failure) noexcept {
+    const auto code = ClassifyInboundAdmissionException(failure);
+    (void)RejectInbound(stats, nullptr, code);
+    if (code == common::ErrorCode::CANCELLED) return;
+    try {
+        LOG_NET_WARN("UDP shared session failed > {}", common::ErrorCodeToString(code));
+    } catch (...) {
+        // Admission already accounted for the error; logging can itself run out of memory.
+    }
+}
 
 constexpr size_t kMaxQueuedUdpDatagrams = 256;
 constexpr size_t kMaxQueuedUdpBytes = 512 * 1024;
@@ -569,14 +579,6 @@ void UdpIngress::RequestStop() noexcept {
     }
 
     CloseMatchingJobs([](const ClientSession&) noexcept { return true; });
-    // Claims still in flight resolve to nothing once stopping.
-    if (relay_) {
-        for (const auto& [token, owned] : owned_tokens_) {
-            (void)owned;
-            relay_->ReleaseToken(token);
-        }
-    }
-    owned_tokens_.clear();
     NotifyCompletion();
 }
 
@@ -766,7 +768,13 @@ bool UdpIngress::ProcessDatagramWith(const UdpDatagramContext& datagram, proxy::
             &socket,
             ClientSessionKey{decoded->session_owner, decoded->session_id, {},
                              prepared->settings.get()}};
-        if (relay_ && RouteSessionDatagram(datagram, identity, *decoded)) return true;
+        if (relay_) {
+            if (RouteSessionDatagram(datagram, identity, *decoded)) return true;
+        } else if (datagram.environment.admission->coordinator.WorkerCount() > 1) {
+            (void)RejectInbound(datagram.environment.admission->stats, nullptr,
+                                common::ErrorCode::INTERNAL);
+            return true;
+        }
         if (!datagram.allow_new_sessions) {
             const auto* record = handoff_directory_.Find(identity);
             const auto known = record ? record->session.lock() : nullptr;
@@ -789,7 +797,7 @@ bool UdpIngress::ProcessDatagramWith(const UdpDatagramContext& datagram, proxy::
 
 void UdpIngress::DeliverSessionDatagram(const UdpDatagramContext& datagram,
     const UdpHandoffIdentity& identity, proxy::InboundDatagramResult decoded,
-    std::chrono::steady_clock::time_point now) {
+    std::chrono::steady_clock::time_point now, UdpResourceBudget::AssociationLease association) {
     auto record = handoff_directory_.Claim(
         identity, datagram.environment.prepared->settings, *decoded.association_policy);
     if (!record) return;
@@ -814,7 +822,7 @@ void UdpIngress::DeliverSessionDatagram(const UdpDatagramContext& datagram,
             datagram.client_endpoint, proxy::InboundDatagramCheck::Commit)) {
         return;
     }
-    ProcessDecoded(datagram, std::move(decoded), now, std::move(record));
+    ProcessDecoded(datagram, std::move(decoded), now, std::move(record), std::move(association));
 }
 
 // What a claim holds while the coordinator decides which Worker runs the
@@ -829,8 +837,15 @@ struct UdpIngress::PendingSessionClaim {
         std::optional<common::ForwardedMetadata> forwarded;
         // The Worker that received it.
         uint32_t source = 0;
+        UdpResourceBudget::PayloadReservation reservation{};
     };
 
+    explicit PendingSessionClaim(UdpIngress& ingress) noexcept
+        : ingress(ingress), association(ingress.budget_.AcquireAssociation()) {}
+    ~PendingSessionClaim() { Release(); }
+
+    UdpIngress& ingress;
+    UdpResourceBudget::AssociationLease association;
     SocketStatePtr socket;
     DatagramSessionEnvironment environment;
     const proxy::InboundDatagramAssociationPolicy* policy = nullptr;
@@ -840,7 +855,25 @@ struct UdpIngress::PendingSessionClaim {
     common::RingDeque<Datagram> datagrams;
 
     void Queue(Datagram datagram) {
-        if (datagrams.size() < kMaxPendingClaimDatagrams) datagrams.push_back(std::move(datagram));
+        if (datagrams.size() >= kMaxPendingClaimDatagrams) return;
+        datagram.reservation = ingress.budget_.ReservePayload(datagram.payload);
+        if (datagram.reservation) datagrams.push_back(std::move(datagram));
+    }
+
+    void Release() noexcept {
+        if (token) {
+            ingress.owned_tokens_.erase(token);
+            common::MaybeShrinkHashContainer(ingress.owned_tokens_);
+            ingress.relay_->ReleaseToken(token);
+            while (!datagrams.empty()) {
+                const auto source = datagrams.front().source;
+                if (source != ingress.relay_->Index()) ingress.relay_->SendGone(source, token);
+                datagrams.pop_front();
+            }
+            token = 0;
+        }
+        datagrams.clear();
+        association = {};
     }
 };
 
@@ -861,24 +894,30 @@ bool UdpIngress::RouteSessionDatagram(const UdpDatagramContext& datagram,
         }
         return true;
     }
-    if (const auto pending = pending_claims_.find(identity); pending != pending_claims_.end()) {
-        pending->second->Queue(PendingSessionClaim::Datagram{
-            .client = datagram.client_endpoint, .packet_id = *decoded.packet_id,
-            .target = std::move(decoded.target), .payload = std::move(decoded.payload),
-            .forwarded = std::move(decoded.forwarded), .source = relay_->Index()});
-        return true;
+    try {
+        if (const auto pending = pending_claims_.find(identity); pending != pending_claims_.end()) {
+            pending->second->Queue(PendingSessionClaim::Datagram{
+                .client = datagram.client_endpoint, .packet_id = *decoded.packet_id,
+                .target = std::move(decoded.target), .payload = std::move(decoded.payload),
+                .forwarded = std::move(decoded.forwarded), .source = relay_->Index()});
+            return true;
+        }
+        if (!datagram.allow_new_sessions) return false;
+        StartSessionClaim(datagram, identity, decoded);
+    } catch (...) {
+        ReportSessionClaimFailure(datagram.environment.admission->stats, std::current_exception());
     }
-    if (!datagram.allow_new_sessions) return false;
-    StartSessionClaim(datagram, identity, decoded);
     return true;
 }
 
 void UdpIngress::StartSessionClaim(const UdpDatagramContext& datagram,
     const UdpHandoffIdentity& identity, proxy::InboundDatagramResult& decoded) {
-    if (pending_claims_.size() >= kMaxPendingSessionClaims || !datagram.environment.admission) {
+    const auto& admission = *datagram.environment.admission;
+    if (pending_claims_.size() >= kMaxPendingSessionClaims) {
+        (void)RejectInbound(admission.stats, nullptr, common::ErrorCode::RESOURCE_EXHAUSTED);
         return;
     }
-    auto claim = std::make_unique<PendingSessionClaim>();
+    auto claim = std::make_unique<PendingSessionClaim>(*this);
     claim->socket = datagram.socket->shared_from_this();
     claim->environment = datagram.environment;
     claim->policy = decoded.association_policy;
@@ -888,97 +927,69 @@ void UdpIngress::StartSessionClaim(const UdpDatagramContext& datagram,
         .client = datagram.client_endpoint, .packet_id = *decoded.packet_id,
         .target = std::move(decoded.target), .payload = std::move(decoded.payload),
         .forwarded = std::move(decoded.forwarded), .source = relay_->Index()});
+    if (claim->datagrams.empty()) return;
     const auto key = NativeSessionOwnerKey(*datagram.socket, identity.client);
-    auto& coordinator = datagram.environment.admission->coordinator;
     const auto [entry, inserted] = pending_claims_.try_emplace(identity, std::move(claim));
     if (!inserted) return;
     auto& pending = *entry->second;
-    // Other Workers may learn this token from the directory before the claim
-    // returns here; their datagrams then join the queue above.
-    // If allocating the token fails, there is no in-flight claim to retire
-    // the pending row. Unlink it on the same rollback path.
+    ++session_claims_;
     try {
-        pending.token = relay_->ReserveToken(*this);
-        owned_tokens_.try_emplace(pending.token, OwnedToken{.pending = &pending, .session = {}});
-        ++session_claims_;
-        try {
-            net::co_spawn(io_context_,
-                RunSessionClaim(identity, key, pending.token, coordinator),
-                [this](std::exception_ptr) {
-                    --session_claims_;
-                    NotifyCompletion();
-                });
-        } catch (...) {
-            --session_claims_;
-            throw;
+        std::optional<SessionOwner> candidate;
+        if (pending.association) {
+            // Forwarding may start before the claim returns to this Worker.
+            pending.token = relay_->ReserveToken(*this);
+            owned_tokens_.try_emplace(pending.token, OwnedToken{.pending = &pending, .session = {}});
+            candidate = SessionOwner{relay_->Index(), pending.token};
         }
+        net::co_spawn(io_context_, ClaimSessionOwner(admission.coordinator, key, candidate),
+            [this, identity, &stats = admission.stats](
+                std::exception_ptr failure, SessionClaim result) noexcept {
+                if (failure) result = std::move(failure);
+                try {
+                    ResolveSessionClaim(identity, std::move(result));
+                } catch (...) {
+                    ReportSessionClaimFailure(stats, std::current_exception());
+                }
+                --session_claims_;
+                NotifyCompletion();
+            });
     } catch (...) {
-        if (pending.token != 0) {
-            owned_tokens_.erase(pending.token);
-            common::MaybeShrinkHashContainer(owned_tokens_);
-            relay_->ReleaseToken(pending.token);
-        }
+        --session_claims_;
         pending_claims_.erase(entry);
         throw;
     }
 }
 
-net::awaitable<void> UdpIngress::RunSessionClaim(UdpHandoffIdentity identity,
-    SessionOwnerKey key, uint64_t token, GroupCoordinator& coordinator) {
-    SessionClaim claim;
-    try {
-        claim = co_await ClaimSessionOwner(coordinator, key, SessionOwner{relay_->Index(), token});
-    } catch (...) {
-        // Without the directory the session cannot be shared: it runs here,
-        // unannounced, as with a single Worker.
-        claim = SessionClaim{.owner = SessionOwner{relay_->Index(), token}, .ownership = {}};
-    }
-    ResolveSessionClaim(identity, std::move(claim));
-}
-
 void UdpIngress::ResolveSessionClaim(const UdpHandoffIdentity& identity, SessionClaim claim) {
-    const auto found = pending_claims_.find(identity);
-    if (found == pending_claims_.end()) return;
-    auto pending = std::move(found->second);
-    pending_claims_.erase(found);
+    auto pending = std::move(pending_claims_.extract(identity).mapped());
     common::MaybeShrinkHashContainer(pending_claims_);
-    const uint64_t token = pending->token;
-    // Disarm the raw pending pointer before any throwing path can destroy `pending`.
-    if (auto tok = owned_tokens_.find(token); tok != owned_tokens_.end()) {
-        tok->second.pending = nullptr;
-    }
-    const bool owned_here = claim.owner.worker == relay_->Index();
-    const auto release_token = [&]() noexcept {
-        owned_tokens_.erase(token);
-        common::MaybeShrinkHashContainer(owned_tokens_);
-        relay_->ReleaseToken(token);
-    };
-    struct TokenGuard {
-        const decltype(release_token)& release;
-        bool active = true;
-        ~TokenGuard() noexcept {
-            if (active) release();
-        }
-    } token_guard{release_token};
+    if (const auto* failure = std::get_if<std::exception_ptr>(&claim))
+        std::rethrow_exception(*failure);
+    if (state_ != State::Running || !OwnsSocket(*pending->socket)) return;
 
-    if (state_ != State::Running || !OwnsSocket(*pending->socket)) {
+    if (const auto* rejection = std::get_if<SessionClaimRejection>(&claim)) {
+        if (*rejection != SessionClaimRejection::Cancelled) {
+            (void)RejectInbound(pending->environment.admission->stats, nullptr,
+                                common::ErrorCode::RESOURCE_EXHAUSTED);
+        }
         return;
     }
-    if (!owned_here) {
-        // Nobody learned this token: the directory named another owner.
-        release_token();
-        token_guard.active = false;
+    if (const auto* owner = std::get_if<SessionOwner>(&claim)) {
+        // A retired local socket can still own this key until its release is
+        // drained. An existing token never authorizes another local dispatch.
+        if (owner->worker == relay_->Index()) return;
         relay_->AddRoute(*pending->socket, identity.client, *pending->environment.prepared,
-            claim.owner, std::chrono::steady_clock::now() + kRemoteRouteLease);
+            *owner, std::chrono::steady_clock::now() + kRemoteRouteLease);
         while (!pending->datagrams.empty()) {
             auto datagram = std::move(pending->datagrams.front());
             pending->datagrams.pop_front();
             if (!common::SetUdpTarget(datagram.payload, datagram.target)) continue;
-            relay_->Forward(claim.owner.worker, claim.owner.token, datagram.packet_id,
+            relay_->Forward(owner->worker, owner->token, datagram.packet_id,
                             datagram.client, std::move(datagram.payload));
         }
         return;
     }
+    auto& ownership = std::get<SessionOwnership>(claim);
     const auto* receiver = pending->environment.handler
         ? &pending->environment.handler->ReceiverSettings() : nullptr;
     if (!receiver || !pending->environment.prepared || !pending->environment.prepared->settings) {
@@ -997,6 +1008,8 @@ void UdpIngress::ResolveSessionClaim(const UdpHandoffIdentity& identity, Session
             .worker_id = pending->worker_id,
             .environment = pending->environment,
         };
+        // The local input queue takes its own charge after setting the target.
+        datagram.reservation = {};
         DeliverSessionDatagram(context, identity, proxy::InboundDatagramResult{
             .target = std::move(datagram.target),
             .payload = std::move(datagram.payload),
@@ -1006,25 +1019,14 @@ void UdpIngress::ResolveSessionClaim(const UdpHandoffIdentity& identity, Session
             .packet_id = datagram.packet_id,
             .association_policy = pending->policy,
             .user = &pending->profile,
-        }, std::chrono::steady_clock::now());
+        }, std::chrono::steady_clock::now(), std::move(pending->association));
         if (!session) {
             const auto* record = handoff_directory_.Find(identity);
             session = record ? record->session.lock() : nullptr;
-            if (!session || session->Closed()) {
-                // Creation failed: datagrams of other Workers draw a Gone.
-                session.reset();
-                return;
-            }
-            if (claim.ownership) {
-                session->relay_token_ = token;
-                session->ownership_ = std::move(claim.ownership);
-                owned_tokens_.insert_or_assign(token, OwnedToken{.pending = nullptr, .session = session});
-                token_guard.active = false;
-            } else {
-                // The directory was full: the session runs here unannounced.
-                release_token();
-                token_guard.active = false;
-            }
+            if (!session || session->Closed()) return;
+            owned_tokens_.at(pending->token) = OwnedToken{.pending = nullptr, .session = session};
+            session->relay_token_ = std::exchange(pending->token, 0);
+            session->ownership_.emplace(std::move(ownership));
         }
         if (datagram.source != relay_->Index() && session->relay_token_ &&
             std::find(session->relay_sources_.begin(), session->relay_sources_.end(),
@@ -1044,17 +1046,18 @@ void UdpIngress::ReceiveRelayedDatagram(uint32_t from, uint64_t token, uint64_t 
     }
     const auto datagram = common::InspectUdpDatagram(payload);
     if (!datagram.Valid()) return;
+    auto* pending = found->second.pending;
+    const auto session = found->second.session.lock();
+    if (!pending && (!session || session->Closed() || !session->handoff_record_)) {
+        relay_->SendGone(from, token);
+        return;
+    }
     try {
         common::TargetAddress target = *datagram.target;
-        if (auto* pending = found->second.pending) {
+        if (pending) {
             pending->Queue(PendingSessionClaim::Datagram{
                 .client = client, .packet_id = packet_id, .target = std::move(target),
                 .payload = std::move(payload), .forwarded = std::nullopt, .source = from});
-            return;
-        }
-        const auto session = found->second.session.lock();
-        if (!session || session->Closed() || !session->handoff_record_) {
-            relay_->SendGone(from, token);
             return;
         }
         // The path rule of the association treats this Worker's socket as
@@ -1073,13 +1076,14 @@ void UdpIngress::ReceiveRelayedDatagram(uint32_t from, uint64_t token, uint64_t 
         }
         (void)session->Push(target, std::move(payload));
     } catch (...) {
-        // Allocation failure drops the datagram.
+        auto& stats = pending ? pending->environment.admission->stats : session->request_->admission->stats;
+        ReportSessionClaimFailure(stats, std::current_exception());
     }
 }
 
 void UdpIngress::ReleaseOwnedSession(ClientSession& session) noexcept {
     const uint64_t token = std::exchange(session.relay_token_, 0);
-    session.ownership_.Release();
+    session.ownership_.reset();
     if (!relay_) return;
     owned_tokens_.erase(token);
     common::MaybeShrinkHashContainer(owned_tokens_);
@@ -1090,7 +1094,7 @@ void UdpIngress::ReleaseOwnedSession(ClientSession& session) noexcept {
 
 void UdpIngress::ProcessDecoded(const UdpDatagramContext& datagram,
     proxy::InboundDatagramResult result, std::chrono::steady_clock::time_point now,
-    std::shared_ptr<UdpHandoffRecord> record) {
+    std::shared_ptr<UdpHandoffRecord> record, UdpResourceBudget::AssociationLease association) {
     auto* decoded = &result;
     auto& socket = *datagram.socket;
 
@@ -1165,7 +1169,8 @@ void UdpIngress::ProcessDecoded(const UdpDatagramContext& datagram,
         auto client_session = CreateClientSession(
             socket_pin, client_session_key, datagram.io_context,
             std::move(reply), datagram.client_endpoint,
-            decoded->session_owner, now, datagram.environment.timeouts.IdleTimeout(), record);
+            decoded->session_owner, now, datagram.environment.timeouts.IdleTimeout(), record,
+            std::move(association));
         if (!client_session) return;
         packet_session = client_session;
         preparation_session = client_session;
@@ -1377,10 +1382,11 @@ UdpIngress::ClientSessionPtr UdpIngress::CreateClientSession(
     const SocketStatePtr& socket, const ClientSessionKey& client_key,
     net::io_context& io_context, ReplyRoute reply, udp::endpoint reply_endpoint,
     proxy::InboundDatagramOwner owner, std::chrono::steady_clock::time_point last_active,
-    std::chrono::seconds idle_timeout, std::shared_ptr<UdpHandoffRecord> record) {
+    std::chrono::seconds idle_timeout, std::shared_ptr<UdpHandoffRecord> record,
+    UdpResourceBudget::AssociationLease association) {
     if (state_ != State::Running || !socket || !OwnsSocket(*socket) ||
         client_key.owner.size == 0 || !client_key.owner.Same(owner)) return nullptr;
-    auto association = budget_.AcquireAssociation();
+    if (!association) association = budget_.AcquireAssociation();
     if (!association) return nullptr;
     auto session = std::make_shared<ClientSession>(
         io_context, std::move(reply), std::move(reply_endpoint), std::move(owner),
@@ -1487,6 +1493,11 @@ void UdpIngress::CloseSocket(SocketState& socket) noexcept {
     if (found == sockets_.end()) return;
     auto pin = std::move(found->second);
     sockets_.erase(found);
+    // Keep the socket identity pinned until completion, but return local
+    // budgets immediately and stop accepting relay traffic for this socket.
+    for (auto& [identity, pending] : pending_claims_) {
+        if (identity.socket == &socket) pending->Release();
+    }
     while (!socket.remote_routes.empty()) {
         relay_->RemoveRoute(socket.remote_routes.begin()->second);
     }

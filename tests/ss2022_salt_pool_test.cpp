@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "app/group_coordinator.hpp"
+#include "proxy/register_builtins.hpp"
 #include "proxy/shadowsocks/ss_salt_pool.hpp"
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/cancellation_signal.hpp>
@@ -103,7 +104,9 @@ protected:
     std::thread control_thread, first_thread, second_thread;
 
     void Start(size_t capacity) {
-        coordinator = std::make_shared<app::GroupCoordinator>(control, capacity);
+        coordinator = std::make_shared<app::GroupCoordinator>(
+            control, app::CoordinatorConfig{
+                .capacity = capacity, .protocols = proxy::PrepareCoordinatorServices()});
         coordinator->RegisterWorker();
         coordinator->RegisterWorker();
         control_thread = std::thread([this] { control.run(); });
@@ -118,7 +121,6 @@ protected:
             coordinator->CloseAdmission();
             net::co_spawn(control, [this]() -> net::awaitable<void> {
                 co_await coordinator->AsyncJoin();
-                coordinator->ReleaseServices();
                 co_await coordinator->Finalize();
             }, net::use_future).get();
             coordinator.reset();

@@ -99,17 +99,9 @@ net::awaitable<PublicationPreparation> PreparePublicationOnWorkers(
     const UserStore::PublishedSnapshot& users,
     const bool& stopping) {
     ThrowIfStopping(stopping);
-    std::vector<UserStore::WorkerView> views;
-    if (users) {
-        views.reserve(workers.size());
-        for (size_t i = 0; i < workers.size(); ++i) {
-            views.push_back(UserStore::PrepareWorkerView(users));
-        }
-    }
-    const auto prepare = [&](Worker& worker, size_t i) {
-        auto view = users ? std::move(views[i]) : UserStore::WorkerView{};
-        return worker.PostCall([&worker, &publication, &candidate, view = std::move(view)]() mutable {
-            return worker.PreparePublication(publication, candidate, std::move(view));
+    const auto prepare = [&publication, &candidate, snapshot = users.get()](Worker& worker, size_t) {
+        return worker.PostCall([&worker, &publication, &candidate, snapshot] {
+            return worker.PreparePublication(publication, candidate, snapshot);
         });
     };
     if (!candidate.inbound ||

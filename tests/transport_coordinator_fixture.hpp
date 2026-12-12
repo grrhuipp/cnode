@@ -30,7 +30,6 @@ private:
     net::io_context control_;
     net::awaitable<void> Shutdown() {
         co_await coordinator_->AsyncJoin();
-        coordinator_->ReleaseServices();
         co_await coordinator_->Finalize();
     }
     net::executor_work_guard<net::io_context::executor_type> guard_;
