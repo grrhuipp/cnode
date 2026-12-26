@@ -12,7 +12,7 @@ struct ConfigCase {
 };
 
 inline constexpr char kFragmentConfig[] =
-    R"({"workers":1,"includes":["fragment.json"]})";
+    R"({"workers":1,"log":{"logDir":"logs"},"includes":["fragment.json"]})";
 inline constexpr char kListenerConfig[] =
     R"({"workers":1,"log":{"logDir":"logs"},"includes":["fragment.json"],"inbounds":[{"tag":"matrix","protocol":"vless","listen":"127.0.0.1","port":@PORT@,"settings":{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]}}]})";
 inline constexpr char kTwoWorkerConfig[] =
