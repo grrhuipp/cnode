@@ -178,7 +178,7 @@ inline std::vector<Observation> PhysicalSessions(const std::vector<PhysicalCase>
     auto listener = Socket::Listen();
     auto reservation = Socket::ReserveTcp();
     const auto front = reservation.Port();
-    Configure(root.Path(), VlessInbound(front), AnyOutbound(listener.Port(), password));
+    if (!reference) Configure(root.Path(), VlessInbound(front), AnyOutbound(listener.Port(), password));
     TlsContext tls(true);
     std::atomic<size_t> roundtrip_done{0};
     std::atomic<size_t> completed{0};
@@ -201,7 +201,7 @@ inline std::vector<Observation> PhysicalSessions(const std::vector<PhysicalCase>
             completed.store(i + 1);
         }
     });
-    std::vector<std::string> command{Binary().string(), "--config-dir", root.Path().string()};
+    std::vector<std::string> command{Binary().string(), "-c", (root.Path() / "config.json").string()};
 #ifdef CNODE_REFERENCE_ANYTLS_CLIENT
     if (reference) command = {CNODE_REFERENCE_ANYTLS_CLIENT, "-l", "127.0.0.1:" + std::to_string(front),
                              "-s", "127.0.0.1:" + std::to_string(listener.Port()),

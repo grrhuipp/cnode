@@ -3,13 +3,15 @@
 #include "infra/config.hpp"
 #include "infra/json.hpp"
 
+#include <chrono>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace {
 
 infra::AnyTlsSettings Parse(std::string_view body) {
-    const auto source = infra::parse(body, infra::KeyComparison::AsciiCaseInsensitive);
+    const auto source = infra::parse(body);
     return std::get<infra::AnyTlsSettings>(infra::ParseOutboundSettings("anytls", source.as_object()));
 }
 
@@ -38,8 +40,19 @@ TEST(AnytlsOutboundSettings, PasswordHashPreservesEmbeddedNull) {
     }
 }
 
+TEST(AnytlsOutboundSettings, SessionTimeoutMustFitSteadyClockWithoutNarrowing) {
+    const auto maximum = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::duration::max());
+    const std::string prefix =
+        R"({"address":"example.com","port":443,"password":"secret","idleSessionTimeout":)";
+    EXPECT_EQ(Parse(prefix + std::to_string(maximum.count()) + '}').idle_session_timeout, maximum);
+    EXPECT_THROW(Parse(prefix + std::to_string(maximum.count() + 1) + '}'), std::invalid_argument);
+}
+
 TEST(AnytlsOutboundSettings, InvalidSessionPoliciesAreRejected) {
     for (const auto field : {
+        R"("idleSessionCheckInterval":0)", R"("idleSessiontimeout":20)",
+        R"("minIdleSessions":2)",
         R"("idleSessionCheckInterval":9223372036854775807)",
         R"("idleSessionTimeout":9223372036854775807)",
         R"("idleSessionCheckInterval":"30")", R"("idleSessionTimeout":0)",

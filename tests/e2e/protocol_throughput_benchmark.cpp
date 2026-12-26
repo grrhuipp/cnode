@@ -124,7 +124,7 @@ HopTopology BuildProtocolHop(std::string_view protocol,
                                  {"protocol", "vless"},
                                  {"listen", "127.0.0.1"},
                                  {"port", entry_port},
-                                 {"outboundTag", "direct"},
+                                 {"outbound", "direct"},
                                  {"settings", {{"clients", {{{"id", UserId}}}}}},
                                  {"sniffing", {{"enabled", false}}}});
         topo.outbounds.push_back(tls::Direct());
@@ -135,7 +135,7 @@ HopTopology BuildProtocolHop(std::string_view protocol,
                              {"protocol", "vless"},
                              {"listen", "127.0.0.1"},
                              {"port", entry_port},
-                             {"outboundTag", "proto-out"},
+                             {"outbound", "proto-out"},
                              {"settings", {{"clients", {{{"id", UserId}}}}}},
                              {"sniffing", {{"enabled", false}}}});
 
@@ -200,7 +200,7 @@ HopTopology BuildProtocolHop(std::string_view protocol,
                      {"protocol", protocol},
                      {"listen", "127.0.0.1"},
                      {"port", hop_port},
-                     {"outboundTag", "direct"},
+                     {"outbound", "direct"},
                      {"sniffing", {{"enabled", false}}},
                      {"streamSettings", server_stream}};
     Json proto_out = {{"tag", "proto-out"},
@@ -264,7 +264,7 @@ HopTopology BuildProtocolHop(std::string_view protocol,
                                  {"port", hop_port},
                                  {"method", method},
                                  {"password", password}};
-        if (uot) proto_out["settings"]["uot"] = true;
+        if (uot) proto_out["settings"]["uot"] = "v2";
     } else if (protocol == "anytls") {
         proto_in["settings"] = {{"clients", {{{"password", "secret"}}}}};
         proto_out["settings"] = {{"address", "127.0.0.1"},
@@ -312,13 +312,13 @@ TEST_P(ProtocolTcpThroughputBenchmark, VerifiedTransfer) {
         tc.protocol, tc.variant, entry_res.Port(), hop_res.Port(), fallback_listener.Port());
 
     tls::Config(root.Path(), topo.inbounds, topo.outbounds,
-                {{"log", {{"loglevel", "info"}}},
+                {{"log", {{"logLevel", "info"}}},
                  {"timeouts", {{"handshake", 10}, {"connIdle", 60}, {"write", 60},
                                {"uplinkOnly", 10}, {"downlinkOnly", 10}}}});
 
     const auto usage_before = ChildrenUsage();
     const auto lifetime_started = Clock::now();
-    Child child({binary.string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({binary.string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForLog("server started", Remaining(deadline));
     const auto startup_memory = child.ReadMemorySnapshot();
 
@@ -472,7 +472,7 @@ TEST_P(ProtocolUdpThroughputBenchmark, VerifiedDatagramTransfer) {
 
         const auto usage_before = ChildrenUsage();
         const auto lifetime_started = Clock::now();
-        Child child({binary.string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+        Child child({binary.string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
         child.WaitForLog("server started", Remaining(deadline));
         const auto startup_memory = child.ReadMemorySnapshot();
 
@@ -539,7 +539,7 @@ TEST_P(ProtocolUdpThroughputBenchmark, VerifiedDatagramTransfer) {
             {"protocol", "shadowsocks"},
             {"listen", "127.0.0.1"},
             {"port", entry_res.port},
-            {"outboundTag", "direct"},
+            {"outbound", "direct"},
             {"settings",
              {{"method", is_2022 ? "2022-blake3-aes-128-gcm" : "aes-128-gcm"},
               {"clients",
@@ -553,13 +553,13 @@ TEST_P(ProtocolUdpThroughputBenchmark, VerifiedDatagramTransfer) {
     }
 
     tls::Config(root.Path(), topo.inbounds, topo.outbounds,
-                {{"log", {{"loglevel", "info"}}},
+                {{"log", {{"logLevel", "info"}}},
                  {"timeouts", {{"handshake", 10}, {"connIdle", 60}, {"write", 60},
                                {"uplinkOnly", 10}, {"downlinkOnly", 10}}}});
 
     const auto usage_before = ChildrenUsage();
     const auto lifetime_started = Clock::now();
-    Child child({binary.string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({binary.string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForLog("server started", Remaining(deadline));
     const auto startup_memory = child.ReadMemorySnapshot();
 

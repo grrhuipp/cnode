@@ -1,11 +1,14 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -15,11 +18,6 @@
 #include <variant>
 #include <vector>
 namespace infra {
-
-enum class KeyComparison {
-    CaseSensitive,
-    AsciiCaseInsensitive,
-};
 
 class value;
 class object;
@@ -103,21 +101,11 @@ private:
 
 class object {
 public:
-    struct key_compare {
-        using is_transparent = void;
-
-        KeyComparison comparison = KeyComparison::CaseSensitive;
-
-        [[nodiscard]] bool operator()(std::string_view lhs,
-                                      std::string_view rhs) const noexcept;
-    };
-
-    using storage_type = std::map<std::string, value, key_compare>;
+    using storage_type = std::map<std::string, value, std::less<>>;
     using iterator = storage_type::iterator;
     using const_iterator = storage_type::const_iterator;
 
     object();
-    explicit object(KeyComparison comparison);
     object(std::initializer_list<std::pair<std::string, value>> init);
     object(const object& other);
     object(object&& other) noexcept;
@@ -180,16 +168,24 @@ private:
     storage_type values_;
 };
 
-// Applies comparison to every object, including those nested in arrays.
-// AsciiCaseInsensitive stores ASCII-lowercase keys without changing string
-// values; CaseSensitive preserves key spelling. Keys equal under the chosen
-// comparison are duplicates and reject the document, as does nesting deeper
-// than 128 arrays/objects.
-[[nodiscard]] value parse(
-    std::string_view text,
-    KeyComparison comparison = KeyComparison::CaseSensitive);
+// Exact case-sensitive JSON parser. Duplicate object keys and nesting deeper
+// than 128 arrays/objects reject the document.
+[[nodiscard]] value parse(std::string_view text);
 void append_json_string(std::string& out, std::string_view s);
 [[nodiscard]] std::string serialize(const value& v);
+
+// Enforces closed configuration objects: any key outside |allowed| throws.
+inline void RejectUnknownKeys(
+    const object& obj,
+    std::span<const std::string_view> allowed,
+    std::string_view context) {
+    for (const auto& [key, _] : obj) {
+        if (std::ranges::find(allowed, std::string_view(key)) == allowed.end()) {
+            throw std::invalid_argument(
+                std::string(context) + " contains unknown field '" + key + "'");
+        }
+    }
+}
 
 // 配置加载器统一在此将值语义的字段错误转换为 invalid_argument。
 template <typename T>

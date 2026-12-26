@@ -115,20 +115,6 @@ void RunUntil(net::io_context& io, Predicate predicate, const char* message) {
     EXPECT_TRUE(predicate()) << message;
 }
 
-::transport::StreamSettings FixtureSettings(
-    std::string_view network,
-    ::transport::XHttpMode xhttp_mode = ::transport::XHttpMode::StreamOne) {
-    ::transport::StreamSettings settings;
-    settings.network_mode = transport::ParseNetworkMode(network);
-    settings.http.force_http2 = common::EqualsAsciiCI(network, "h2");
-    settings.grpc.service_name = "fixture";
-    settings.http.path = "/fixture";
-    settings.http.method = "POST";
-    settings.xhttp.path = "/fixture";
-    settings.xhttp.mode = xhttp_mode;
-    return ::transport::NormalizeStreamSettings(settings);
-}
-
 void ParentWaitsForCleanup(std::string_view network, bool protocol_error) {
     net::io_context io;
     TransportCoordinatorFixture transport_coordinator{io};
@@ -138,7 +124,7 @@ void ParentWaitsForCleanup(std::string_view network, bool protocol_error) {
     acceptor.accept(accepted);
     auto raw = std::make_unique<::transport::TcpStream>(std::move(accepted));
     auto sink = std::make_shared<CleanupSink>(io);
-    const auto settings = FixtureSettings(network);
+    const auto settings = Http2FixtureSettings(network);
     bool returned = false;
     std::exception_ptr failure;
     auto build = [&]() -> net::awaitable<void> {
@@ -214,7 +200,7 @@ void ResetsMalformedRequest(std::string_view network, std::string_view extra_fie
     acceptor.accept(accepted);
     auto raw = std::make_unique<::transport::TcpStream>(std::move(accepted));
     auto sink = std::make_shared<CleanupSink>(io);
-    const auto settings = FixtureSettings(network);
+    const auto settings = Http2FixtureSettings(network);
     bool returned = false;
     std::exception_ptr failure;
     auto build = [&]() -> net::awaitable<void> {
@@ -282,7 +268,7 @@ TEST(Http2ServerXHttpUploads, ResetReturnsUploadSlotBeforeNextRequest) {
     acceptor.accept(accepted);
     auto raw = std::make_unique<::transport::TcpStream>(std::move(accepted));
     auto sink = std::make_shared<CleanupSink>(io);
-    const auto settings = FixtureSettings("xhttp", ::transport::XHttpMode::PacketUp);
+    const auto settings = Http2FixtureSettings("xhttp", ::transport::XHttpMode::PacketUp);
     bool returned = false;
     std::exception_ptr failure;
     auto build = [&]() -> net::awaitable<void> {

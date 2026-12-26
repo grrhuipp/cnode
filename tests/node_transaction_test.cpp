@@ -39,7 +39,7 @@ std::shared_ptr<const NodeSnapshot> Snapshot(uint16_t port, size_t version = 1) 
     snapshot->config_etag = "config-" + std::to_string(version);
     snapshot->rules = std::make_shared<const std::vector<::common::DetectRule>>(version);
     ::transport::StreamSettings stream;
-    stream.ws.path = snapshot->config.Path;
+    stream.EnsureWs().path = snapshot->config.Path;
     snapshot->inbound = std::make_shared<const ::app::PreparedInbound>(::app::PreparedInbound{
         .binding = {.port = port, .protocol = snapshot->config.NodeType, .tag = snapshot->tag, .listen = {}},
         .receiver = ::app::MakeReceiverSettings(
@@ -733,7 +733,7 @@ TEST(NodeTransaction, CloseCancelsQueuedPublicationBeforeAnyMutation) {
     ExpectEmpty(runtime, Snapshot(2000)->tag);
 }
 
-TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
+TEST(NodeTransaction, TrafficLedgerRetainsPartialAndUnsentDeltasUntilDelivery) {
     TrafficLedger ledger;
     auto partial = ledger.BeginCollection(2);
     partial[0].emplace(10, app::UserTraffic{100, 200});
@@ -746,8 +746,7 @@ TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
     retry[1].emplace(10, app::UserTraffic{30, 40});
     retry[1].emplace(20, app::UserTraffic{5, 15});
 
-    const auto batch = ledger.TakeForReport();
-    EXPECT_TRUE(ledger.TakeForReport().empty());
+    const auto batch = ledger.PrepareReport();
     ASSERT_EQ(batch.size(), 2u);
     EXPECT_EQ(batch[0].UID, 10);
     EXPECT_EQ(batch[0].Upload, 140);
@@ -755,6 +754,17 @@ TEST(NodeTransaction, TrafficLedgerPreservesPartialDeltasUntilTakenForReport) {
     EXPECT_EQ(batch[1].UID, 20);
     EXPECT_EQ(batch[1].Upload, 55);
     EXPECT_EQ(batch[1].Download, 15);
+    ledger.FinishReport(api::TrafficReportStatus::Unsent);
+    auto next = ledger.BeginCollection(1);
+    next[0].emplace(10, app::UserTraffic{3, 4});
+    const auto merged = ledger.PrepareReport();
+    ASSERT_EQ(merged.size(), 2u);
+    EXPECT_EQ(merged[0].Upload, 143);
+    EXPECT_EQ(merged[0].Download, 264);
+    EXPECT_EQ(merged[1].Upload, 55);
+    EXPECT_EQ(merged[1].Download, 15);
+    ledger.FinishReport(api::TrafficReportStatus::Delivered);
+    EXPECT_TRUE(ledger.PrepareReport().empty());
 }
 
 TEST(NodeTransaction, FailedCollectionOrMergeKeepsEveryDeltaExactlyOnce) {
@@ -788,7 +798,7 @@ TEST(NodeTransaction, FailedCollectionOrMergeKeepsEveryDeltaExactlyOnce) {
             auto slots = ledger.BeginCollection(2);
             slots[0] = first.TakeTraffic(key);
             slots[1] = second.TakeTraffic(key);
-            return ledger.TakeForReport();
+            return ledger.PrepareReport();
         };
         std::vector<api::UserTraffic> batch;
         bool retried = false;
@@ -811,6 +821,7 @@ TEST(NodeTransaction, FailedCollectionOrMergeKeepsEveryDeltaExactlyOnce) {
         EXPECT_EQ(batch[1].UID, 20);
         EXPECT_EQ(batch[1].Upload, 50);
         EXPECT_EQ(batch[1].Download, INT64_MAX);
+        ledger.FinishReport(api::TrafficReportStatus::IndeterminateAfterWrite);
         EXPECT_TRUE(collect().empty());
         if (!retried) {
             EXPECT_GT(allowed, 0);

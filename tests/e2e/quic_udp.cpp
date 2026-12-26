@@ -59,7 +59,7 @@ TEST_P(HysteriaQuicBlocking, ReassembledInitialFollowsPolicyAndKeepsSessionUsabl
     auto config = Json::parse(ReadFile(root.Path() / "config.json"));
     config["blockQuic"] = GetParam();
     WriteJson(root.Path(), "config.json", config);
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
 
     constexpr uint64_t frame_limit = 65535;
@@ -112,9 +112,9 @@ TEST_P(QuicUdpFrameBudget, DownlinkRestoresFlowTargetWithinPeerFrameBudget) {
     const auto port = reservation.Port();
     Configure(root.Path(), HysteriaInbound(port), {
         {"protocol", "shadowsocks"},
-        {"settings", {{"servers", Json::array({{{"address", "127.0.0.1"},
-            {"port", next_hop.Port()}, {"method", "aes-128-gcm"}, {"password", "secret"}}})}}}});
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+        {"settings", {{"address", "127.0.0.1"}, {"port", next_hop.Port()},
+            {"method", "aes-128-gcm"}, {"password", "secret"}}}});
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
     const auto frame_limit = GetParam();
     Peer peer(port, "smoke-secret", frame_limit);
@@ -185,7 +185,7 @@ TEST(QuicUdp, UnfragmentedIdsAreIgnoredWithoutBreakingFragmentedPackets) {
     inbound["sniffing"]["enabled"] = true;
     Configure(root.Path(), std::move(inbound),
         {{"protocol", "freedom"}, {"settings", Json::object()}});
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
     Peer peer(port);
     const auto address = "127.0.0.1:" + std::to_string(target.Port());
@@ -322,7 +322,7 @@ TEST_P(QuicFragmentExpiry, EnforcesIdleAndOverallBudgetsWithoutClosingAssociatio
     auto config = Json::parse(ReadFile(root.Path() / "config.json"));
     config["timeouts"]["connIdle"] = 120;
     WriteJson(root.Path(), "config.json", config);
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
     Peer peer(port);
     const auto address = "127.0.0.1:" + std::to_string(target.Port());
@@ -411,7 +411,7 @@ TEST(QuicUdp, ShutdownJoinsSessionWaitingForDnsWithLaterInput) {
                      {"timeout", 60}};
     config["timeouts"] = {{"handshake", 10}, {"connIdle", 120}, {"write", 10}};
     WriteJson(root.Path(), "config.json", config);
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
     Peer peer(port);
     constexpr std::string_view host = "queued-cancel.test";
@@ -507,7 +507,7 @@ TEST(QuicUdp, ConcurrentMultiSessionMigrationAndEphemeralAnyTlsStreams) {
         {"servers", Json::array({"127.77.0.53:" + std::to_string(dns_socket.Port())})},
         {"timeout", 5}, {"cacheSize", 1024}};
     WriteJson(upstream_root.Path(), "config.json", upstream_config);
-    Child upstream({Binary().string(), "--config-dir", upstream_root.Path().string()},
+    Child upstream({Binary().string(), "-c", (upstream_root.Path() / "config.json").string()},
         upstream_root.Path() / "upstream.log");
     upstream.WaitForServerStart();
     auto reservation = Socket::ReserveUdp();
@@ -583,21 +583,22 @@ TEST(QuicUdp, ConcurrentMultiSessionMigrationAndEphemeralAnyTlsStreams) {
     } panel_guard{stop_panel, panel_responder};
     auto hy2_inbound = HysteriaInbound(port);
     hy2_inbound["tag"] = "hy2-in";
+    hy2_inbound["outbound"] = Json::object();
     hy2_inbound["sniffing"]["enabled"] = true;
     hy2_inbound["settings"]["upMbps"] = 1000;
     hy2_inbound["settings"]["downMbps"] = 1000;
 
     Json vless_inbound = {{"tag", "vless-in"}, {"protocol", "vless"},
-        {"listen", "127.0.0.1"}, {"port", vless_port},
+        {"listen", "127.0.0.1"}, {"port", vless_port}, {"outbound", Json::object()},
         {"settings", {{"decryption", "none"},
             {"clients", Json::array({{{"id", UserId}}})}}}};
 
     Json ss_inbound = {{"tag", "ss-udp-in"}, {"protocol", "shadowsocks"},
-        {"listen", "127.0.0.1"}, {"port", ss_port}, {"outboundTag", "direct-out"},
+        {"listen", "127.0.0.1"}, {"port", ss_port}, {"outbound", "direct-out"},
         {"settings", {{"method", "2022-blake3-aes-128-gcm"},
             {"clients", Json::array({{{"password", udp::Base64(ss_key)}}})}}}};
 
-    WriteJson(root.Path(), "config.json", {
+    Json config = {
         {"workers", 4},
         {"dns", {{"servers", Json::array({"127.77.0.53:" + std::to_string(dns_socket.Port())})},
                  {"timeout", 5}, {"cacheSize", 1024}}},
@@ -605,23 +606,24 @@ TEST(QuicUdp, ConcurrentMultiSessionMigrationAndEphemeralAnyTlsStreams) {
                       {"connIdle", 60}, {"uplinkOnly", 5}, {"downlinkOnly", 5}}},
         {"panels", Json::array({{{"name", "full-app"}, {"type", "V2board"},
             {"apiHost", "http://127.0.0.1:" + std::to_string(panel_listener.Port())},
-            {"key", "panel-secret"}, {"nodeIDs", {1}}, {"nodeType", "vless"}}})},
-        {"log", {{"loglevel", "debug"},
-                 {"logDir", (root.Path() / "logs").string()}}}});
-    WriteJson(root.Path(), "inbounds.json",
-        Json::array({std::move(hy2_inbound), std::move(vless_inbound), std::move(ss_inbound)}));
-    WriteJson(root.Path(), "outbounds.json", Json::array({
+            {"key", "panel-secret"},
+            {"nodes", Json::array({{{"nodeIds", {1}}, {"nodeType", "vless"}}})}}})},
+        {"log", {{"logLevel", "debug"},
+                 {"logDir", (root.Path() / "logs").string()}}}};
+    config["inbounds"] = Json::array({std::move(hy2_inbound), std::move(vless_inbound), std::move(ss_inbound)});
+    config["outbounds"] = Json::array({
         {{"tag", "anytls-out"}, {"protocol", "anytls"},
             {"settings", {{"address", "127.0.0.1"}, {"port", upstream_port},
                 {"password", "secret"}, {"minIdleSession", 2}}},
             {"streamSettings", TlsSettings(false)}},
         {{"tag", "direct-out"}, {"protocol", "freedom"}, {"settings", Json::object()}},
-        {{"tag", "block-out"}, {"protocol", "blackhole"}, {"settings", Json::object()}}}));
-    WriteJson(root.Path(), "routing.json", {{"rules", Json::array({
+        {{"tag", "block-out"}, {"protocol", "blackhole"}, {"settings", Json::object()}}});
+    config["routing"]["rules"] = Json::array({
         {{"domain", Json::array({"domain:anytls.route.test"})}, {"outboundTag", "anytls-out"}},
         {{"domain", Json::array({"domain:direct.route.test"})}, {"outboundTag", "direct-out"}},
-        {{"domain", Json::array({"domain:blocked.route.test"})}, {"outboundTag", "block-out"}}})}});
-    Child server({Binary().string(), "--config-dir", root.Path().string()},
+        {{"domain", Json::array({"domain:blocked.route.test"})}, {"outboundTag", "block-out"}}});
+    WriteJson(root.Path(), "config.json", config);
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()},
         root.Path() / "child.log");
     server.WaitForServerStart();
     Until([&] { return panel_user_pulls.load() >= 1; }, 10s);
@@ -1000,19 +1002,19 @@ TEST(QuicUdp, AllProtocolsAndTransportsFullMatrixConcurrentMigration) {
         const auto otag = "out-" + std::to_string(q);
         if (q == 1) {
             gateway_inbounds.push_back({{"tag", ftag}, {"protocol", "vless"},
-                {"listen", "127.0.0.1"}, {"port", fport}, {"outboundTag", "direct-out"},
+                {"listen", "127.0.0.1"}, {"port", fport}, {"outbound", "direct-out"},
                 {"settings", {{"decryption", "none"}, {"clients", Json::array({{{"id", UserId}}})}}}});
             upstream_outbounds.push_back({{"tag", otag}, {"protocol", "vless"},
                 {"settings", {{"address", "127.0.0.1"}, {"port", fport}, {"id", UserId}, {"encryption", "none"}}}});
         } else if (q == 2) {
             gateway_inbounds.push_back({{"tag", ftag}, {"protocol", "vmess"},
-                {"listen", "127.0.0.1"}, {"port", fport}, {"outboundTag", "direct-out"},
+                {"listen", "127.0.0.1"}, {"port", fport}, {"outbound", "direct-out"},
                 {"settings", {{"clients", Json::array({{{"id", UserId}}})}}}});
             upstream_outbounds.push_back({{"tag", otag}, {"protocol", "vmess"},
                 {"settings", {{"address", "127.0.0.1"}, {"port", fport}, {"id", UserId}, {"security", "aes-128-gcm"}}}});
         } else if (q == 3) {
             gateway_inbounds.push_back({{"tag", ftag}, {"protocol", "trojan"},
-                {"listen", "127.0.0.1"}, {"port", fport}, {"outboundTag", "direct-out"},
+                {"listen", "127.0.0.1"}, {"port", fport}, {"outbound", "direct-out"},
                 {"settings", {{"clients", Json::array({{{"password", "secret"}}})}}},
                 {"streamSettings", TlsSettings(true)}});
             upstream_outbounds.push_back({{"tag", otag}, {"protocol", "trojan"},
@@ -1020,30 +1022,30 @@ TEST(QuicUdp, AllProtocolsAndTransportsFullMatrixConcurrentMigration) {
                 {"streamSettings", TlsSettings(false)}});
         } else if (q == 4) {
             gateway_inbounds.push_back({{"tag", ftag}, {"protocol", "shadowsocks"},
-                {"listen", "127.0.0.1"}, {"port", fport}, {"outboundTag", "direct-out"},
+                {"listen", "127.0.0.1"}, {"port", fport}, {"outbound", "direct-out"},
                 {"settings", {{"method", "aes-128-gcm"}, {"clients", Json::array({{{"password", "secret"}}})}}}});
             upstream_outbounds.push_back({{"tag", otag}, {"protocol", "shadowsocks"},
                 {"settings", {{"address", "127.0.0.1"}, {"port", fport},
                     {"method", "aes-128-gcm"}, {"password", "secret"}}}});
         } else if (q == 5) {
             gateway_inbounds.push_back({{"tag", ftag}, {"protocol", "shadowsocks"},
-                {"listen", "127.0.0.1"}, {"port", fport}, {"outboundTag", "direct-out"},
+                {"listen", "127.0.0.1"}, {"port", fport}, {"outbound", "direct-out"},
                 {"settings", {{"method", "chacha20-ietf-poly1305"}, {"clients", Json::array({{{"password", "secret"}}})}}}});
             upstream_outbounds.push_back({{"tag", otag}, {"protocol", "shadowsocks"},
                 {"settings", {{"address", "127.0.0.1"}, {"port", fport},
                     {"method", "chacha20-ietf-poly1305"}, {"password", "secret"},
-                    {"uot", {{"enabled", true}, {"version", 2}}}}}});
+                    {"uot", "v2"}}}});
         } else if (q == 6) {
             gateway_inbounds.push_back({{"tag", ftag}, {"protocol", "shadowsocks"},
-                {"listen", "127.0.0.1"}, {"port", fport}, {"outboundTag", "direct-out"},
-                {"settings", {{"method", "2022-blake3-aes-128-gcm"}, {"password", ss2022_id_key},
+                {"listen", "127.0.0.1"}, {"port", fport}, {"outbound", "direct-out"},
+                {"settings", {{"method", "2022-blake3-aes-128-gcm"}, {"serverKey", ss2022_id_key},
                     {"clients", Json::array({{{"password", ss2022_user_key}}})}}}});
             upstream_outbounds.push_back({{"tag", otag}, {"protocol", "shadowsocks"},
                 {"settings", {{"address", "127.0.0.1"}, {"port", fport},
                     {"method", "2022-blake3-aes-128-gcm"}, {"password", ss2022_combined_key}}}});
         } else if (q == 7) {
             gateway_inbounds.push_back({{"tag", ftag}, {"protocol", "anytls"},
-                {"listen", "127.0.0.1"}, {"port", fport}, {"outboundTag", "direct-out"},
+                {"listen", "127.0.0.1"}, {"port", fport}, {"outbound", "direct-out"},
                 {"settings", {{"clients", Json::array({{{"password", "secret"}}})}}},
                 {"streamSettings", TlsSettings(true)}});
             upstream_outbounds.push_back({{"tag", otag}, {"protocol", "anytls"},
@@ -1052,13 +1054,13 @@ TEST(QuicUdp, AllProtocolsAndTransportsFullMatrixConcurrentMigration) {
                 {"streamSettings", TlsSettings(false)}});
         } else if (q == 8) {
             gateway_inbounds.push_back({{"tag", ftag}, {"protocol", "shadowsocks"},
-                {"listen", "127.0.0.1"}, {"port", fport}, {"outboundTag", "direct-out"},
+                {"listen", "127.0.0.1"}, {"port", fport}, {"outbound", "direct-out"},
                 {"settings", {{"method", "2022-blake3-chacha20-poly1305"},
                     {"clients", Json::array({{{"password", ss2022_chacha_key}}})}}}});
             upstream_outbounds.push_back({{"tag", otag}, {"protocol", "shadowsocks"},
                 {"settings", {{"address", "127.0.0.1"}, {"port", fport},
                     {"method", "2022-blake3-chacha20-poly1305"}, {"password", ss2022_chacha_key},
-                    {"uot", {{"enabled", true}, {"version", 2}}}}}});
+                    {"uot", "v2"}}}});
         }
     }
 
@@ -1121,14 +1123,14 @@ TEST(QuicUdp, AllProtocolsAndTransportsFullMatrixConcurrentMigration) {
             Json out_settings = {{"address", "127.0.0.1"}, {"port", mport}, {"id", UserId}, {"encryption", encryption}};
             if (std::string_view(spec.extra) == "vision") out_settings["flow"] = "xtls-rprx-vision";
             upstream_inbounds.push_back({{"tag", mtag}, {"protocol", "vless"},
-                {"listen", "127.0.0.1"}, {"port", mport},
+                {"listen", "127.0.0.1"}, {"port", mport}, {"outbound", Json::object()},
                 {"settings", {{"decryption", decryption}, {"clients", Json::array({client_entry})}}},
                 {"streamSettings", std::move(in_stream)}});
             gateway_outbounds.push_back({{"tag", htag}, {"protocol", "vless"},
                 {"settings", std::move(out_settings)}, {"streamSettings", std::move(out_stream)}});
         } else if (std::string_view(spec.protocol) == "vmess") {
             upstream_inbounds.push_back({{"tag", mtag}, {"protocol", "vmess"},
-                {"listen", "127.0.0.1"}, {"port", mport},
+                {"listen", "127.0.0.1"}, {"port", mport}, {"outbound", Json::object()},
                 {"settings", {{"clients", Json::array({{{"id", UserId}}})}}},
                 {"streamSettings", std::move(in_stream)}});
             gateway_outbounds.push_back({{"tag", htag}, {"protocol", "vmess"},
@@ -1137,7 +1139,7 @@ TEST(QuicUdp, AllProtocolsAndTransportsFullMatrixConcurrentMigration) {
                 {"streamSettings", std::move(out_stream)}});
         } else if (std::string_view(spec.protocol) == "trojan") {
             upstream_inbounds.push_back({{"tag", mtag}, {"protocol", "trojan"},
-                {"listen", "127.0.0.1"}, {"port", mport},
+                {"listen", "127.0.0.1"}, {"port", mport}, {"outbound", Json::object()},
                 {"settings", {{"clients", Json::array({{{"password", "secret"}}})}}},
                 {"streamSettings", std::move(in_stream)}});
             gateway_outbounds.push_back({{"tag", htag}, {"protocol", "trojan"},
@@ -1146,34 +1148,34 @@ TEST(QuicUdp, AllProtocolsAndTransportsFullMatrixConcurrentMigration) {
         } else if (std::string_view(spec.protocol) == "shadowsocks") {
             if (std::string_view(spec.extra) == "legacy") {
                 upstream_inbounds.push_back({{"tag", mtag}, {"protocol", "shadowsocks"},
-                    {"listen", "127.0.0.1"}, {"port", mport},
+                    {"listen", "127.0.0.1"}, {"port", mport}, {"outbound", Json::object()},
                     {"settings", {{"method", "aes-128-gcm"}, {"clients", Json::array({{{"password", "secret"}}})}}}});
                 gateway_outbounds.push_back({{"tag", htag}, {"protocol", "shadowsocks"},
                     {"settings", {{"address", "127.0.0.1"}, {"port", mport},
                         {"method", "aes-128-gcm"}, {"password", "secret"},
-                        {"uot", {{"enabled", true}, {"version", 2}}}}}});
+                        {"uot", "v2"}}}});
             } else if (std::string_view(spec.extra) == "2022-128") {
                 upstream_inbounds.push_back({{"tag", mtag}, {"protocol", "shadowsocks"},
-                    {"listen", "127.0.0.1"}, {"port", mport},
-                    {"settings", {{"method", "2022-blake3-aes-128-gcm"}, {"password", ss2022_id_key},
+                    {"listen", "127.0.0.1"}, {"port", mport}, {"outbound", Json::object()},
+                    {"settings", {{"method", "2022-blake3-aes-128-gcm"}, {"serverKey", ss2022_id_key},
                         {"clients", Json::array({{{"password", ss2022_user_key}}})}}}});
                 gateway_outbounds.push_back({{"tag", htag}, {"protocol", "shadowsocks"},
                     {"settings", {{"address", "127.0.0.1"}, {"port", mport},
                         {"method", "2022-blake3-aes-128-gcm"}, {"password", ss2022_combined_key},
-                        {"uot", {{"enabled", true}, {"version", 2}}}}}});
+                        {"uot", "v2"}}}});
             } else {
                 upstream_inbounds.push_back({{"tag", mtag}, {"protocol", "shadowsocks"},
-                    {"listen", "127.0.0.1"}, {"port", mport},
-                    {"settings", {{"method", "2022-blake3-aes-256-gcm"}, {"password", ss2022_256_id_key},
+                    {"listen", "127.0.0.1"}, {"port", mport}, {"outbound", Json::object()},
+                    {"settings", {{"method", "2022-blake3-aes-256-gcm"}, {"serverKey", ss2022_256_id_key},
                         {"clients", Json::array({{{"password", ss2022_256_user_key}}})}}}});
                 gateway_outbounds.push_back({{"tag", htag}, {"protocol", "shadowsocks"},
                     {"settings", {{"address", "127.0.0.1"}, {"port", mport},
                         {"method", "2022-blake3-aes-256-gcm"}, {"password", ss2022_256_combined_key},
-                        {"uot", {{"enabled", true}, {"version", 2}}}}}});
+                        {"uot", "v2"}}}});
             }
         } else if (std::string_view(spec.protocol) == "anytls") {
             upstream_inbounds.push_back({{"tag", mtag}, {"protocol", "anytls"},
-                {"listen", "127.0.0.1"}, {"port", mport},
+                {"listen", "127.0.0.1"}, {"port", mport}, {"outbound", Json::object()},
                 {"settings", {{"clients", Json::array({{{"password", "secret"}}})}}},
                 {"streamSettings", std::move(in_stream)}});
             gateway_outbounds.push_back({{"tag", htag}, {"protocol", "anytls"},
@@ -1185,33 +1187,34 @@ TEST(QuicUdp, AllProtocolsAndTransportsFullMatrixConcurrentMigration) {
 
     auto hy2_inbound = HysteriaInbound(hy2_port);
     hy2_inbound["tag"] = "hy2-matrix-in";
+    hy2_inbound["outbound"] = Json::object();
     hy2_inbound["settings"]["upMbps"] = 1000;
     hy2_inbound["settings"]["downMbps"] = 1000;
     hy2_inbound["settings"]["clients"] = std::move(hy2_clients);
     gateway_inbounds.push_back(std::move(hy2_inbound));
 
-    const Json base_config = {
+    Json base_config = {
         {"workers", 4},
         {"timeouts", {{"handshake", 15}, {"dial", 10}, {"write", 30},
                       {"connIdle", 60}, {"uplinkOnly", 10}, {"downlinkOnly", 10}}}};
     auto gw_cfg = base_config;
-    gw_cfg["log"] = {{"loglevel", "debug"}, {"logDir", (gateway_root.Path() / "logs").string()}};
+    gw_cfg["log"] = {{"logLevel", "debug"}, {"logDir", (gateway_root.Path() / "logs").string()}};
+    gw_cfg["inbounds"] = std::move(gateway_inbounds);
+    gw_cfg["outbounds"] = std::move(gateway_outbounds);
+    gw_cfg["routing"]["rules"] = std::move(gateway_rules);
     WriteJson(gateway_root.Path(), "config.json", gw_cfg);
-    WriteJson(gateway_root.Path(), "inbounds.json", gateway_inbounds);
-    WriteJson(gateway_root.Path(), "outbounds.json", gateway_outbounds);
-    WriteJson(gateway_root.Path(), "routing.json", {{"rules", gateway_rules}});
 
-    auto up_cfg = base_config;
+    auto up_cfg = std::move(base_config);
     up_cfg["log"] = {{"logDir", (upstream_root.Path() / "logs").string()}};
+    up_cfg["inbounds"] = std::move(upstream_inbounds);
+    up_cfg["outbounds"] = std::move(upstream_outbounds);
+    up_cfg["routing"]["rules"] = std::move(upstream_rules);
     WriteJson(upstream_root.Path(), "config.json", up_cfg);
-    WriteJson(upstream_root.Path(), "inbounds.json", upstream_inbounds);
-    WriteJson(upstream_root.Path(), "outbounds.json", upstream_outbounds);
-    WriteJson(upstream_root.Path(), "routing.json", {{"rules", upstream_rules}});
 
-    Child upstream({Binary().string(), "--config-dir", upstream_root.Path().string()},
+    Child upstream({Binary().string(), "-c", (upstream_root.Path() / "config.json").string()},
         upstream_root.Path() / "upstream.log");
     upstream.WaitForServerStart();
-    Child gateway({Binary().string(), "--config-dir", gateway_root.Path().string()},
+    Child gateway({Binary().string(), "-c", (gateway_root.Path() / "config.json").string()},
         gateway_root.Path() / "gateway.log");
     gateway.WaitForServerStart();
 

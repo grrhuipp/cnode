@@ -63,6 +63,14 @@ private:
         auto data = Json::parse(request.body);
         std::string mode;
         { std::lock_guard lock(mutex_); mode = mode_; }
+        if (mode == "shutdown" && !data.empty()) {
+            {
+                std::lock_guard lock(mutex_);
+                posts_.push_back(std::move(data));
+            }
+            EXPECT_TRUE(ReadClosed(socket, 5s));
+            return;
+        }
         if (data.empty() || mode == "ok") Reply(socket, 200, R"({"data":true})");
         else if (mode == "non2xx") Reply(socket, 503, R"({"message":"partial application is possible"})");
         else if (mode == "truncated") socket.Write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{");
@@ -99,9 +107,8 @@ TEST_P(AccountingFault, DropsFailedPushWithoutRetryOrLocalState) {
     LoopServer echo(EchoPeer, "0.0.0.0");
     IntegrityPanel panel(node);
     panel.Mode(mode);
-    PanelConfig(directory.Path(), panel.Port(), "integrity");
-    auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
-    config["panels"][0]["listenIP"] = reservation.address;
+    auto config = PanelConfig(directory.Path(), panel.Port(), "integrity", reservation.address);
+    if (mode == "shutdown") config["panels"][0]["requestTimeout"] = 10;
     WriteJson(directory.Path(), "config.json", config);
     reservation.tcp.Close();
     reservation.udp.Close();
@@ -109,6 +116,15 @@ TEST_P(AccountingFault, DropsFailedPushWithoutRetryOrLocalState) {
     child->WaitForServerStart();
     WaitEcho(*child, node, echo.Port(), "127.0.0.1", reservation.address);
     Until([&] { return panel.Posts(true) != 0; }, 12s);
+    if (mode == "shutdown") {
+        panel.Mode("ok");
+        EXPECT_EQ(child->Stop(5s), 0);
+        panel.Join();
+        EXPECT_EQ(panel.Posts(true), 1u) << "final collection replayed a cancelled POST";
+        EXPECT_NE(ReadFile(child->LogPath()).find("Traffic dropped"), std::string::npos);
+        echo.Join();
+        return;
+    }
     child->WaitForLog("Traffic dropped");
     // The panel recovers: the failed additive push must still never be resent.
     panel.Mode("ok");
@@ -121,7 +137,7 @@ TEST_P(AccountingFault, DropsFailedPushWithoutRetryOrLocalState) {
     panel.Join();
     echo.Join();
 }
-INSTANTIATE_TEST_SUITE_P(HttpFailure, AccountingFault, testing::Values("non2xx", "truncated", "lost"));
+INSTANTIATE_TEST_SUITE_P(HttpFailure, AccountingFault, testing::Values("non2xx", "truncated", "lost", "shutdown"));
 
 TEST(PanelIntegrity, GracefulShutdownReportsUnsampledCountersOnce) {
     TempDir directory;
@@ -130,10 +146,8 @@ TEST(PanelIntegrity, GracefulShutdownReportsUnsampledCountersOnce) {
     LoopServer echo(EchoPeer);
     IntegrityPanel panel(node);
     panel.PushInterval(3600);
-    PanelConfig(directory.Path(), panel.Port(), "integrity");
-    auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
-    config["panels"][0]["listenIP"] = reservation.address;
-    WriteJson(directory.Path(), "config.json", config);
+    WriteJson(directory.Path(), "config.json",
+        PanelConfig(directory.Path(), panel.Port(), "integrity", reservation.address));
     reservation.tcp.Close();
     reservation.udp.Close();
     auto child = Start(directory.Path());
@@ -160,10 +174,8 @@ TEST(PanelIntegrity, InvalidRuleCandidateNeverAdmitsOrPartiallyReplacesCommitted
     LoopServer echo(EchoPeer, "0.0.0.0");
     IntegrityPanel panel(node);
     panel.Rules("invalid");
-    PanelConfig(directory.Path(), panel.Port(), "integrity");
-    auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
-    config["panels"][0]["listenIP"] = reservation.address;
-    WriteJson(directory.Path(), "config.json", config);
+    WriteJson(directory.Path(), "config.json",
+        PanelConfig(directory.Path(), panel.Port(), "integrity", reservation.address));
     reservation.tcp.Close();
     reservation.udp.Close();
     auto child = Start(directory.Path());
@@ -253,10 +265,8 @@ TEST_P(ReportErrorLog, PrintsBoundedResponseDetailsWithoutLeakingTheRequestKey) 
         }
         Reply(socket, traffic ? 503 : 401, body);
     });
-    PanelConfig(directory.Path(), panel.Port(), "report-errors");
-    auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
-    config["panels"][0]["listenIP"] = reservation.address;
-    WriteJson(directory.Path(), "config.json", config);
+    WriteJson(directory.Path(), "config.json",
+        PanelConfig(directory.Path(), panel.Port(), "report-errors", reservation.address));
     reservation.tcp.Close();
     reservation.udp.Close();
     auto child = Start(directory.Path());

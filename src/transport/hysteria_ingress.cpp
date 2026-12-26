@@ -12,7 +12,7 @@
 #include "transport/link.hpp"
 #include "transport/quic_listener.hpp"
 #include "transport/timeout_scheduler.hpp"
-#include "transport/tls_stream.hpp"
+#include "tls_stream.hpp"
 #include "transport/transport_security.hpp"
 #include "transport/transport_stack.hpp"
 

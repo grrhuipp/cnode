@@ -78,7 +78,7 @@ TEST(QuicBlocking, AutoRefusesMuxAndXudpInitialsWithoutEndingSubsessions) {
         {{"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", reservation.port},
          {"settings", {{"clients", Json::array({{{"id", UserId}}})}}}},
         {{"protocol", "freedom"}, {"settings", Json::object()}});
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
 
     XudpConnection connection(reservation.port, UserId);
@@ -115,7 +115,7 @@ TEST(Xudp, GlobalIdKeepsOneOutboundAcrossConnectionsAndWorkers) {
          {"settings", {{"clients", Json::array({{{"id", UserId}, {"email", "first@xudp"}},
                                                 {{"id", SecondUser}, {"email", "second@xudp"}}})}}}},
         {{"protocol", "freedom"}, {"settings", Json::object()}}, 4);
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
 
     const std::string flow_id("\x11\x22\x33\x44\x55\x66\x77\x88", 8);

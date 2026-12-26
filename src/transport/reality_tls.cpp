@@ -1,6 +1,6 @@
 #include "reality_tls.hpp"
 #include "tls_context.hpp"
-#include "transport/tls_stream.hpp"
+#include "tls_stream.hpp"
 #include "transport/stream_settings.hpp"
 #include "common/aead.hpp"
 #include "common/ascii.hpp"
@@ -1285,7 +1285,7 @@ VerifyRealityClientHelloHandshake(
 
 std::unique_ptr<SslContext> SslContext::CreateServerReality(
     const RealityConfig& reality,
-    const TlsConfig& tls_config) {
+    std::span<const std::string> alpn) {
     auto state = BuildRealityServerState(reality);
     if (!state) {
         return nullptr;
@@ -1315,7 +1315,7 @@ std::unique_ptr<SslContext> SslContext::CreateServerReality(
         SSL_CTX_set_msg_callback(ctx, RealityServerMsgCallback);
     }
 
-    if (!ConfigureTlsServerAlpn(ctx, tls_config.alpn)) {
+    if (!ConfigureTlsServerAlpn(ctx, alpn)) {
         LOG_ERROR("invalid REALITY server ALPN policy");
         return nullptr;
     }
@@ -1327,7 +1327,7 @@ std::unique_ptr<SslContext> SslContext::CreateServerReality(
 
 std::unique_ptr<SslContext> SslContext::CreateClientReality(
     const RealityConfig& reality,
-    const TlsConfig& tls_config) {
+    std::span<const std::string> alpn) {
     if (!reality.IsClient()) {
         LOG_ERROR("REALITY client public key is missing");
         return nullptr;
@@ -1356,8 +1356,8 @@ std::unique_ptr<SslContext> SslContext::CreateClientReality(
     // server's own, which then fails the handshake.
     static const std::array<std::string, 2> kBrowserAlpn{"h2", "http/1.1"};
     if (!ConfigureTlsClientAlpn(
-            ctx, tls_config.alpn.empty() ? std::span<const std::string>(kBrowserAlpn)
-                                         : std::span<const std::string>(tls_config.alpn))) {
+            ctx, alpn.empty() ? std::span<const std::string>(kBrowserAlpn)
+                              : alpn)) {
         LOG_ERROR("invalid REALITY client ALPN policy");
         return nullptr;
     }

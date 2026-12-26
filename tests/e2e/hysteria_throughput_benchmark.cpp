@@ -412,17 +412,17 @@ TEST_P(HysteriaThroughputBenchmark, VerifiedTcpTransfer) {
     inbound["settings"]["downMbps"] = 10000;
     Configure(root.Path(), std::move(inbound),
         {{"protocol", "freedom"}, {"settings", Json::object()}}, Workers);
-    WriteJson(root.Path(), "config.json", {{"workers", Workers},
-        {"timeouts", {{"handshake", 10}, {"connIdle", IdleTimeout.count()},
-            {"write", 120}, {"uplinkOnly", 10}, {"downlinkOnly", 10}}},
-        {"log", {{"logDir", (root.Path() / "logs").string()}}}});
+    auto config = Json::parse(ReadFile(root.Path() / "config.json"));
+    config["timeouts"] = {{"handshake", 10}, {"connIdle", IdleTimeout.count()},
+        {"write", 120}, {"uplinkOnly", 10}, {"downlinkOnly", 10}};
+    WriteJson(root.Path(), "config.json", config);
 
     // There is exactly one child process and no other child is reaped here.
     // The difference is daemon-only CPU over its COMPLETE lifetime, not the
     // measured transfer. ru_maxrss is intentionally not used (cumulative max).
     const auto usage_before = ChildrenUsage();
     const auto lifetime_started = Clock::now();
-    Child child({binary.string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({binary.string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForLog("server started", Remaining(deadline));
     Json memory = Json::array({Memory("startup", child.ReadMemorySnapshot())});
     Driver driver(target, workload.connections);

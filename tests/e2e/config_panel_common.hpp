@@ -55,25 +55,9 @@ inline RuntimePortReservation ReserveRuntimePort() {
     }
     throw std::runtime_error("no available TCP/UDP runtime fixture port");
 }
-inline Json MixedKeys(const Json& value) {
-    if (value.is_array()) {
-        Json result = Json::array();
-        for (const auto& item : value) result.push_back(MixedKeys(item));
-        return result;
-    }
-    if (!value.is_object()) return value;
-    Json result = Json::object();
-    for (auto it = value.begin(); it != value.end(); ++it) {
-        std::string key = it.key();
-        for (size_t i = 0; i < key.size(); ++i)
-            key[i] = static_cast<char>(i % 2 ? std::tolower(static_cast<unsigned char>(key[i])) :
-                                             std::toupper(static_cast<unsigned char>(key[i])));
-        result[key] = MixedKeys(it.value());
-    }
-    return result;
-}
 inline std::unique_ptr<Child> Start(const std::filesystem::path& root, std::string_view log = "child.log") {
-    return std::make_unique<Child>(std::vector<std::string>{Binary().string(), "--config-dir", root.string()}, root / log, root);
+    return std::make_unique<Child>(
+        std::vector<std::string>{Binary().string(), "-c", (root / "config.json").string()}, root / log, root);
 }
 inline bool Listening(uint16_t port, std::string_view address = "127.0.0.1") {
     try { auto socket = Socket::Connect(port, address, 200ms); return true; }
@@ -129,7 +113,7 @@ inline std::string Logs(const std::filesystem::path& root) {
     return result;
 }
 
-// The product's explicit/implicit --test listener is intentionally fixed at
+// The product's explicit --test listener is intentionally fixed at
 // 10086. Serialize only scenarios exercising that public CLI contract.
 class TestPortLock {
 public:
@@ -235,14 +219,12 @@ inline void Reply(Socket& socket, int status, std::string_view body, std::string
     response += body;
     socket.Write(response, 3s);
 }
-inline void PanelConfig(const std::filesystem::path& root, uint16_t port, std::string_view name,
-                        bool mixed = false) {
-    // INFO: the fixtures wait for the start marker, which cnode logs at that level.
-    Json config = {{"workers", 2}, {"log", {{"loglevel", "INFO"}, {"logDir", (root / "logs").string()}}},
+inline Json PanelConfig(const std::filesystem::path& root, uint16_t port, std::string_view name,
+                        std::string_view listen = "127.0.0.1") {
+    return {{"workers", 2}, {"log", {{"logLevel", "INFO"}, {"logDir", (root / "logs").string()}}},
         {"panels", Json::array({{{"name", name}, {"type", "V2Board"},
             {"apiHost", "http://127.0.0.1:" + std::to_string(port)}, {"key", "fixture-secret-must-not-persist"},
-            {"nodeIDs", {1}}, {"nodeType", "VLESS"}, {"listenIP", "127.0.0.1"},
-            {"sendIP", "AUTO"}, {"dnsType", "useipv4"}, {"requestTimeout", 1}}})}};
-    WriteJson(root, "config.json", mixed ? MixedKeys(config) : config);
+            {"listenIp", listen}, {"sendThrough", "AUTO"}, {"dnsType", "useipv4"}, {"requestTimeout", 1},
+            {"nodes", Json::array({{{"nodeIds", {1}}, {"nodeType", "VLESS"}}})}}})}};
 }
 } // namespace cnode::e2e::config_panel

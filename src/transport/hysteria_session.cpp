@@ -622,8 +622,9 @@ void HysteriaConnection::CloseUdpSession(uint32_t session_id) noexcept {
 }
 
 void PrepareHysteriaServerSecurity(HysteriaVersion version, StreamSettings& stream_settings) {
-    if (version == HysteriaVersion::V1 && !stream_settings.tls.alpn.empty()) {
-        TransportSecurity::PrepareQuicServer(stream_settings, stream_settings.tls.alpn);
+    const auto configured_alpn = stream_settings.ConfiguredAlpn();
+    if (version == HysteriaVersion::V1 && !configured_alpn.empty()) {
+        TransportSecurity::PrepareQuicServer(stream_settings, configured_alpn);
     } else {
         const std::array alpn{std::string(version == HysteriaVersion::V2 ? "h3" : "hysteria")};
         TransportSecurity::PrepareQuicServer(stream_settings, alpn);

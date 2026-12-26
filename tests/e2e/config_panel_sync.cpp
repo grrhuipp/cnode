@@ -170,7 +170,7 @@ TEST(PanelUserSync, FailuresPreserveCommittedUsersAndValidatorsThenRevokeAndReco
     const auto node = reservation.Port();
     LoopServer echo(EchoPeer);
     SyncPanel panel(node, blocked.Port());
-    PanelConfig(directory.Path(), panel.Port(), "user-sync", true);
+    WriteJson(directory.Path(), "config.json", PanelConfig(directory.Path(), panel.Port(), "user-sync"));
     auto child = Start(directory.Path());
     child->WaitForServerStart();
     panel.WaitCycles(*child);
@@ -232,7 +232,7 @@ TEST(PanelUserSync, FailedThenSuccessfulRolloverDoesNotInterruptAnAdmittedRelay)
     });
     LoopServer echo(EchoPeer, "0.0.0.0");
     SyncPanel panel(node, replacement);
-    PanelConfig(directory.Path(), panel.Port(), "rollover");
+    WriteJson(directory.Path(), "config.json", PanelConfig(directory.Path(), panel.Port(), "rollover"));
     current.Close();
     auto child = Start(directory.Path());
     child->WaitForLog("Panel configuration ready: tag=panel/rollover/1/vless/");
@@ -287,7 +287,7 @@ TEST(PanelUserSync, SameEndpointSwitchesTransportForNewConnectionsOnly) {
     });
     LoopServer echo(EchoPeer);
     SyncPanel panel(node, 0);
-    PanelConfig(directory.Path(), panel.Port(), "same-endpoint");
+    WriteJson(directory.Path(), "config.json", PanelConfig(directory.Path(), panel.Port(), "same-endpoint"));
     current.Close();
     auto child = Start(directory.Path());
     child->WaitForLog("Panel configuration ready: tag=panel/same-endpoint/1/vless/");

@@ -364,7 +364,7 @@ void TestQuota(uint32_t limit, bool reject_ip, bool reverse) {
                 .stream_settings = {},
                 .dispatch_policy = {{}, routing::ForceOutbound{"direct"}},
                 .proxy_protocol = transport::ProxyProtocolMode::Off};
-            receiver.stream_settings.network_mode = ::transport::NetworkMode::Grpc;
+            receiver.stream_settings.SetNetworkMode(transport::NetworkMode::Grpc);
             receiver.stream_settings = transport::NormalizeStreamSettings(receiver.stream_settings);
             auto handler = std::make_shared<app::InboundHandler>(
                 std::move(receiver), std::make_unique<QuotaProxy>(environment, test), environment);
@@ -552,7 +552,7 @@ TEST_P(InboundFailureBoundary, ReleasesStreamAndAdmissionAfterProtocolCompletion
                 .stream_settings = {},
                 .dispatch_policy = {{}, routing::ForceOutbound{"direct"}},
                 .proxy_protocol = transport::ProxyProtocolMode::Off};
-            receiver.stream_settings.network_mode = logical ? ::transport::NetworkMode::Grpc : ::transport::NetworkMode::Tcp;
+            if (logical) receiver.stream_settings.SetNetworkMode(transport::NetworkMode::Grpc);
             receiver.stream_settings = transport::NormalizeStreamSettings(receiver.stream_settings);
             auto handler = std::make_shared<app::InboundHandler>(
                 std::move(receiver), std::make_unique<Proxy>(environment, fault, codec), environment);

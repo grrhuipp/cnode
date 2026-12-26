@@ -433,8 +433,7 @@ struct SsTcpSession {
                 std::move(session_result->target),
                 std::move(session_result->forwarded)});
         if (proxy::Is2022Cipher(cipher_info.type)) {
-            const auto salt = co_await proxy::AdmitSs2022RequestSalt(
-                context.admission.coordinator, session_result->request_salt);
+            const auto salt = co_await proxy::AdmitSs2022RequestSalt(session_result->request_salt);
             if (salt != proxy::Ss2022SaltAdmission::Accepted) {
                 co_return tl::unexpected(std::move(bound).Reject(
                     salt == proxy::Ss2022SaltAdmission::Replayed ? "request salt replay" : "request salt tracking capacity",
@@ -590,14 +589,6 @@ proxy::SsPacketInboundHandler::CreateDatagramResponse(
 // ============================================================================
 // 自注册（静态初始化）
 // ============================================================================
-namespace {
-[[nodiscard]] const ::app::ShadowsocksInboundSettings* GetSettings(
-    const ::app::BuildRequest& req) noexcept {
-    return req.settings ? std::get_if<::app::ShadowsocksInboundSettings>(req.settings.get()) : nullptr;
-}
-
-}  // namespace
-
 void RegisterShadowsocksInbound() {
     ::app::ProxyRegistration reg;
     reg.user_protocol = ::app::UserProtocol::Shadowsocks;
@@ -606,7 +597,7 @@ void RegisterShadowsocksInbound() {
     reg.create_tcp_handler =
         [](const ::app::AdmissionEnvironment& environment,
            const ::app::BuildRequest& req) -> std::unique_ptr<::proxy::Inbound> {
-            const auto* settings = GetSettings(req);
+            const auto* settings = std::get_if<app::ShadowsocksInboundSettings>(req.settings.get());
             if (!settings) {
                 return nullptr;
             }
@@ -617,7 +608,7 @@ void RegisterShadowsocksInbound() {
     reg.create_datagram_handler =
         [](const ::app::AdmissionEnvironment&,
            const ::app::BuildRequest& req) -> std::unique_ptr<::proxy::PacketInbound> {
-            const auto* settings = GetSettings(req);
+            const auto* settings = std::get_if<app::ShadowsocksInboundSettings>(req.settings.get());
             if (!settings) {
                 return nullptr;
             }
@@ -630,39 +621,45 @@ void RegisterShadowsocksInbound() {
            transport::StreamSettings&)
             -> std::optional<std::shared_ptr<
                 const ::app::PreparedInboundSettings>> {
-            const std::string_view method = config.method.empty()
-                ? ::common::kAes256Gcm
-                : std::string_view(config.method);
-            auto cipher = ::proxy::ParseCipherMethod(method);
-            if (!cipher) {
-                LOG_WARN("Inbound '{}': unknown SS cipher '{}'", tag, method);
+            const ::infra::ShadowsocksInboundSpec empty_spec{};
+            const auto* spec = std::get_if<::infra::ShadowsocksInboundSpec>(&config);
+            if (!spec && !std::holds_alternative<std::monostate>(config)) {
                 return std::nullopt;
             }
-            ::app::ShadowsocksInboundSettings settings;
+            const auto& effective = spec ? *spec : empty_spec;
+            auto cipher = ::proxy::ParseCipherMethod(effective.method);
+            if (!cipher) {
+                LOG_WARN("Inbound '{}': unknown SS cipher '{}'", tag, effective.method);
+                return std::nullopt;
+            }
+            app::ShadowsocksInboundSettings settings;
             settings.cipher = *cipher;
             settings.uuid_derived_user_key =
-                config.ss2022_user_key == ::infra::Ss2022UserKey::UuidDerived;
+                effective.ss2022_user_key == ::infra::Ss2022UserKey::UuidDerived;
             if (::proxy::Is2022AesCipher(cipher->type)) {
-                if (!config.identity_password.empty()) {
+                if (!effective.server_key.empty()) {
                     settings.identity_key =
-                        ::proxy::BuildMasterKey(config.identity_password, *cipher);
+                        ::proxy::BuildMasterKey(effective.server_key, *cipher);
                     if (settings.identity_key.empty()) {
-                        LOG_WARN("Inbound '{}': invalid SS2022 identity password", tag);
+                        LOG_WARN("Inbound '{}': invalid SS2022 serverKey", tag);
                         return std::nullopt;
                     }
                 } else if (settings.uuid_derived_user_key) {
-                    LOG_WARN("Inbound '{}': SS2022 UUID users require server identity key", tag);
+                    LOG_WARN("Inbound '{}': SS2022 UUID users require serverKey", tag);
                     return std::nullopt;
                 }
+            } else if (!effective.server_key.empty()) {
+                LOG_WARN("Inbound '{}': serverKey requires SS2022 AES", tag);
+                return std::nullopt;
             }
-            return std::make_shared<const ::app::PreparedInboundSettings>(std::move(settings));
+            return std::make_shared<const app::PreparedInboundSettings>(std::move(settings));
         };
 
     reg.build_users =
         [](const ::app::BuildRequest& req,
            std::span<const ::infra::InboundUserSpec> specs)
             -> std::optional<::app::UserSet> {
-            const auto* settings = GetSettings(req);
+            const auto* settings = std::get_if<app::ShadowsocksInboundSettings>(req.settings.get());
             if (!settings) {
                 LOG_WARN("Inbound '{}': missing prepared SS settings", req.tag);
                 return std::nullopt;

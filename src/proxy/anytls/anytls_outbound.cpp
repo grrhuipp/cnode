@@ -1418,11 +1418,7 @@ void RegisterAnyTlsOutbound() {
         auto next_hop = ::proxy::PrepareNextHop(
             cfg,
             settings->server,
-            ::transport::OutboundStreamDefaults{
-                .require_tls = true,
-                .fallback_server_name = {},
-                .alpn = {},
-            });
+            ::transport::OutboundStreamDefaults{.require_tls = true});
         return ::app::PreparedOutboundProxy{
             .create = ::app::MakePreparedOutboundCreator<
                 ::infra::AnyTlsSettings,

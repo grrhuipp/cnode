@@ -113,7 +113,6 @@ protected:
         ASSERT_TRUE(WriteCertificateFiles(files, material->Certificate(), material->Key()));
         config.cert_file = files.cert.string();
         config.key_file = files.key.string();
-        config.allow_insecure = true;
         ::transport::LoadTlsPemMaterial(config);
     }
     decltype(::transport::AutoSignCertificate::Create("")) material;
@@ -122,6 +121,7 @@ protected:
 };
 
 TEST_F(ClientCertificateFiles, LoadsMatchingClientCredentials) {
+    config.allow_insecure = true;
     auto context = ::transport::SslContext::CreateClient(config);
     ASSERT_NE(context, nullptr);
     EXPECT_NE(SSL_CTX_get0_certificate(context->Native()), nullptr);
@@ -139,6 +139,7 @@ TEST_F(ClientCertificateFiles, PrivateCaCanVerifyConfiguredCertificate) {
 }
 
 TEST_F(ClientCertificateFiles, RejectsMalformedPemAfterLeafCertificate) {
+    config.allow_insecure = true;
     auto malformed = std::make_shared<::transport::TlsPemMaterial>();
     malformed->certificate_chain = config.pem->certificate_chain +
         "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
@@ -232,6 +233,12 @@ TEST_P(InvalidTlsAlpn, RejectsEmptyOverlongOrDuplicateProtocolNames) {
 INSTANTIATE_TEST_SUITE_P(Protocols, InvalidTlsAlpn, testing::Values(
     std::vector<std::string>{""}, std::vector<std::string>{std::string(256, 'a')},
     std::vector<std::string>{"h2", "h2"}));
+
+TEST_F(ClientCertificateFiles, RejectsSelfSigningAlongsideLoadedServerCredentials) {
+    config.self_signed = true;
+    EXPECT_EQ(::transport::SslContext::CreateServer(config), nullptr);
+    EXPECT_EQ(::transport::SslContext::CreateQuicServer(config, std::vector<std::string>{"h3"}), nullptr);
+}
 
 TEST_F(ClientCertificateFiles, QuicServerRestrictsTlsToVersion13) {
     config.min_version = ::transport::TlsVersion::V1_2;

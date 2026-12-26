@@ -33,7 +33,7 @@ TEST_P(HttpUpgrade, PreservesReadAheadSegmentationAndDirectionalEof) {
     upgrade["tag"] = "upgrade";
     auto raw = Inbound(raw_port);
     raw["tag"] = "raw";
-    raw["outboundTag"] = "next";
+    raw["outbound"] = "next";
     Json next{{"tag", "next"}, {"protocol", "vless"},
               {"settings", {{"address", "127.0.0.1"}, {"port", upgrade_port}, {"id", UserId}, {"encryption", "none"}}},
               {"streamSettings", UpgradeTransport(secured, false)}};

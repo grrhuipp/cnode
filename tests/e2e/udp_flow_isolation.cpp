@@ -12,27 +12,28 @@ std::string TrojanPacket(std::string_view address, std::string_view payload) {
 class FlowIsolationRun {
 public:
     FlowIsolationRun() : resolver(Socket::BindUdp(0, "127.77.0.2")) {
-        WriteJson(root.Path(), "config.json", Json{{"workers", 1},
+        Json config = {{"workers", 1},
             {"timeouts", {{"write", 1}, {"connIdle", 30}, {"downlinkOnly", 1}}},
             {"dns", {{"servers", Json::array({"127.77.0.2:" + std::to_string(resolver.Port())})},
                      {"timeout", 1}}},
-            {"log", {{"logDir", (root.Path() / "logs").string()}}}});
-        WriteJson(root.Path(), "inbounds.json", Json::array({
+            {"log", {{"logDir", (root.Path() / "logs").string()}}}};
+        config["inbounds"] = Json::array({
             {{"tag", "trojan-udp"}, {"protocol", "trojan"}, {"listen", "127.0.0.1"},
-             {"port", trojan.port}, {"routingEnabled", true},
+             {"port", trojan.port}, {"outbound", Json::object()},
              {"settings", {{"clients", Json::array({{{"password", "secret"}}})}}}},
             {{"tag", "vless-udp"}, {"protocol", "vless"}, {"listen", "127.0.0.1"},
-             {"port", vless.port}, {"routingEnabled", true},
-             {"settings", {{"clients", Json::array({{{"id", UserId}}})}}}}}));
-        WriteJson(root.Path(), "outbounds.json", Json::array({
+             {"port", vless.port}, {"outbound", Json::object()},
+             {"settings", {{"clients", Json::array({{{"id", UserId}}})}}}}});
+        config["outbounds"] = Json::array({
             {{"tag", "direct"}, {"protocol", "freedom"}, {"settings", Json::object()}},
-            {{"tag", "block"}, {"protocol", "blackhole"}, {"settings", Json::object()}}}));
-        WriteJson(root.Path(), "routing.json", Json{{"domainStrategy", "AsIs"}, {"rules", Json::array({
-            {{"type", "field"}, {"port", "9"}, {"outboundTag", "block"}},
-            {{"type", "field"}, {"inboundTag", Json::array({"trojan-udp", "vless-udp"})},
-             {"outboundTag", "direct"}}})}});
+            {{"tag", "block"}, {"protocol", "blackhole"}, {"settings", Json::object()}}});
+        config["routing"] = {{"domainStrategy", "AsIs"}, {"rules", Json::array({
+            {{"port", "9"}, {"outboundTag", "block"}},
+            {{"inboundTag", Json::array({"trojan-udp", "vless-udp"})},
+             {"outboundTag", "direct"}}})}};
+        WriteJson(root.Path(), "config.json", config);
         child = std::make_unique<Child>(std::vector<std::string>{
-            Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+            Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
         child->WaitForServerStart();
     }
     Socket OpenTrojan(std::string_view request_target) {

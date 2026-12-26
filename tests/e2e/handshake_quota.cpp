@@ -16,7 +16,7 @@ void ExpectClosed(Socket& socket) {
 
 Json QuotaConfig() {
     // 握手期限远长于断言等待，旧行为下第二条连接只会停在握手中而不会被关闭。
-    return {{"limits", {{"maxConnectionsPerIP", 1}}},
+    return {{"limits", {{"maxConnectionsPerIp", 1}}},
             {"timeouts", {{"handshake", 30}, {"connIdle", 40}}}};
 }
 
@@ -131,7 +131,7 @@ TEST(HandshakeQuota, ProxySuppliedAddressHoldsThePerIpSlotBeforeTls) {
     auto reservation = Socket::ReserveTcp();
     const auto port = reservation.Port();
     Config(root.Path(), Json::array({ProxyInbound(port)}), Json::array({Direct()}),
-           ProxyQuotaConfig({{"maxConnectionsPerIP", 1}}));
+           ProxyQuotaConfig({{"maxConnectionsPerIp", 1}}));
     auto child = Start(root.Path());
     const auto hello = ClientHello();
 

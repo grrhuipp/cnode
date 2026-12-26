@@ -212,25 +212,24 @@ target_link_libraries(cnode_infra_base
 
 add_library(cnode_transport STATIC ${CNODE_TRANSPORT_SOURCES})
 target_include_directories(cnode_transport PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/transport")
-# tls_stream.hpp exposes SSL types; QUIC handles stay inside transport.
+# Both SSL and QUIC handles stay strictly inside transport.
 target_link_libraries(cnode_transport
-    PUBLIC cnode_common OpenSSL::SSL
-    PRIVATE cnode_infra_base ${CNODE_QUIC_LIBRARIES})
+    PUBLIC cnode_common
+    PRIVATE OpenSSL::SSL cnode_infra_base ${CNODE_QUIC_LIBRARIES})
 target_precompile_headers(cnode_transport PRIVATE src/pch.hpp)
 
+# Config parsing and protocol execution share the same wire specifications.
+# Keep the loader independent of Worker, admission and live protocol state.
 add_library(cnode_proxy_specs STATIC ${CNODE_PROXY_SPECS_SOURCES})
 target_include_directories(cnode_proxy_specs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/proxy")
-target_link_libraries(cnode_proxy_specs
-    PUBLIC cnode_common
-    PRIVATE cnode_transport BLAKE3::blake3)
+target_link_libraries(cnode_proxy_specs PUBLIC cnode_common PRIVATE cnode_transport BLAKE3::blake3)
 target_precompile_headers(cnode_proxy_specs PRIVATE src/pch.hpp)
 
 add_library(cnode_app STATIC ${CNODE_APP_SOURCES})
 target_include_directories(cnode_app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/app")
 target_link_libraries(cnode_app
-    PUBLIC cnode_proxy_specs cnode_common cnode_infra_base cnode_geo cnode_transport
+    PUBLIC cnode_common cnode_infra_base cnode_geo cnode_transport
     PRIVATE cnode_sniff)
-# Same Asio/crypto environment as the specs, without transport's QUIC macros.
 target_precompile_headers(cnode_app REUSE_FROM cnode_proxy_specs)
 
 add_library(cnode_proxy STATIC ${CNODE_PROXY_SOURCES})
@@ -238,11 +237,13 @@ target_include_directories(cnode_proxy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/
 target_link_libraries(cnode_proxy
     PUBLIC cnode_app cnode_transport cnode_common
     PRIVATE cnode_proxy_specs cnode_infra_base BLAKE3::blake3 ZLIB::ZLIBSTATIC)
-target_precompile_headers(cnode_proxy PRIVATE src/pch.hpp)
+target_precompile_headers(cnode_proxy REUSE_FROM cnode_proxy_specs)
 
 add_library(cnode_infra_config STATIC ${CNODE_INFRA_CONFIG_SOURCES})
 target_include_directories(cnode_infra_config PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/infra")
-target_link_libraries(cnode_infra_config PUBLIC cnode_proxy_specs cnode_transport cnode_infra_base cnode_common)
+target_link_libraries(cnode_infra_config
+    PUBLIC cnode_transport cnode_infra_base cnode_common
+    PRIVATE cnode_proxy_specs)
 
 add_library(cnode_api STATIC ${CNODE_API_SOURCES})
 target_include_directories(cnode_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/api")
@@ -266,7 +267,7 @@ target_link_libraries(cnode_bootstrap
 add_library(cnode_core INTERFACE)
 target_link_libraries(cnode_core INTERFACE
     cnode_bootstrap cnode_controller cnode_api cnode_infra_config
-    cnode_proxy cnode_app cnode_proxy_specs cnode_transport cnode_infra_base
+    cnode_proxy cnode_app cnode_transport cnode_infra_base
     cnode_sniff cnode_geo cnode_common)
 
 if(NOT DEFINED BUILD_ID OR BUILD_ID STREQUAL "")
@@ -292,7 +293,7 @@ add_custom_target(cnode_tests DEPENDS cnode)
 
 # 单元测试、E2E 与基准共用的测试编译选项：Release 下断言同样生效，夹具从源码树读取。
 add_library(cnode_test_options INTERFACE)
-target_link_libraries(cnode_test_options INTERFACE cnode_runtime)
+target_link_libraries(cnode_test_options INTERFACE cnode_runtime OpenSSL::SSL)
 target_compile_options(cnode_test_options INTERFACE
     -UNDEBUG
     "-include${CMAKE_CURRENT_SOURCE_DIR}/tests/test_allocation_state.hpp")

@@ -31,6 +31,15 @@ TEST(V2BoardNodeInfoJson, ValidResponseIsNormalized) {
     EXPECT_EQ(result->PushInterval, 30);
 }
 
+TEST(V2BoardNodeInfoJson, NormalizesWireNetworksBeforeLocalTransportSelection) {
+    for (const auto& [remote, local] : {std::pair{"", "tcp"}, {"raw", "tcp"},
+                                      {"WebSocket", "ws"}, {"SplitHTTP", "xhttp"}}) {
+        const auto result = ParseResponse(std::string(R"({"server_port":443,"network":")") + remote + R"("})");
+        ASSERT_TRUE(result.has_value()) << remote;
+        EXPECT_EQ(result->TransportProtocol, local);
+    }
+}
+
 TEST(V2BoardNodeInfoJson, InvalidPortsAreRejected) {
     EXPECT_FALSE(ParseResponse(R"({})").has_value());
     EXPECT_FALSE(ParseResponse(R"({"server_port":0})").has_value());
@@ -204,7 +213,8 @@ TEST(V2BoardNodeInfoJson, AnyTlsPaddingArrayMapsToLines) {
         R"({"server_port":443,"padding_scheme":["stop=2","1=64-65"]})");
     auto any = ParseNodeInfo(anytls.as_object(), "anytls");
     ASSERT_TRUE(any.has_value());
-    EXPECT_EQ(any->PaddingScheme, "stop=2\n1=64-65");
+    ASSERT_TRUE(any->PaddingScheme);
+    EXPECT_EQ(any->PaddingScheme->Raw(), "stop=2\n1=64-65");
 }
 
 auto ParseReality(std::string_view settings) {
@@ -255,7 +265,7 @@ TEST(V2BoardNodeInfoJson, NullAnyTlsPaddingIsUnset) {
     const auto parsed = ::infra::parse(R"({"server_port":443,"padding_scheme":null})");
     const auto result = ParseNodeInfo(parsed.as_object(), "anytls");
     ASSERT_TRUE(result.has_value());
-    EXPECT_TRUE(result->PaddingScheme.empty());
+    EXPECT_FALSE(result->PaddingScheme);
 }
 
 }  // namespace

@@ -22,7 +22,7 @@ TEST(QuicFragmentEviction, OverflowEvictsOldestIncompletePacket) {
     const auto port = reservation.Port();
     Configure(root.Path(), HysteriaInbound(port),
         {{"protocol", "freedom"}, {"settings", Json::object()}});
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
     Peer peer(port);
     const auto address = "127.0.0.1:" + std::to_string(target.Port());

@@ -23,7 +23,7 @@ TEST_P(AnyTlsPaddingBounds, ColdAdmissionUsesUtf8BytesAndExactUpdateFrameCapacit
     const auto port = reservation.Port();
     Configure(root.Path(), AnyInbound(port, PolicySetting(raw, test.array)),
               {{"protocol", "freedom"}, {"settings", Json::object()}});
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     Until([&] { return !child.Running() || ReadFile(child.LogPath()).find("server started") != std::string::npos; }, 8s);
     if (test.size > 65535) {
         ASSERT_FALSE(child.Running());

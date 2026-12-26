@@ -988,14 +988,6 @@ AnyTlsInboundHandler::AnyTlsInboundHandler(const app::AdmissionEnvironment& envi
     , padding_scheme_(std::move(padding_scheme)) {}
 
 
-namespace {
-[[nodiscard]] const ::app::AnyTlsInboundSettings* GetAnyTlsSettings(
-    const ::app::BuildRequest& req) noexcept {
-    return req.settings ? std::get_if<::app::AnyTlsInboundSettings>(req.settings.get()) : nullptr;
-}
-
-}  // namespace
-
 void RegisterAnyTlsInbound() {
     ::app::ProxyRegistration reg;
     reg.user_protocol = ::app::UserProtocol::AnyTls;
@@ -1005,35 +997,22 @@ void RegisterAnyTlsInbound() {
     reg.create_tcp_handler =
         [](const ::app::AdmissionEnvironment& environment,
            const ::app::BuildRequest& req) -> std::unique_ptr<::proxy::Inbound> {
-            const auto* settings = GetAnyTlsSettings(req);
+            const auto* settings = std::get_if<std::shared_ptr<const AnyTlsPaddingScheme>>(req.settings.get());
             if (!settings) {
                 return nullptr;
             }
             return std::make_unique<::proxy::AnyTlsInboundHandler>(
                 environment,
-                settings->padding_scheme);
+                *settings);
         };
 
     reg.prepare_settings =
-        [](std::string_view tag, const ::infra::InboundProtocolSettings& config,
-           transport::StreamSettings&)
-            -> std::optional<std::shared_ptr<
-                const ::app::PreparedInboundSettings>> {
-            // Text was validated (size and grammar) by infra::ParseAnyTlsPaddingScheme;
-            // this only builds the runtime scheme object.
-            ::app::AnyTlsInboundSettings settings;
-            if (!config.padding_scheme.empty()) {
-                auto parsed =
-                    ::proxy::ParseAnyTlsPaddingScheme(config.padding_scheme);
-                if (!parsed) {
-                    LOG_WARN(
-                        "AnyTLS inbound '{}': invalid padding scheme", tag);
-                    return std::nullopt;
-                }
-                settings.padding_scheme =
-                    std::make_shared<const ::proxy::AnyTlsPaddingScheme>(std::move(*parsed));
-            }
-            return std::make_shared<const ::app::PreparedInboundSettings>(std::move(settings));
+        [](std::string_view, const infra::InboundProtocolSettings& config, transport::StreamSettings&)
+            -> std::optional<std::shared_ptr<const app::PreparedInboundSettings>> {
+            const auto* spec = std::get_if<infra::AnyTlsInboundSpec>(&config);
+            if (!spec && !std::holds_alternative<std::monostate>(config)) return std::nullopt;
+            return std::make_shared<const app::PreparedInboundSettings>(
+                spec ? spec->padding_scheme : std::shared_ptr<const AnyTlsPaddingScheme>{});
         };
 
     reg.build_users =

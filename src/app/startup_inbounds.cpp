@@ -38,13 +38,10 @@ infra::InboundSpec StaticInboundSpec(infra::StaticInboundConfig source) {
     std::vector<std::string> all_tags = source.tags.empty()
         ? std::vector<std::string>{tag}
         : std::move(source.tags);
-    routing::OutboundSelectionPolicy outbound_policy = source.outbound_tag
-        ? routing::OutboundSelectionPolicy{routing::ForceOutbound(*source.outbound_tag)}
-        : (source.routing_enabled
-            ? routing::OutboundSelectionPolicy{routing::RouteWithFallback(
-                std::string(common::kDirect))}
-            : routing::OutboundSelectionPolicy{routing::ForceOutbound(
-                std::string(common::kDirect))});
+    routing::OutboundSelectionPolicy outbound_policy = source.outbound_policy
+        ? std::move(*source.outbound_policy)
+        : routing::OutboundSelectionPolicy{
+              routing::ForceOutbound(std::string(common::kDirect))};
     if (RegisteredProtocolTraits(source.protocol).mailbox_email_defaults_to_tag) {
         for (auto& user : source.users) {
             if (user.email.empty()) user.email = tag;

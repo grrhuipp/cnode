@@ -29,7 +29,7 @@ TEST_P(Http2Substream, LogicalLifecycleDoesNotCancelSiblingOrPhysicalAdmission) 
     Node node; node.Setup("grpc", tls);
     if (mode == "slow-handshake" || mode == "quota-one") PatchConfig(node.root.Path(), [&](Json& config) {
         if (mode == "slow-handshake") config["timeouts"]["handshake"] = 1;
-        else config["limits"] = {{"maxConnections", 1}, {"maxConnectionsPerIP", 1}};
+        else config["limits"] = {{"maxConnections", 1}, {"maxConnectionsPerIp", 1}};
     });
     node.Start();
     Peer peer(node.port, tls);

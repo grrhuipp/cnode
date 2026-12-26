@@ -41,61 +41,51 @@ namespace {
 // Explicit host precedence per layer: dedicated field, then a configured
 // Host header. gRPC has no Host header; its :authority comes from `authority`.
 [[nodiscard]] std::string ConfiguredHttpHost(const StreamSettings& settings) {
-    switch (settings.network_mode) {
-    case NetworkMode::Ws:
-        return std::string(common::ResolveConfiguredHttpHost({}, &settings.ws.headers));
-    case NetworkMode::HttpUpgrade:
-        return std::string(common::ResolveConfiguredHttpHost(
-            settings.http_upgrade.host, &settings.http_upgrade.headers));
-    case NetworkMode::Http:
-        return std::string(common::ResolveConfiguredHttpHost(
-            settings.http.host, &settings.http.headers));
-    case NetworkMode::Grpc:
-        return settings.grpc.authority;
-    case NetworkMode::XHttp:
-        return std::string(common::ResolveConfiguredHttpHost(
-            settings.xhttp.host, &settings.xhttp.headers));
-    default:
-        return {};
+    if (const auto* ws = settings.FindWs()) {
+        return std::string(common::ResolveConfiguredHttpHost({}, &ws->headers));
     }
+    if (const auto* upgrade = settings.FindHttpUpgrade()) {
+        return std::string(common::ResolveConfiguredHttpHost(upgrade->host, &upgrade->headers));
+    }
+    if (const auto* http = settings.FindHttp()) {
+        return std::string(common::ResolveConfiguredHttpHost(http->host, &http->headers));
+    }
+    if (const auto* grpc = settings.FindGrpc()) {
+        return grpc->authority;
+    }
+    if (const auto* xhttp = settings.FindXHttp()) {
+        return std::string(common::ResolveConfiguredHttpHost(xhttp->host, &xhttp->headers));
+    }
+    return {};
 }
 
 void NormalizeInPlace(StreamSettings& settings) {
     // 仅初始化/配置更新时调用，热路径不再做字符串比较
     settings.prepared_security.reset();
-    if (settings.security_mode == SecurityMode::Reality) {
-        settings.tls.min_version = TlsVersion::V1_3;
-        settings.tls.max_version = TlsVersion::V1_3;
-        if (settings.tls.server_name.empty() && !settings.reality.server_name.empty()) {
-            settings.tls.server_name = settings.reality.server_name;
-        }
-    }
 
-    const bool tls_like_for_alpn = settings.IsTls();
-    const bool http_should_default_h2 =
-        settings.network_mode == NetworkMode::Http &&
-        (settings.http.force_http2 ||
-         (tls_like_for_alpn && settings.tls.alpn.empty()));
-    const bool xhttp_should_default_h2 =
-        settings.network_mode == NetworkMode::XHttp &&
-        settings.security_mode != SecurityMode::Reality &&
-        (settings.xhttp.AcceptsStreamOne() || tls_like_for_alpn) &&
-        settings.tls.alpn.empty();
-    if ((settings.network_mode == NetworkMode::Grpc && tls_like_for_alpn) ||
-        http_should_default_h2 ||
-        xhttp_should_default_h2) {
-        auto has_h2 = std::ranges::find(settings.tls.alpn, "h2") != settings.tls.alpn.end();
-        if (!has_h2) {
-            settings.tls.alpn.insert(settings.tls.alpn.begin(), "h2");
-        }
+    auto* grpc = std::get_if<GrpcConfig>(&settings.transport);
+    auto* xhttp = settings.MutableXHttp();
+    const auto* http = settings.FindHttp();
+    auto* tls = settings.MutableTls();
+    auto* reality = settings.MutableReality();
+    auto* alpn = tls ? &tls->alpn : reality ? &reality->alpn : nullptr;
+    // REALITY XHTTP stream-one uses HTTP/1 by default. The browser ALPN
+    // offered by a REALITY client is selected by its own TLS context.
+    if (alpn && (grpc || (http && http->force_http2) ||
+                 (tls && (http || xhttp) && alpn->empty())) &&
+        std::ranges::find(*alpn, "h2") == alpn->end()) {
+        alpn->insert(alpn->begin(), "h2");
     }
-
-    settings.grpc.request_path = settings.grpc.RequestPath();
-    settings.xhttp.normalized_path = settings.xhttp.NormalizedPath();
-    if (settings.IsXHttp() && settings.xhttp.session_namespace.empty()) {
-        static std::atomic<uint64_t> next_namespace{1};
-        settings.xhttp.session_namespace =
-            std::to_string(next_namespace.fetch_add(1, std::memory_order_relaxed));
+    if (grpc) {
+        grpc->request_path = grpc->RequestPath();
+    }
+    if (xhttp) {
+        xhttp->normalized_path = xhttp->NormalizedPath();
+        if (xhttp->session_namespace.empty()) {
+            static std::atomic<uint64_t> next_namespace{1};
+            xhttp->session_namespace =
+                std::to_string(next_namespace.fetch_add(1, std::memory_order_relaxed));
+        }
     }
     settings.configured_http_host = ConfiguredHttpHost(settings);
 }
@@ -103,27 +93,19 @@ void NormalizeInPlace(StreamSettings& settings) {
 }  // namespace
 
 NetworkMode ParseNetworkMode(std::string_view network) noexcept {
-    if (network.empty() || common::EqualsAsciiCI(network, common::kTcp) ||
-        common::EqualsAsciiCI(network, common::kRaw)) {
-        return NetworkMode::Tcp;
-    }
-    if (common::EqualsAsciiCI(network, common::kWs) ||
-        common::EqualsAsciiCI(network, common::kWebSocket)) {
-        return NetworkMode::Ws;
-    }
+    if (common::EqualsAsciiCI(network, common::kTcp)) return NetworkMode::Tcp;
+    if (common::EqualsAsciiCI(network, common::kWs)) return NetworkMode::Ws;
     if (common::EqualsAsciiCI(network, common::kHttpUpgrade)) return NetworkMode::HttpUpgrade;
     if (common::EqualsAsciiCI(network, common::kGrpc)) return NetworkMode::Grpc;
     if (common::EqualsAsciiCI(network, common::kHttp) || common::EqualsAsciiCI(network, "h2")) {
         return NetworkMode::Http;
     }
-    if (common::EqualsAsciiCI(network, common::kXHttp) || common::EqualsAsciiCI(network, "splithttp")) {
-        return NetworkMode::XHttp;
-    }
+    if (common::EqualsAsciiCI(network, common::kXHttp)) return NetworkMode::XHttp;
     return NetworkMode::Unsupported;
 }
 
 SecurityMode ParseSecurityMode(std::string_view security) noexcept {
-    if (security.empty() || common::EqualsAsciiCI(security, common::kNone)) return SecurityMode::None;
+    if (common::EqualsAsciiCI(security, common::kNone)) return SecurityMode::None;
     if (common::EqualsAsciiCI(security, common::kTls)) return SecurityMode::Tls;
     if (common::EqualsAsciiCI(security, common::kReality)) return SecurityMode::Reality;
     return SecurityMode::Unsupported;
@@ -153,7 +135,7 @@ std::string_view SecurityModeName(SecurityMode mode) noexcept {
 }
 
 XHttpMode ResolveXHttpOutboundMode(const StreamSettings& settings) noexcept {
-    const XHttpConfig& cfg = settings.xhttp;
+    const auto& cfg = settings.XHttp();
     if (cfg.mode != XHttpMode::Auto) {
         return cfg.mode;
     }
@@ -163,16 +145,15 @@ XHttpMode ResolveXHttpOutboundMode(const StreamSettings& settings) noexcept {
     if (settings.IsReality()) {
         return XHttpMode::StreamOne;
     }
-    const bool http11_only = settings.tls.alpn.size() == 1 &&
-                             settings.tls.alpn.front() == "http/1.1";
+    const auto alpn = settings.ConfiguredAlpn();
+    const bool http11_only = alpn.size() == 1 && alpn.front() == "http/1.1";
     if (settings.IsTls() && !http11_only) {
         return XHttpMode::StreamUp;
     }
     return XHttpMode::PacketUp;
 }
 
-StreamSettings NormalizeStreamSettings(const StreamSettings& source) {
-    auto settings = source;
+StreamSettings NormalizeStreamSettings(StreamSettings settings) {
     NormalizeInPlace(settings);
     return settings;
 }
@@ -180,15 +161,14 @@ StreamSettings NormalizeStreamSettings(const StreamSettings& source) {
 StreamSettings NormalizeOutboundStreamSettings(
     const StreamSettings& source, const OutboundStreamDefaults& defaults) {
     auto settings = source;
-    if (defaults.require_tls) settings.security_mode = SecurityMode::Tls;
+    if (defaults.require_tls) {
+        if (settings.IsReality()) throw std::invalid_argument("outbound requires TLS, not REALITY");
+        settings.SetSecurityMode(SecurityMode::Tls);
+    }
     NormalizeInPlace(settings);
-    if (settings.IsTls()) {
-        if (settings.tls.server_name.empty() && !defaults.fallback_server_name.empty()) {
-            settings.tls.server_name = defaults.fallback_server_name;
-        }
-        if (defaults.allow_insecure) settings.tls.allow_insecure = true;
-        if (settings.tls.alpn.empty() && !defaults.alpn.empty()) {
-            settings.tls.alpn.assign(defaults.alpn.begin(), defaults.alpn.end());
+    if (auto* tls = settings.MutableTls()) {
+        if (tls->server_name.empty() && !defaults.fallback_server_name.empty()) {
+            tls->server_name = defaults.fallback_server_name;
         }
     }
     return settings;

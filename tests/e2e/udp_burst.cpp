@@ -18,7 +18,7 @@ TEST(UdpBurst, StreamCarriedBurstArrivesWholeAndKeepsItsAssociation) {
         {{"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", reservation.port},
          {"settings", {{"clients", Json::array({{{"id", UserId}}})}}}},
         {{"protocol", "freedom"}, {"settings", Json::object()}});
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
 
     Client client(reservation.port, target.Port(), false);

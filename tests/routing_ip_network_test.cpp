@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
 #include "infra/config_types.hpp"
+#include "infra/json.hpp"
 
 #include <array>
+#include <stdexcept>
 #include <string_view>
 
 TEST(RoutingIpNetwork, MasksIpv4HostBits) {
@@ -44,6 +46,26 @@ TEST(RoutingIpNetwork, BareIpv6MatchesOneHost) {
     EXPECT_TRUE(network->IsV6());
     EXPECT_EQ(network->Prefix(), 128);
     EXPECT_EQ(network->Network()[15], 1);
+}
+
+TEST(RoutingIpNetwork, RejectsEmptySelectorsInsteadOfBroadeningOtherConditions) {
+    for (const auto field : {"network", "inboundTag", "user", "source", "protocol"}) {
+        SCOPED_TRACE(field);
+        infra::object rule{{"port", 443}, {"outboundTag", "direct"}};
+        rule[field] = "";
+        EXPECT_THROW(infra::RouteRuleConfig::FromJson(rule), std::invalid_argument);
+        rule[field] = infra::array{};
+        EXPECT_THROW(infra::RouteRuleConfig::FromJson(rule), std::invalid_argument);
+    }
+}
+
+TEST(RoutingIpNetwork, RejectsInvalidNetworksNextToValidConditions) {
+    for (const auto field : {"ip", "source"}) {
+        SCOPED_TRACE(field);
+        const infra::object rule{{"outboundTag", "direct"},
+                                 {field, infra::array{"192.0.2.0/24", "2001:db8::/129"}}};
+        EXPECT_THROW(infra::RouteRuleConfig::FromJson(rule), std::invalid_argument);
+    }
 }
 
 namespace {

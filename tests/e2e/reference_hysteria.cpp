@@ -213,14 +213,16 @@ TEST(HysteriaReference, PanelV2_AutoSignsWithoutCertificateFiles) {
         {"workers", 2}, {"log", {{"logDir", (root.Path() / "logs").string()}}},
         {"panels", Json::array({{{"name", "hy2"}, {"type", "V2Board"},
             {"apiHost", "http://127.0.0.1:" + std::to_string(panel.Port())}, {"key", "local-test-key"},
-            {"nodeIDs", {1}}, {"nodeType", "hysteria2"}, {"listenIP", "127.0.0.1"}, {"tlsEnable", true}}})}});
+            {"listenIp", "127.0.0.1"},
+            {"nodes", Json::array({{{"nodeIds", {1}}, {"nodeType", "hysteria2"},
+                {"tls", {{"enabled", true}, {"selfSigned", true}}}}})}}})}});
     constexpr std::string_view payload = "hy2-panel-autosign";
     TcpServer target([payload](Socket socket, size_t) {
         const auto received = socket.ReadExact(payload.size());
         EXPECT_EQ(received, payload);
         socket.Write(received);
     });
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     server.WaitForLog("Panel configuration ready: tag=panel/hy2/1/hysteria2/");
     const auto config = root.Path() / "client.yaml";
     WriteFile(config, "server: " + Address(server_port) + "\nauth: " + std::string(UserId) +
@@ -262,7 +264,7 @@ TEST(HysteriaReference, V1FragmentsLargeDatagramsWithoutStallingAssociation) {
     const auto server_port = server_reservation.Port(), socks_port = socks_reservation.Port();
     Configure(root.Path(), ReferenceInbound(1, server_port), Freedom());
     WriteJson(root.Path(), "client.json", V1SocksClient(server_port, socks_port));
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     server.WaitForServerStart();
     Child client({binary, "client", "--no-check", "-c", (root.Path() / "client.json").string()},
         root.Path() / "client.log");
@@ -324,7 +326,9 @@ TEST_P(HysteriaReference, AuthenticatedCrossWorkerReturnAndFailClosedShutdown) {
             outbound = {{"protocol", "vless"}, {"settings", {{"address", "127.0.0.1"}, {"port", tap->Port()},
                 {"id", UserId}, {"encryption", "none"}}}};
         }
-        upstream = std::make_unique<Child>(std::vector<std::string>{Binary().string(), "--config-dir", upstream_root.Path().string()}, upstream_root.Path() / "cnode.log");
+        upstream = std::make_unique<Child>(std::vector<std::string>{
+            Binary().string(), "-c", (upstream_root.Path() / "config.json").string()},
+            upstream_root.Path() / "cnode.log");
     }
     Configure(root.Path(), ReferenceInbound(version, server_port), outbound, 4);
     DebugConfig(root.Path());
@@ -333,7 +337,7 @@ TEST_P(HysteriaReference, AuthenticatedCrossWorkerReturnAndFailClosedShutdown) {
         settings["timeouts"]["connIdle"] = QuicIdleTimeout.count();
         WriteJson(root.Path(), "config.json", settings);
     }
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     NatRelay relay(server_port);
     auto config = [&](std::string_view name, uint16_t remote, uint16_t local) {
         const auto path = root.Path() / (std::string(name) + (version == 1 ? ".json" : ".yaml"));

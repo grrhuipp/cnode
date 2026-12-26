@@ -6,7 +6,7 @@
 #include "infra/log.hpp"
 #include "common/http_headers.hpp"
 #include "transport/tcp_stream.hpp"
-#include "transport/tls_stream.hpp"
+#include "tls_stream.hpp"
 #include "transport/xhttp_coordinator.hpp"
 #include <asio/as_tuple.hpp>
 #include <asio/post.hpp>

@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "transport/tls_context.hpp"
-#include "transport/tls_stream.hpp"
+#include "transport/transport_security.hpp"
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <openssl/ssl.h>
@@ -58,6 +58,7 @@ std::shared_ptr<Renewal> StartRenewal(std::string server_name) {
         SSL_CTX_use_PrivateKey(context.get(), certificate->Key()) != 1)
         throw std::runtime_error("test SSL_CTX construction failed");
     ::transport::TlsConfig config;
+    config.self_signed = true;
     config.server_name = std::move(server_name);
     return Renewal::Start(std::move(context), std::move(config));
 }

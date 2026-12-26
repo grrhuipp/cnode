@@ -19,23 +19,21 @@ TEST_P(AnyTlsClientPadding, LearnedPoliciesAreScopedToOutboundClientAcrossPhysic
     const std::array<std::string, 2> policies{
         "stop=8\n0=" + std::to_string(test.auth_a) + "-" + std::to_string(test.auth_a) + "\n1=256-256\n2=64-64\n",
         "stop=8\n0=91-91\n1=320-320\n2=80-80\n"};
-    Configure(root.Path(), VlessInbound(front[0]), AnyOutbound(remote[0], passwords[0]));
-    Json inbounds = Json::array(), outbounds = Json::array(), rules = Json::array();
+    Json config{{"workers", 1},
+                {"timeouts", {{"handshake", 5}, {"connIdle", 15}, {"write", 5}, {"uplinkOnly", 10}, {"downlinkOnly", 10}}},
+                {"log", {{"logDir", (root.Path() / "logs").string()}}}};
     for (size_t key = 0; key < 2; ++key) {
         const std::string suffix = key == 0 ? "a" : "b";
         auto inbound = VlessInbound(front[key]);
         inbound["tag"] = "client-" + suffix;
-        inbound["routingEnabled"] = true;
-        inbounds.push_back(inbound);
+        inbound["outbound"] = Json::object();
         auto outbound = AnyOutbound(remote[key], passwords[key]);
         outbound["tag"] = "peer-" + suffix;
-        outbounds.push_back(outbound);
-        rules.push_back({{"type", "field"}, {"inboundTag", Json::array({"client-" + suffix})},
-                         {"outboundTag", "peer-" + suffix}});
+        config["routing"]["rules"].push_back({{"inboundTag", inbound.at("tag")}, {"outboundTag", outbound.at("tag")}});
+        config["inbounds"].push_back(std::move(inbound));
+        config["outbounds"].push_back(std::move(outbound));
     }
-    WriteJson(root.Path(), "inbounds.json", inbounds);
-    WriteJson(root.Path(), "outbounds.json", outbounds);
-    WriteJson(root.Path(), "routing.json", {{"rules", rules}});
+    WriteJson(root.Path(), "config.json", config);
     TlsContext tls(true);
     constexpr std::array<size_t, 5> sequence{0, 1, 0, 1, 0};
     std::atomic<size_t> roundtrip_done{0};
@@ -65,7 +63,7 @@ TEST_P(AnyTlsClientPadding, LearnedPoliciesAreScopedToOutboundClientAcrossPhysic
             completed.store(index + 1);
         }
     });
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
     for (size_t index = 0; index < sequence.size(); ++index) {
         Roundtrip(front[sequence[index]]);

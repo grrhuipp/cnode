@@ -4,9 +4,9 @@
 
 cnode 本地日志分为三个独立语义通道，文本格式与字段示例统一维护在 [README 日志格式](../README.md#日志格式)：
 
-- error logger：普通诊断、运行错误和连接阶段错误，受 `loglevel` 控制。
-- access logger：访问事实，不带级别，不作为 error loglevel 的一部分。
-- console logger：启动、控制面与资源状态，受 `loglevel` 控制，致命启动失败除外。
+- error logger：普通诊断、运行错误和连接阶段错误，受 `logLevel` 控制。
+- access logger：访问事实，不带级别，不受错误日志级别影响。
+- console logger：启动、控制面与资源状态，受 `logLevel` 控制，致命启动失败除外。
 
 调用方不能自行添加时间、级别、context ID 或组件前缀；这些由日志层统一生成。每条记录固定为单行文本，控制字符由日志层统一转义。
 
@@ -55,6 +55,6 @@ V2Board 节点卡片和 `runtime.nodes` 的 `online` 沿用 v2node 口径：统�
 ## 5. 约束
 
 - error 和 access 不得混写。
-- access 不增加级别；`loglevel` 过滤普通 error 与控制台诊断，不隐藏访问事实。
+- access 不增加级别；`logLevel` 过滤普通 error 与控制台诊断，不隐藏访问事实。
 - 不记录密码、UUID 凭据、面板 Key、Bearer Token 或请求正文。
 - 不新增协议私有日志队列、直接文件 writer 或跨 Worker 可变日志对象。

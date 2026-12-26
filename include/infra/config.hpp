@@ -43,7 +43,6 @@ public:
     [[nodiscard]] std::span<const int> Values() const noexcept { return values_; }
 
     [[nodiscard]] static PanelNodeIds Parse(const infra::value& value);
-    [[nodiscard]] static PanelNodeIds Single(int node_id);
 
 private:
     std::vector<int> values_;
@@ -61,37 +60,70 @@ struct PanelApiUrlParts {
 [[nodiscard]] std::optional<PanelApiUrlParts> ParsePanelApiUrl(std::string_view url);
 
 // ============================================================================
-// 面板配置
-//
-// 对齐 XrayR service/controller/config.go：
-//   - 只承载面板/控制面冷路径配置语义
-//   - 不属于 core/config 的通用节点运行配置
+// 两级面板配置（面板连接实例 × 节点组声明）
 // ============================================================================
-struct PanelConfig {
-    std::string Name;                        // 面板名称
-    std::string Type = std::string(common::kV2Board);  // 面板类型
-    std::string APIHost;                      // API 地址
-    std::string Key;                          // API 密钥
-    std::chrono::seconds RequestTimeout{common::kPanelRequestTimeout};
-    PanelNodeIds NodeIDs;
-    std::string NodeType = std::string(common::kDefaultNodeProtocol);
-    transport::InboundListen ListenIP;
-    transport::OutboundBind SendIP = transport::OutboundBind::Auto();
-    bool EnableDNS = true;
-    proxy::DomainStrategy DNSType =
-        proxy::DomainStrategy::UseIP;
-    transport::ProxyProtocolMode ProxyProtocol = transport::ProxyProtocolMode::Auto; // off / auto / on
+struct PanelTlsConfig {
+    bool enabled = false;
+    bool self_signed = false;
+    std::string cert_file;
+    std::string key_file;
+    std::shared_ptr<const transport::TlsPemMaterial> pem;
 
-    // TLS 能力配置。
-    // true 表示本实例可以为面板中 tls=true 的节点终止 TLS；并不强制所有节点启用 TLS。
-    // 实际启用条件为 TLSEnable && 节点 tls=true。
-    bool TLSEnable = false;
-    std::string TLSCert;                    // 证书文件路径（空则自签名）
-    std::string TLSKey;                     // 私钥文件路径（空则自签名）
-    std::shared_ptr<const transport::TlsPemMaterial> TLSPem;
-    static PanelConfig FromJson(const object& j);
-    [[nodiscard]] bool Validate() const;
+    static PanelTlsConfig FromJson(const object& j);
+    [[nodiscard]] bool Validate(const PanelLogContext& log_context) const;
 };
+
+struct PanelNodeGroupConfig {
+    PanelNodeIds node_ids;
+    std::string node_type;
+    std::optional<transport::InboundListen> listen_ip;
+    std::optional<transport::OutboundBind> send_through;
+    std::optional<bool> enable_dns;
+    std::optional<proxy::DomainStrategy> dns_type;
+    std::optional<transport::ProxyProtocolMode> proxy_protocol;
+    std::optional<PanelTlsConfig> tls;
+
+    static PanelNodeGroupConfig FromJson(const object& j);
+};
+
+struct PanelConfig {
+    std::string name;
+    std::string type = std::string(common::kV2Board);
+    std::string api_host;
+    std::string key;
+    std::chrono::seconds request_timeout{common::kPanelRequestTimeout};
+    transport::InboundListen listen_ip;
+    transport::OutboundBind send_through = transport::OutboundBind::Auto();
+    bool enable_dns = true;
+    proxy::DomainStrategy dns_type = proxy::DomainStrategy::UseIP;
+    transport::ProxyProtocolMode proxy_protocol = transport::ProxyProtocolMode::Auto;
+    PanelTlsConfig tls;
+    std::vector<PanelNodeGroupConfig> nodes;
+
+    static PanelConfig FromJson(const object& j);
+    // 成功时返回规范化的来源，用于跨面板节点判重。
+    [[nodiscard]] std::optional<PanelApiUrlParts> Validate() const;
+};
+
+// Resolved single-node runtime configuration inherited from PanelConfig + PanelNodeGroupConfig.
+struct PanelNodeRuntimeConfig {
+    std::string panel_name;
+    std::string panel_type = std::string(common::kV2Board);
+    std::string api_host;
+    std::string key;
+    std::chrono::seconds request_timeout{common::kPanelRequestTimeout};
+    int node_id = 0;
+    std::string node_type;
+    transport::InboundListen listen_ip;
+    transport::OutboundBind send_through = transport::OutboundBind::Auto();
+    bool enable_dns = true;
+    proxy::DomainStrategy dns_type = proxy::DomainStrategy::UseIP;
+    transport::ProxyProtocolMode proxy_protocol = transport::ProxyProtocolMode::Auto;
+    PanelTlsConfig tls;
+};
+
+[[nodiscard]] std::vector<PanelNodeRuntimeConfig> ExpandPanelNodes(
+    std::span<const PanelConfig> panels);
 struct Config {
     LogConfig log;
     DnsConfig dns;
@@ -104,17 +136,19 @@ struct Config {
     uint32_t workers = 0;  // 加载时将 0 归一化为可用 CPU 核心数。
     common::QuicBlockMode block_quic = common::kDefaultBlockQuic;
     std::filesystem::path config_dir;
+    std::vector<std::string> includes;
 };
 
-// 文件与目录共用解析入口；侧车固定从主配置所在目录读取。
+// 单一主配置文件入口；额外片段仅通过主配置的显式 "includes" 数组加载。
 [[nodiscard]] std::optional<Config> LoadConfig(const std::filesystem::path& path);
 [[nodiscard]] std::optional<Config> ParseConfig(const object& source);
 // The composition root supplies the same registration lookup used at startup.
 using ListenerLookup = std::optional<transport::ListenerCapabilities>(std::string_view) noexcept;
-[[nodiscard]] bool ValidateConfig(const Config& config, ListenerLookup& lookup);
-// Cold-path preparation: loads and validates configured panel TLS PEM files
-// from disk after pure Sans-I/O JSON parsing and semantic validation succeed.
-void PreparePanelTlsMaterials(Config& config);
+// Global settings, panel identities and outbound references. Listener claims
+// are checked once against the complete startup set, including --test.
+[[nodiscard]] bool ValidateGlobalConfig(const Config& config);
+// Loads static and panel PEM material only after Sans-I/O validation.
+void PrepareTlsMaterials(Config& config);
 [[nodiscard]] std::vector<std::string> GetUsedGeoIPTags(const RoutingConfig& routing);
 [[nodiscard]] std::vector<std::string> GetUsedGeoSiteTags(const RoutingConfig& routing);
 
@@ -234,9 +268,9 @@ struct RealityServerInput {
 // ---------------------------------------------------------------------------
 
 // A string or an array of strings joined with '\n'; null leaves the scheme
-// unset (""). A non-empty scheme must parse and fit one UpdatePaddingScheme
-// frame.
-[[nodiscard]] tl::expected<std::string, std::string> ParseAnyTlsPaddingScheme(
+// unset. Non-empty schemes are parsed once and fit one UpdatePaddingScheme frame.
+[[nodiscard]] tl::expected<std::shared_ptr<const proxy::AnyTlsPaddingScheme>, std::string>
+ParseAnyTlsPaddingScheme(
     const infra::value& value, std::string_view field);
 
 // ---------------------------------------------------------------------------

@@ -1,10 +1,10 @@
 #include "ss_salt_pool.hpp"
 #include "../coordinator_services.hpp"
-#include "app/group_coordinator.hpp"
 
 #include <algorithm>
 #include <array>
 #include <new>
+#include <utility>
 
 namespace proxy {
 
@@ -27,14 +27,13 @@ Ss2022SaltAdmission Ss2022SaltPool::Admit(
     }
 }
 
-net::awaitable<Ss2022SaltAdmission> AdmitSs2022RequestSalt(
-    app::GroupCoordinator& coordinator, const KeyBytes& salt) {
-    // Copy the small key, not a borrowed worker-side buffer, into owner work.
+net::awaitable<Ss2022SaltAdmission> AdmitSs2022RequestSalt(KeyBytes salt) {
+    if (salt.size > salt.bytes.size()) co_return Ss2022SaltAdmission::Limited;
     try {
-        co_return co_await coordinator.PostCall([&coordinator, salt] {
-            return coordinator.Protocols().salts.Admit(
-                salt.span(), Ss2022SaltPool::Clock::now());
-        });
+        co_return co_await ReplayWorkerShard::Admit(std::move(salt),
+            [](ReplayWorkerShard::Histories& histories, const KeyBytes& key) {
+                return histories.salts.Admit(key.span(), Ss2022SaltPool::Clock::now());
+            });
     } catch (const app::WorkerMailboxFull&) {
         co_return Ss2022SaltAdmission::Limited;
     } catch (const std::bad_alloc&) {

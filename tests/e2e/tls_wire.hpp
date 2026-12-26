@@ -15,7 +15,7 @@
 namespace cnode::e2e::tls {
 inline Json Inbound(uint16_t port, Json stream = Json::object()) {
     return {{"tag", "in"}, {"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", port},
-            {"outboundTag", "direct"}, {"settings", {{"clients", {{{"id", UserId}}}}}},
+            {"outbound", "direct"}, {"settings", {{"clients", {{{"id", UserId}}}}}},
             {"sniffing", {{"enabled", false}}}, {"streamSettings", std::move(stream)}};
 }
 inline Json AnyInbound(uint16_t port) {
@@ -26,19 +26,19 @@ inline Json AnyInbound(uint16_t port) {
 }
 inline void Config(const std::filesystem::path& root, Json inbounds, Json outbounds,
                    Json config = Json::object()) {
-    config["workers"] = 1;
+    if (!config.contains("workers")) config["workers"] = 1;
     if (!config.contains("timeouts"))
         config["timeouts"] = {{"handshake", 5}, {"connIdle", 40}, {"write", 30},
                               {"uplinkOnly", 2}, {"downlinkOnly", 2}};
     config["log"]["logDir"] = root.string();
+    config["inbounds"] = std::move(inbounds);
+    config["outbounds"] = std::move(outbounds);
     WriteJson(root, "config.json", config);
-    WriteJson(root, "inbounds.json", inbounds);
-    WriteJson(root, "outbounds.json", outbounds);
-    WriteJson(root, "routing.json", {{"rules", Json::array()}});
 }
 inline Json Direct() { return {{"tag", "direct"}, {"protocol", "freedom"}}; }
 inline std::unique_ptr<Child> Start(const std::filesystem::path& root) {
-    auto child = std::make_unique<Child>(std::vector<std::string>{Binary().string(), "--config-dir", root.string()}, root / "child.log");
+    auto child = std::make_unique<Child>(
+        std::vector<std::string>{Binary().string(), "-c", (root / "config.json").string()}, root / "child.log");
     child->WaitForServerStart();
     Require(child->Running(), "cnode exited at startup");
     return child;

@@ -22,7 +22,7 @@ TEST_P(AnyTlsInboundPadding, SharedPreparedPolicyDistributesOriginalBytesOnlyOnD
             socket.Write(Banner);
         }
     });
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
     TlsContext tls(false);
     for (unsigned connection = 0; connection < 4; ++connection) {
@@ -104,7 +104,7 @@ TEST_P(AnyTlsOutboundPadding, SparseStopAndInvalidUpdatesKeepOnePhysicalSessionU
         }
         EXPECT_EQ(barriers.load(), 3U);
     });
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
     for (unsigned sid = 1; sid <= 3; ++sid) {
         Roundtrip(port);

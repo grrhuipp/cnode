@@ -100,17 +100,8 @@ class Fixture {
 public:
     explicit Fixture(std::string_view network = "http", uint32_t initial_window = kStreamWindow,
                      ::transport::XHttpMode mode = ::transport::XHttpMode::StreamOne)
-        : acceptor(io, {net::ip::address_v4::loopback(), 0}), peer(io), sink(std::make_shared<HoldingSink>()) {
-        settings.network_mode = transport::ParseNetworkMode(network);
-        settings.http.force_http2 = common::EqualsAsciiCI(network, "h2");
-        settings.http.path = "/fixture";
-        settings.http.method = "POST";
-        settings.http.initial_window_size = initial_window;
-        settings.grpc.service_name = "fixture";
-        settings.grpc.initial_window_size = initial_window;
-        settings.xhttp.path = "/fixture";
-        settings.xhttp.mode = mode;
-        settings = ::transport::NormalizeStreamSettings(settings);
+        : acceptor(io, {net::ip::address_v4::loopback(), 0}), peer(io), sink(std::make_shared<HoldingSink>()),
+          settings(Http2FixtureSettings(network, mode, initial_window)) {
         peer.connect(acceptor.local_endpoint());
         ::tcp::socket accepted(io);
         acceptor.accept(accepted);

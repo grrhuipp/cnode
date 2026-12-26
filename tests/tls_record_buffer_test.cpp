@@ -5,6 +5,7 @@
 #include "transport/tcp_stream.hpp"
 #include "transport/stream_settings.hpp"
 #include "transport/tls_stream.hpp"
+#include "transport/transport_security.hpp"
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/use_future.hpp>
@@ -109,7 +110,7 @@ public:
 
 struct Fixture {
     explicit Fixture(bool product_server = false, bool large_chain = false) {
-        ::transport::TlsStream::InitializeIo();
+        ::transport::InitializeTlsIo();
         const auto dir = std::filesystem::path(CNODE_TEST_SOURCE_DIR) / "tests/fixtures/anytls-pool";
         ::transport::TlsConfig server_config;
         server_config.cert_file = (dir / "cert.pem").string();
@@ -436,7 +437,6 @@ INSTANTIATE_TEST_SUITE_P(WriteStates, TlsWriteReset, testing::Bool(),
     });
 
 TEST(TlsRecordBuffer, PeerResetCannotBecomeSuccessfulCloseNotify) {
-    transport::TlsStream::InitializeIo();
     Fixture fixture;
     JoinPending join{fixture};
     fixture.peer->socket.set_option(net::socket_base::linger(true, 0));
@@ -458,7 +458,6 @@ namespace {
 class TlsReadShutdown : public testing::TestWithParam<std::string> {};
 
 TEST_P(TlsReadShutdown, PendingReadEndsWithoutClosingWriteDirection) {
-    transport::TlsStream::InitializeIo();
     Fixture fixture;
     const bool multi_buffer = GetParam().starts_with("multi");
     if (GetParam().ends_with("partial")) {
@@ -503,7 +502,6 @@ INSTANTIATE_TEST_SUITE_P(ReadModes, TlsReadShutdown,
     testing::Values("multi-idle", "span-idle", "multi-partial", "span-partial"));
 
 TEST(TlsRecordBuffer, TryReadMultiBufferDrainsSslPendingPlaintextSynchronously) {
-    transport::TlsStream::InitializeIo();
     Fixture fixture;
     const auto idle_buffers = ::common::test_buffers_live;
     const std::string expected = [] {
@@ -562,7 +560,7 @@ TEST(TlsRecordBuffer, KtlsOffloadHandlesTls13AndTls12AndFallbackCleanly) {
 }
 
 TEST(TlsRecordBuffer, AllowRawReadDefersKtlsUntilDisableRawRead) {
-    transport::TlsStream::InitializeIo();
+    transport::InitializeTlsIo();
     const auto dir = std::filesystem::path(CNODE_TEST_SOURCE_DIR) / "tests/fixtures/anytls-pool";
     transport::TlsConfig server_config;
     server_config.cert_file = (dir / "cert.pem").string();

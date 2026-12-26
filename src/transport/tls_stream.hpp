@@ -3,6 +3,7 @@
 #include "transport/async_stream.hpp"
 #include "transport/async_write_gate.hpp"
 #include "transport/link.hpp"
+#include "transport/transport_security.hpp"
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
 #include <cstdint>
@@ -28,31 +29,12 @@ class AutoSignContextRenewal;
 class TcpStream;
 enum class TlsServerTransport;
 
-// Main-control-loop host for auto-signed TLS certificate renewal.
-// Runs CLOCK_REALTIME timerfd waits directly on the supplied io_context
-// without spawning a private background thread.
-class AutoSignRenewalHost {
-public:
-    explicit AutoSignRenewalHost(net::io_context& io_context);
-    ~AutoSignRenewalHost() noexcept;
-    AutoSignRenewalHost(const AutoSignRenewalHost&) = delete;
-    AutoSignRenewalHost& operator=(const AutoSignRenewalHost&) = delete;
-
-    void Start();
-    void RequestStop() noexcept;
-    net::awaitable<void> AsyncJoin();
-
-    struct State;
-private:
-    std::shared_ptr<State> state_;
-};
 // ============================================================================
-// OpenSSL 上下文管理（RAII）
+// OpenSSL 上下文管理（RAII，仅 transport 模块内部可见）
 // ============================================================================
 class SslContext {
 public:
-    // Load the configured PEM pair, or generate and renew a self-signed
-    // certificate when neither path is configured.
+    // Load the configured PEM pair. Generation and renewal require explicit self_signed.
     static std::unique_ptr<SslContext> CreateServer(const TlsConfig& config);
 
     // QUIC uses the same certificate policy, with TLS 1.3 and mandatory ALPN.
@@ -62,12 +44,12 @@ public:
     // 创建 REALITY 服务端上下文
     static std::unique_ptr<SslContext> CreateServerReality(
         const RealityConfig& reality,
-        const TlsConfig& tls_config);
+        std::span<const std::string> alpn = {});
 
     // 创建 REALITY 客户端上下文
     static std::unique_ptr<SslContext> CreateClientReality(
         const RealityConfig& reality,
-        const TlsConfig& tls_config);
+        std::span<const std::string> alpn = {});
 
     // 创建客户端上下文
     static std::unique_ptr<SslContext> CreateClient(const TlsConfig& config);
@@ -311,4 +293,3 @@ net::awaitable<std::unique_ptr<TlsStream>> WrapRealityClient(
     bool allow_raw_read = false);
 
 }  // namespace transport
-

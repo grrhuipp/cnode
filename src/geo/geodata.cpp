@@ -560,7 +560,13 @@ void AddGeoSiteDomain(std::span<const uint8_t> message, const std::filesystem::p
     }
     switch (type) {
         case 0: set.AddKeyword(value); break;
-        case 1: break;  // Regex：不加载，见 GeoDatabase 契约。
+        case 1:
+            try {
+                set.AddRegex(std::string(value));
+            } catch (const std::invalid_argument& error) {
+                ThrowCorrupt(path, std::format("unsupported geosite regex '{}': {}", value, error.what()));
+            }
+            break;
         case 2: set.AddSuffix(value); break;
         case 3: set.AddFull(value); break;
     }

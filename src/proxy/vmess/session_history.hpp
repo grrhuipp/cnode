@@ -10,7 +10,7 @@
 
 namespace proxy {
 
-// Coordinator-owned, Sans-I/O AEAD request tuple history. A full table rejects
+// Worker-owned, Sans-I/O AEAD request tuple history. A full table rejects
 // new tuples rather than forgetting requests still inside the replay window.
 class VmessSessionHistory {
 public:

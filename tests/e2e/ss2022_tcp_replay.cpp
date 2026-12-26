@@ -97,10 +97,10 @@ TEST_P(Ss2022TcpReplay, RejectsCapturedRequestAndAcceptsFreshSaltWithoutBanningC
     inbound["proxyProtocol"] = "on";
     inbound["settings"] = {{"method", cipher.method}, {"clients", std::move(users)}};
     const auto identity_key = Key(cipher.key_size, 193);
-    if (cipher.identity) inbound["settings"]["password"] = identity_key;
+    if (cipher.identity) inbound["settings"]["serverKey"] = identity_key;
     Configure(server_dir, inbound, Direct(), workers);
     auto config = Json::parse(ReadFile(server_dir / "config.json"));
-    config["log"]["loglevel"] = "debug";
+    config["log"]["logLevel"] = "debug";
     config["limits"]["ipBan"] = {
         {"enabled", true}, {"failureLimit", 1}, {"windowSeconds", 60}, {"banSeconds", 180}};
     WriteJson(server_dir, "config.json", config);

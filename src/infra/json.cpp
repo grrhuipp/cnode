@@ -20,26 +20,7 @@ void array_deleter::operator()(array* ptr) const noexcept {
     delete ptr;
 }
 
-namespace {
-
-void NormalizeKey(std::string& key, KeyComparison comparison) noexcept {
-    if (comparison != KeyComparison::AsciiCaseInsensitive) return;
-    common::LowerAsciiInPlace(key);
-}
-
-}  // namespace
-
-bool object::key_compare::operator()(std::string_view lhs,
-                                     std::string_view rhs) const noexcept {
-    if (comparison == KeyComparison::CaseSensitive) return lhs < rhs;
-    return std::ranges::lexicographical_compare(
-        lhs, rhs, {},
-        [](char ch) { return common::ToLowerAscii(static_cast<unsigned char>(ch)); },
-        [](char ch) { return common::ToLowerAscii(static_cast<unsigned char>(ch)); });
-}
-
 object::object() = default;
-object::object(KeyComparison comparison) : values_(key_compare{comparison}) {}
 
 object::object(std::initializer_list<std::pair<std::string, value>> init) {
     for (auto& [key, val] : init) {
@@ -95,12 +76,10 @@ const value& object::at(std::string_view key) const {
 }
 
 value& object::operator[](std::string key) {
-    NormalizeKey(key, values_.key_comp().comparison);
     return values_[std::move(key)];
 }
 
 std::pair<object::iterator, bool> object::insert_or_assign(std::string key, value item) {
-    NormalizeKey(key, values_.key_comp().comparison);
     return values_.insert_or_assign(std::move(key), std::move(item));
 }
 
@@ -242,8 +221,7 @@ constexpr size_t kMaxNestingDepth = 128;
 
 class Parser {
 public:
-    Parser(std::string_view text, KeyComparison comparison)
-        : text_(text), comparison_(comparison) {}
+    explicit Parser(std::string_view text) : text_(text) {}
 
     value Parse() {
         SkipWs();
@@ -316,7 +294,7 @@ private:
     }
 
     object ParseObject() {
-        object obj(comparison_);
+        object obj;
         Expect('{');
         EnterNesting();
         SkipWs();
@@ -507,7 +485,6 @@ private:
     }
 
     std::string_view text_;
-    KeyComparison comparison_;
     size_t pos_ = 0;
     size_t depth_ = 0;
 };
@@ -593,8 +570,8 @@ void append_json_string(std::string& out, std::string_view s) {
     SerializeString(s, out);
 }
 
-value parse(std::string_view text, KeyComparison comparison) {
-    return Parser(text, comparison).Parse();
+value parse(std::string_view text) {
+    return Parser(text).Parse();
 }
 
 std::string serialize(const value& v) {

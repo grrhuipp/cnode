@@ -18,26 +18,21 @@ TEST_P(InitialPayload, PreservesAuthenticationTargetServerFirstGreetingAndByteOr
     auto backend = Socket::Listen();
     auto reservation = Socket::ReserveTcp();
     const auto port = reservation.Port();
-    Json outbound = {{"protocol", protocol}, {"settings", Json::object()}};
-    if (protocol == "vless") outbound["settings"]["vnext"] = Json::array({
-        {{"address", "127.0.0.1"}, {"port", backend.Port()},
-         {"users", Json::array({{{"id", UserA}, {"encryption", "none"}}})}}
-    });
-    if (protocol == "trojan") outbound["settings"] = {{"servers", Json::array({{{"address", "127.0.0.1"},
-        {"port", backend.Port()}, {"password", Password}}})}};
+    Json outbound = {{"protocol", mixed ? "TrOjAn" : protocol}, {"settings", Json::object()}};
+    if (protocol == "vless") outbound["settings"] = {{"address", "127.0.0.1"}, {"port", backend.Port()},
+        {"id", UserA}, {"encryption", "none"}};
+    if (protocol == "trojan") outbound["settings"] = {{"address", "127.0.0.1"}, {"port", backend.Port()},
+        {"password", Password}};
     if (protocol == "anytls") outbound["settings"] = {{"address", "127.0.0.1"}, {"port", backend.Port()},
         {"password", Password}, {"idleSessionCheckInterval", 1}, {"idleSessionTimeout", 1}, {"minIdleSession", 0}};
     if (protocol == "anytls" || protocol == "trojan") outbound["streamSettings"] = TlsSettings(false);
-    auto inbound = Inbound(port, "vless", UserA);
+    if (mixed) outbound["streamSettings"]["security"] = "TlS";
+    auto inbound = Inbound(port, mixed ? "VlEsS" : "vless", UserA);
     inbound["sniffing"] = {{"enabled", false}};
     Configure(directory.Path(), inbound, outbound);
     auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
     config["timeouts"]["downlinkOnly"] = 3;
     WriteJson(directory.Path(), "config.json", config);
-    if (mixed) {
-        for (const auto name : {"config.json", "inbounds.json", "outbounds.json", "routing.json"})
-            WriteJson(directory.Path(), name, MixedKeys(Json::parse(ReadFile(directory.Path() / name))));
-    }
     TlsContext tls(true);
     std::string received;
     std::atomic<bool> application_finished = false;

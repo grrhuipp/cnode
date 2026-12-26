@@ -32,12 +32,6 @@
 #include <variant>
 #include <vector>
 
-namespace app {
-
-class GroupCoordinator;
-
-}  // namespace app
-
 namespace proxy {
 
 // Per-inbound Worker-local hot-user cache. Owned by VmessInboundHandler so
@@ -75,11 +69,11 @@ FindByAuthIDForTag(const app::UserStore::WorkerViews& users,
                    int64_t* out_timestamp = nullptr,
                    VmessHotUserCache* hot_cache = nullptr);
 
-// Records AEAD request body key/IV for replay protection.
+// Derives the replay key from UUID, body key and IV before returning the
+// awaitable. The caller need not keep the credential or key buffers alive.
 // Returns false for replay or full tracking capacity; unexpired tuples are never
 // evicted to accept a new one.
 [[nodiscard]] net::awaitable<bool> RegisterSessionIfNew(
-    app::GroupCoordinator& coordinator,
     const app::UserStore::VmessCredential& user,
     const std::array<uint8_t, 16>& body_key,
     const std::array<uint8_t, 16>& body_iv);

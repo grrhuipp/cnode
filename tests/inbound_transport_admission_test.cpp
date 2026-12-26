@@ -145,7 +145,7 @@ net::awaitable<Reason> ReserveClientIp(app::ConnectionLimiter& limiter, std::str
 
 transport::StreamSettings Network(transport::NetworkMode mode) {
     transport::StreamSettings settings;
-    settings.network_mode = mode;
+    settings.SetNetworkMode(mode);
     return transport::NormalizeStreamSettings(settings);
 }
 

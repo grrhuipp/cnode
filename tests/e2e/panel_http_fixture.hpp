@@ -1,5 +1,7 @@
 #pragma once
 
+#include "support.hpp"
+
 #include <asio/as_tuple.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
@@ -19,7 +21,6 @@
 #include <exception>
 #include <filesystem>
 #include <optional>
-#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -77,29 +78,28 @@ public:
         if (thread_.joinable()) thread_.join();
     }
 
-    bool WriteConfig(const std::filesystem::path& root) const {
-        std::filesystem::create_directories(root);
-        std::ofstream config(root / "config.json", std::ios::binary);
-        config << R"({"workers":)" << (CollisionMode() ? 2 : 1)
-               << R"(,"log":{"logDir":")"
-               << (root / "logs").generic_string()
-               << R"("},"dns":{"servers":["127.77.0.1:)" << dns_.local_endpoint().port()
-               << R"("],"timeout":2,"cacheSize":32,"minTTL":1,"maxTTL":60},"panels":[{"name":"replay-panel","type":"V2board","apiHost":"http://panel-replay.test:)"
-               << panel_port_
-               << R"(","key":"local-test-key","nodeIDs":)"
-               << (mode_ == Mode::StaticCollision ? "[2]" :
-                   mode_ == Mode::Lifecycle || CollisionMode() ? "[1,2]" : "[1]")
-               << R"(,"nodeType":"vmess","listenIP":")" << listen_address_ << R"(","requestTimeout":)"
-               << (mode_ == Mode::Timeout ? 1 : mode_ == Mode::Heartbeat ? 120 : 30) << "}]}";
-        if (!config) return false;
+    void WriteConfig(const std::filesystem::path& root) const {
+        using cnode::e2e::Json;
+        Json ids = Json::array();
+        if (mode_ != Mode::StaticCollision) ids.push_back(1);
+        if (mode_ == Mode::Lifecycle || CollisionMode()) ids.push_back(2);
+        const int timeout = mode_ == Mode::Timeout ? 1 : mode_ == Mode::Heartbeat ? 120 : 30;
+        Json config = {
+            {"workers", CollisionMode() ? 2 : 1},
+            {"log", {{"logDir", (root / "logs").string()}}},
+            {"dns", {{"servers", {"127.77.0.1:" + std::to_string(dns_.local_endpoint().port())}},
+                {"timeout", 2}, {"cacheSize", 32}, {"minTtl", 1}, {"maxTtl", 60}}},
+            {"panels", Json::array({{{"name", "replay-panel"}, {"type", "V2board"},
+                {"apiHost", "http://panel-replay.test:" + std::to_string(panel_port_)}, {"key", "local-test-key"},
+                {"listenIp", listen_address_}, {"requestTimeout", timeout},
+                {"nodes", Json::array({{{"nodeType", "vmess"}, {"nodeIds", std::move(ids)}}})}}})}};
         if (mode_ == Mode::StaticCollision) {
-            std::ofstream inbounds(root / "inbounds.json", std::ios::binary);
-            inbounds << R"([{"tag":"static-owner","protocol":"vmess","listen":"0.0.0.0","port":)"
-                     << node_port_
-                     << R"(,"settings":{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]},"streamSettings":{"network":"tcp","security":"none"}}])";
-            return static_cast<bool>(inbounds);
+            config["inbounds"] = Json::array({{{"tag", "static-owner"}, {"protocol", "vmess"},
+                {"listen", "0.0.0.0"}, {"port", node_port_},
+                {"settings", {{"clients", Json::array({{{"id", cnode::e2e::UserId}}})}}},
+                {"streamSettings", {{"network", "tcp"}, {"security", "none"}}}}});
         }
-        return true;
+        cnode::e2e::WriteJson(root, "config.json", config);
     }
 
     bool WaitForPost() {

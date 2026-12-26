@@ -95,7 +95,7 @@ TEST_P(DnsEndpoints, NormalizesEndpointFallsBackAndSharesCacheAcrossWorkers) {
     const auto port = reservation.Port();
     Configure(directory.Path(), Inbound(port), Direct(), 2);
     auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
-    config["dns"] = {{"servers", servers}, {"timeout", 1}, {"minTTL", 1}, {"maxTTL", 30}};
+    config["dns"] = {{"servers", servers}, {"timeout", 1}, {"minTtl", 1}, {"maxTtl", 30}};
     WriteJson(directory.Path(), "config.json", config);
     PeerThread peer([&] {
         for (int i = 0; i < 2; ++i) {
@@ -139,7 +139,7 @@ TEST_P(DnsAnswerTtl, RequeriesZeroTtlBeforeDialingTheNextDestination) {
     Configure(directory.Path(), Inbound(port), Direct(), 2);
     auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
     config["dns"] = {{"servers", {"127.0.0.1:" + std::to_string(resolver.Port())}},
-        {"timeout", 1}, {"minTTL", 60}, {"maxTTL", 3600}};
+        {"timeout", 1}, {"minTtl", 60}, {"maxTtl", 3600}};
     WriteJson(directory.Path(), "config.json", config);
     PeerThread peer([&] {
         for (size_t i = 0; i < 2; ++i) {
@@ -205,7 +205,7 @@ TEST_P(AbsoluteDomainInbound, SegmentedRaw254ByteNameAuthenticatesResolvesAndFor
     Configure(directory.Path(), inbound, Direct());
     auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
     config["dns"] = {{"servers", {"127.0.0.1:" + std::to_string(resolver.Port())}},
-        {"timeout", 1}, {"minTTL", 1}, {"maxTTL", 30}};
+        {"timeout", 1}, {"minTtl", 1}, {"maxTtl", 30}};
     WriteJson(directory.Path(), "config.json", config);
     PeerThread peer([&] {
         for (size_t i = 0; i < names.size(); ++i) {

@@ -160,21 +160,25 @@ constexpr uint64_t kBytesPerSecondPerMbps = 125000;
 std::optional<std::shared_ptr<const app::PreparedInboundSettings>>
 PrepareSettings(transport::HysteriaVersion version, const infra::InboundProtocolSettings& config,
                 transport::StreamSettings& stream_settings) {
+    const infra::HysteriaInboundSpec empty_spec{};
+    const auto* spec = std::get_if<infra::HysteriaInboundSpec>(&config);
+    if (!spec && !std::holds_alternative<std::monostate>(config)) {
+        return std::nullopt;
+    }
+    const auto& effective = spec ? *spec : empty_spec;
     transport::PrepareHysteriaServerSecurity(version, stream_settings);
     return std::make_shared<const app::PreparedInboundSettings>(
         transport::HysteriaSettings{
             .version = version,
-            .upload_bytes_per_second = MbpsToBytesPerSecond(config.hysteria_up_mbps),
-            .download_bytes_per_second = MbpsToBytesPerSecond(config.hysteria_down_mbps),
+            .upload_bytes_per_second = MbpsToBytesPerSecond(effective.up_mbps),
+            .download_bytes_per_second = MbpsToBytesPerSecond(effective.down_mbps),
         });
 }
 
 std::unique_ptr<::proxy::Inbound> CreateInbound(
     const app::AdmissionEnvironment& environment,
     const app::BuildRequest& request) {
-    const auto* settings = request.settings
-        ? std::get_if<transport::HysteriaSettings>(request.settings.get())
-        : nullptr;
+    const auto* settings = std::get_if<transport::HysteriaSettings>(request.settings.get());
     if (!settings) return nullptr;
     return std::make_unique<HysteriaInbound>(environment, settings->version);
 }

@@ -166,7 +166,7 @@ TEST(QuicSendBackpressure, FullSocketQueueKeepsEveryConnection) {
     const auto port = reservation.Port();
     Configure(root.Path(), HysteriaInbound(port),
         {{"protocol", "freedom"}, {"settings", Json::object()}});
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
 
     // Enough connections that their congestion windows, ACKs and PTO probes

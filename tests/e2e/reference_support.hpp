@@ -107,7 +107,7 @@ inline Json XrayOutbound(uint16_t port, const Json& user) {
 inline void DebugConfig(const std::filesystem::path& root) {
     auto config = Json::parse(ReadFile(root / "config.json"));
     config["timeouts"]["handshake"] = 2;
-    config["log"]["loglevel"] = "debug";
+    config["log"]["logLevel"] = "debug";
     WriteJson(root, "config.json", config);
 }
 inline std::string Logs(const std::filesystem::path& root) {

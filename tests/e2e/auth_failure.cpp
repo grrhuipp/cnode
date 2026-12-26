@@ -26,12 +26,6 @@ void ExpectForwarded(uint16_t port, uint16_t target, std::string_view source = {
     EXPECT_EQ(socket.ReadExact(2 + kResponse.size()), std::string(2, '\0') + std::string(kResponse));
 }
 
-void UseTwoWorkers(const std::filesystem::path& root) {
-    auto config = Json::parse(ReadFile(root / "config.json"));
-    config["workers"] = 2;
-    WriteJson(root, "config.json", config);
-}
-
 class IPBan : public testing::TestWithParam<bool> {};
 TEST_P(IPBan, OptionalBanUsesTrustedSourceAndDoesNotCrossInboundTags) {
     TempDir root;
@@ -45,14 +39,13 @@ TEST_P(IPBan, OptionalBanUsesTrustedSourceAndDoesNotCrossInboundTags) {
     first_inbound["tag"] = "first";
     auto second_inbound = tls::Inbound(second_port);
     second_inbound["tag"] = "second";
-    Json config{{"log", {{"loglevel", "info"}}}};
+    Json config{{"workers", 2}, {"log", {{"logLevel", "info"}}}};
     if (GetParam()) {
         config["limits"]["ipBan"] = {{"enabled", true}, {"failureLimit", 2},
             {"windowSeconds", 60}, {"banSeconds", 180}};
     }
     tls::Config(root.Path(), Json::array({first_inbound, second_inbound}),
-                Json::array({tls::Direct()}), config);
-    UseTwoWorkers(root.Path());
+                Json::array({tls::Direct()}), std::move(config));
     auto child = tls::Start(root.Path());
     for (unsigned i = 0; i < 2; ++i) {
         auto socket = Socket::Connect(first_port);
@@ -90,8 +83,7 @@ TEST(CredentialFailureLimit, CrossIPThresholdReturns429WithoutBlockingOtherCrede
     auto second_inbound = quic::HysteriaInbound(second_port);
     second_inbound["tag"] = "second";
     tls::Config(root.Path(), Json::array({first_inbound, second_inbound}),
-                Json::array({tls::Direct()}), {{"log", {{"loglevel", "info"}}}});
-    UseTwoWorkers(root.Path());
+                Json::array({tls::Direct()}), {{"workers", 2}, {"log", {{"logLevel", "info"}}}});
     first.Close(); second.Close();
     auto child = tls::Start(root.Path());
     for (unsigned i = 0; i < 10; ++i) {

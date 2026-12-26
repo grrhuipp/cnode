@@ -358,12 +358,11 @@ TEST(XhttpSessionLifecycle, CrossWorkerUploadReachesDownlinkSession) {
 
     const auto settings_for = [](::transport::XHttpMode mode) {
         ::transport::StreamSettings settings;
-        settings.network_mode = ::transport::NetworkMode::XHttp;
-        settings.xhttp.path = "/fixture";
-        settings.xhttp.mode = mode;
-        settings = ::transport::NormalizeStreamSettings(settings);
-        settings.xhttp.session_namespace = "cross-worker-relay";
-        return settings;
+        auto& xhttp = settings.EnsureXHttp();
+        xhttp.path = "/fixture";
+        xhttp.mode = mode;
+        xhttp.session_namespace = "cross-worker-relay";
+        return ::transport::NormalizeStreamSettings(settings);
     };
     const auto packet_up = settings_for(::transport::XHttpMode::PacketUp);
     const auto stream_up = settings_for(::transport::XHttpMode::StreamUp);

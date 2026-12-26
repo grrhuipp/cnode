@@ -103,7 +103,7 @@ TEST_P(BindConfigStrategy, AcceptsSupportedCandidateStrategy) {
     EXPECT_EQ(::infra::ParseOutboundBindConfig(parsed, &strategy).GetMode(), Mode::Ordered);
 }
 INSTANTIATE_TEST_SUITE_P(Strategies, BindConfigStrategy,
-    testing::Values(R"("random")", R"("ip_hash")", R"("user_hash")"));
+    testing::Values(R"("random")", R"("IP_HASH")", R"("user_hash")"));
 
 struct InvalidConfigCase { const char* value; const char* strategy; };
 class InvalidBindConfig : public testing::TestWithParam<InvalidConfigCase> {};
@@ -154,6 +154,11 @@ TEST(OutboundBind, AutomaticBindingAvoidsInappropriateSourceScope) {
     EXPECT_FALSE(bind->BindAddressFor(&public_inbound, make_address("127.0.0.1")));
     const ::tcp::endpoint link_local(make_address("fe80::1"), 443);
     EXPECT_FALSE(bind->BindAddressFor(&link_local, make_address("2001:db8:1::1")));
+}
+
+TEST(OutboundBind, EmptyConfigurationIsNotAnImplicitWildcard) {
+    EXPECT_THROW((void)infra::ParseOutboundBindConfig(infra::value("")), std::invalid_argument);
+    EXPECT_THROW((void)infra::ParseOutboundBindConfig(infra::value(nullptr)), std::invalid_argument);
 }
 
 TEST(OutboundBind, RejectsEmptyCandidateSet) {

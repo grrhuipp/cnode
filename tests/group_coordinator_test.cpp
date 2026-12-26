@@ -2,8 +2,6 @@
 
 #include "app/group_coordinator.hpp"
 #include "app/rate_limiter.hpp"
-#include "proxy/register_builtins.hpp"
-#include "proxy/vmess/body.hpp"
 
 #include <asio/co_spawn.hpp>
 #include <asio/executor_work_guard.hpp>
@@ -11,7 +9,6 @@
 #include <asio/steady_timer.hpp>
 #include <asio/use_future.hpp>
 
-#include <array>
 #include <future>
 #include <stdexcept>
 #include <thread>
@@ -55,52 +52,13 @@ TEST(GroupCoordinator, FinalizeDrainsLateReturnsBeforeReleasingServices) {
     EXPECT_EQ(completed, 1u);
 }
 
-TEST(GroupCoordinator, ControlOnlyOwnerRejectsUnpreparedProtocolAdmission) {
+TEST(GroupCoordinator, AdmissionWithoutProtocolServicesRejectsProtocolAccess) {
     net::io_context io;
     app::GroupCoordinator coordinator(io);
-    app::UserStore::VmessCredential user{};
-    std::array<uint8_t, 16> key{}, iv{};
-    auto run = [&]() -> net::awaitable<void> {
-        try {
-            (void)co_await proxy::RegisterSessionIfNew(coordinator, user, key, iv);
-            ADD_FAILURE() << "unconfigured owner created a replay history on demand";
-        } catch (const std::logic_error&) {
-        }
-        coordinator.CloseAdmission();
-        co_await coordinator.AsyncJoin();
-        co_await coordinator.Finalize();
-    };
-    auto done = net::co_spawn(io, run(), net::use_future);
-    io.run();
-    done.get();
+    EXPECT_THROW((void)coordinator.Protocols(), std::logic_error);
 }
 
-TEST(GroupCoordinator, VmessReplayStateIsPerOwnerEvenOnOneExecutor) {
-    net::io_context io;
-    app::GroupCoordinator first(io, {.protocols = proxy::PrepareCoordinatorServices()});
-    app::GroupCoordinator second(io, {.protocols = proxy::PrepareCoordinatorServices()});
-    app::UserStore::VmessCredential user{};
-    std::array<uint8_t, 16> key{}, iv{};
-    auto run = [&]() -> net::awaitable<void> {
-        EXPECT_TRUE(co_await proxy::RegisterSessionIfNew(first, user, key, iv));
-        EXPECT_FALSE(co_await proxy::RegisterSessionIfNew(first, user, key, iv));
-        EXPECT_TRUE(co_await proxy::RegisterSessionIfNew(second, user, key, iv));
-        first.CloseAdmission();
-        co_await first.AsyncJoin();
-        co_await first.Finalize();
-        EXPECT_FALSE(co_await proxy::RegisterSessionIfNew(second, user, key, iv));
-        ++iv.back();
-        EXPECT_TRUE(co_await proxy::RegisterSessionIfNew(second, user, key, iv));
-        second.CloseAdmission();
-        co_await second.AsyncJoin();
-        co_await second.Finalize();
-    };
-    auto done = net::co_spawn(io, run(), net::use_future);
-    io.run();
-    done.get();
-}
-
-TEST(GroupCoordinator, RoutesWorkerCallsAndReservedOperationsToControlExecutor) {
+TEST(GroupCoordinator, RoutesWorkerCallsAndReservedOperationsToAdmissionExecutor) {
     net::io_context control, first, second;
     auto control_work = net::make_work_guard(control);
     auto first_work = net::make_work_guard(first);

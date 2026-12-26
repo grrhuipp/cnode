@@ -25,7 +25,7 @@
 #include "controller/controller.hpp"
 #include "proxy/register_builtins.hpp"
 #include "transport/timeout_scheduler.hpp"
-#include "transport/tls_stream.hpp"
+#include "transport/transport_security.hpp"
 #include <asio/co_spawn.hpp>
 #include <asio/executor_work_guard.hpp>
 #include <asio/post.hpp>
@@ -116,45 +116,25 @@ enum class CommandLineAction {
     Error,
 };
 
-enum class ConfigPathMode {
-    Auto,
-    File,
-    Directory,
-};
-
 struct CommandLineOptions {
     std::string config_path = std::string(common::kDefaultConfigFile);
-    ConfigPathMode config_mode = ConfigPathMode::Auto;
     bool test_mode = false;
+    bool check_only = false;
     CommandLineAction action = CommandLineAction::None;
     std::string error;
 };
 
-bool SetError(CommandLineOptions& options, std::string error) {
+void SetError(CommandLineOptions& options, std::string error) {
     options.action = CommandLineAction::Error;
     options.error = std::move(error);
-    return false;
-}
-
-bool ReadValue(
-    CommandLineOptions& options,
-    std::string_view option,
-    int argc,
-    char* argv[],
-    int& index) {
-    if (index + 1 >= argc) {
-        return SetError(options, std::format("Option {} requires a value", option));
-    }
-
-    options.config_path = argv[++index];
-    return true;
 }
 
 [[nodiscard]] CommandLineOptions ParseCommandLine(int argc, char* argv[]) {
     CommandLineOptions options;
+    bool config_given = false;
 
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
+        const std::string_view arg = argv[i];
         if (arg == "-h" || arg == "--help") {
             if (options.action == CommandLineAction::None) {
                 options.action = CommandLineAction::Help;
@@ -171,19 +151,21 @@ bool ReadValue(
             options.test_mode = true;
             continue;
         }
+        if (arg == "--check") {
+            options.check_only = true;
+            continue;
+        }
         if (arg == "-c" || arg == "--config") {
-            if (!ReadValue(options, arg, argc, argv, i)) break;
-            options.config_mode = ConfigPathMode::Auto;
-            continue;
-        }
-        if (arg == "--config-file") {
-            if (!ReadValue(options, arg, argc, argv, i)) break;
-            options.config_mode = ConfigPathMode::File;
-            continue;
-        }
-        if (arg == "-C" || arg == "--config-dir") {
-            if (!ReadValue(options, arg, argc, argv, i)) break;
-            options.config_mode = ConfigPathMode::Directory;
+            if (config_given) {
+                SetError(options, "--config may only be specified once");
+                break;
+            }
+            if (++i == argc || !*argv[i] || *argv[i] == '-') {
+                SetError(options, std::format("Option {} requires a value", arg));
+                break;
+            }
+            options.config_path = argv[i];
+            config_given = true;
             continue;
         }
         if (!arg.empty() && arg.front() == '-') {
@@ -199,51 +181,17 @@ bool ReadValue(
 
 void PrintUsage(std::ostream& out, std::string_view prog) {
     out << "Usage: " << prog << " [options]\n"
-        << "  -c, --config <path>       Config file or directory (default: "
+        << "  -c, --config <file>       Configuration file (default: "
         << common::kDefaultConfigFile << ")\n"
-        << "      --config-file <file>  Load one config file; sidecars use its directory\n"
-        << "  -C, --config-dir <dir>    Load config.json and sidecars from directory\n"
-        << "  -t, --test                Test mode with built-in user\n"
+        << "  -t, --test                Enable built-in test inbound ("
+        << common::kTestInboundTag << ")\n"
+        << "      --check               Validate startup configuration without listening\n"
         << "  -h, --help                Show help\n"
-        << "  -v, --version             Show version\n"
-        << "\n"
-        << "Directory mode reads: "
-        << common::kDefaultConfigFile << ", "
-        << common::kInboundFile << ", "
-        << common::kOutboundFile << ", "
-        << common::kRouteFile << "\n";
+        << "  -v, --version             Show version\n";
 }
 
 void PrintVersion(std::ostream& out) {
     out << BuildChannel() << ":" << BuildId() << "\n";
-}
-
-std::optional<infra::Config> LoadConfigFromCli(
-    const CommandLineOptions& cli,
-    bool& error_reported) {
-    const std::filesystem::path config_path(cli.config_path);
-
-    if (cli.config_mode == ConfigPathMode::Directory) {
-        std::error_code ec;
-        if (!std::filesystem::is_directory(config_path, ec)) {
-            infra::Log::WriteConsole(infra::LogLevel::ERROR, std::format(
-                "--config-dir expects an existing directory: {}", cli.config_path));
-            error_reported = true;
-            return std::nullopt;
-        }
-    }
-
-    if (cli.config_mode == ConfigPathMode::File) {
-        std::error_code ec;
-        if (std::filesystem::is_directory(config_path, ec)) {
-            infra::Log::WriteConsole(infra::LogLevel::ERROR, std::format(
-                "--config-file expects a file, got directory: {}", cli.config_path));
-            error_reported = true;
-            return std::nullopt;
-        }
-    }
-
-    return infra::LoadConfig(config_path);
 }
 
 struct WorkerPool {
@@ -258,6 +206,8 @@ struct WorkerPool {
 
 struct BootstrapEnvironment {
     std::unique_ptr<net::io_context> main_ctx;
+    std::unique_ptr<net::io_context> admission_ctx;
+    std::optional<net::executor_work_guard<net::io_context::executor_type>> admission_work;
     std::unique_ptr<transport::AutoSignRenewalHost> auto_sign_renewal;
     std::unique_ptr<app::DNSWorker> dns_worker;
     std::unique_ptr<geo::GeoDatabase> geo_database;
@@ -345,15 +295,11 @@ std::vector<PreparedOutboundConfig> PrepareStartupOutbounds(
 }
 
 WorkerRuntimeConfig MakeWorkerRuntimeConfig(
-    const infra::Config& config,
-    const infra::RoutingConfig& routing,
-    std::vector<PreparedOutboundConfig> outbounds,
-    geo::GeoDatabase* geo_database) {
+    const infra::Config& config, geo::GeoDatabase* geo_database) {
     WorkerRuntimeConfig runtime_config;
     runtime_config.timeouts = config.timeouts;
-    runtime_config.router = std::make_shared<const app::Router>(
-        routing, geo_database);
-    runtime_config.outbounds = std::move(outbounds);
+    runtime_config.router = std::make_shared<const app::Router>(config.routing, geo_database);
+    runtime_config.outbounds = PrepareStartupOutbounds(config.outbounds);
     runtime_config.workers = config.workers;
     runtime_config.block_quic = config.block_quic;
     runtime_config.pressure_threshold = ComputePressureThreshold(config);
@@ -365,30 +311,22 @@ void SetupPanels(net::io_context& main_ctx,
                  controller::Controller& controller,
                  const infra::Config& config,
                  app::DNSWorker& panel_dns_service) {
-    if (config.panels.empty()) {
-        return;
-    }
-
-    for (const auto& panel_config : config.panels) {
-        for (int node_id : panel_config.NodeIDs.Values()) {
-
-            infra::PanelConfig node_panel_config = panel_config;
-            node_panel_config.NodeIDs = infra::PanelNodeIds::Single(node_id);
-
-            auto panel = api::CreatePanelClient(main_ctx, {
-                .Name = panel_config.Name,
-                .Type = panel_config.Type,
-                .APIHost = panel_config.APIHost,
-                .Key = panel_config.Key,
-                .RequestTimeout = panel_config.RequestTimeout,
-                .NodeID = node_id,
-                .NodeType = panel_config.NodeType,
-            }, panel_dns_service);
-            controller.AddPanel(std::move(panel), node_panel_config);
-            const infra::PanelLogContext log_context{panel_config.Name, panel_config.APIHost,
-                node_id, panel_config.NodeType};
-            LOG_PANEL_INFO(log_context, "Panel node configured");
-        }
+    const auto expanded_nodes = infra::ExpandPanelNodes(config.panels);
+    for (const auto& node_config : expanded_nodes) {
+        auto panel = api::CreatePanelClient(main_ctx, {
+            .Name = node_config.panel_name,
+            .Type = node_config.panel_type,
+            .APIHost = node_config.api_host,
+            .Key = node_config.key,
+            .RequestTimeout = node_config.request_timeout,
+            .NodeID = node_config.node_id,
+            .NodeType = node_config.node_type,
+        }, panel_dns_service);
+        controller.AddPanel(std::move(panel), node_config);
+        const infra::PanelLogContext log_context{
+            node_config.panel_name, node_config.api_host,
+            node_config.node_id, node_config.node_type};
+        LOG_PANEL_INFO(log_context, "Panel node configured");
     }
 }
 
@@ -397,13 +335,14 @@ void SetupPanels(net::io_context& main_ctx,
     const infra::LimitsConfig& limits,
     ShardedStats& stats,
     app::DNSWorker& dns_worker,
-    net::io_context& control_io) {
+    net::io_context& admission_io) {
     WorkerPool pool;
     const uint32_t workers = std::max<uint32_t>(1, runtime_config.workers);
     pool.workers.reserve(workers);
     pool.io_contexts.reserve(workers);
     pool.work_guards.reserve(workers);
-    auto coordinator = std::make_shared<GroupCoordinator>(control_io, CoordinatorConfig{
+    auto coordinator = std::make_shared<GroupCoordinator>(admission_io, CoordinatorConfig{
+        .capacity = std::max<size_t>(4096, static_cast<size_t>(1024) * workers),
         .limits = {.max_connections = limits.max_connections,
                    .max_conn_per_ip = limits.max_connections_per_ip,
                    .ip_ban = limits.ip_ban},
@@ -430,26 +369,37 @@ void SetupPanels(net::io_context& main_ctx,
 }
 
 struct PreparedStartupInputs {
-    std::vector<PreparedOutboundConfig> outbounds;
-    std::vector<PreparedInbound> inbounds;
     std::unique_ptr<geo::GeoDatabase> geo_database;
+    WorkerRuntimeConfig worker_config;
+    std::vector<PreparedInbound> inbounds;
+    UserStore::PublishedSnapshot users;
     bool enable_test_mode = false;
 };
 
 [[nodiscard]] PreparedStartupInputs PrepareStartupInputs(
     infra::Config& config,
     bool test_mode) {
-    proxy::EnsureBuiltinProtocolsRegistered();
-    transport::TlsStream::InitializeIo();
-    infra::PreparePanelTlsMaterials(config);
+    if (!test_mode && config.panels.empty() && config.static_inbounds.empty()) {
+        throw std::invalid_argument(
+            "no panels or static inbounds configured (pass --test to enable built-in test inbound)");
+    }
+    transport::InitializeTlsIo();
+    infra::PrepareTlsMaterials(config);
 
     PreparedStartupInputs prepared;
-    prepared.enable_test_mode =
-        test_mode || (config.panels.empty() && config.static_inbounds.empty());
-    prepared.outbounds = PrepareStartupOutbounds(config.outbounds);
-    prepared.inbounds = PrepareStartupInbounds(
-        std::move(config.static_inbounds), prepared.enable_test_mode);
+    prepared.enable_test_mode = test_mode;
     prepared.geo_database = LoadGeoDatabase(config);
+    prepared.worker_config = MakeWorkerRuntimeConfig(config, prepared.geo_database.get());
+    prepared.inbounds = PrepareStartupInbounds(std::move(config.static_inbounds), test_mode);
+    if (!prepared.inbounds.empty()) {
+        std::vector<UserStore::UserUpdate> updates;
+        updates.reserve(prepared.inbounds.size());
+        for (const auto& inbound : prepared.inbounds) {
+            updates.push_back({inbound.binding.tag, *inbound.users});
+        }
+        prepared.users = UserStore::PrepareUsers(updates);
+        for (auto& inbound : prepared.inbounds) inbound.users.reset();
+    }
     return prepared;
 }
 
@@ -460,11 +410,12 @@ struct PreparedStartupInputs {
     PreparedStartupInputs prepared) {
     BootstrapEnvironment env;
     const bool enable_test_mode = prepared.enable_test_mode;
-    auto outbounds = std::move(prepared.outbounds);
     auto inbounds = std::move(prepared.inbounds);
     constexpr int kMainIoConcurrencyHint =
         static_cast<int>(ASIO_CONCURRENCY_HINT_ID | ASIO_CONCURRENCY_HINT_LOCKING_SCHEDULER);
     env.main_ctx = std::make_unique<net::io_context>(kMainIoConcurrencyHint);
+    env.admission_ctx = std::make_unique<net::io_context>(kMainIoConcurrencyHint);
+    env.admission_work.emplace(net::make_work_guard(*env.admission_ctx));
     env.auto_sign_renewal = std::make_unique<transport::AutoSignRenewalHost>(*env.main_ctx);
     env.dns_worker = std::make_unique<app::DNSWorker>(
         *env.main_ctx, MakeDnsServiceConfig(config), common::kWorkerMailboxCapacity);
@@ -475,21 +426,10 @@ struct PreparedStartupInputs {
                     gs.geoip_tags_loaded, gs.geosite_tags_loaded);
     }
     env.stats = std::make_unique<ShardedStats>(config.workers);
-    const WorkerRuntimeConfig worker_runtime_config =
-        MakeWorkerRuntimeConfig(config, config.routing, std::move(outbounds),
-                                env.geo_database.get());
-    if (!inbounds.empty()) {
-        std::vector<UserStore::UserUpdate> updates;
-        updates.reserve(inbounds.size());
-        for (const auto& inbound : inbounds) {
-            updates.push_back({inbound.binding.tag, *inbound.users});
-        }
-        env.startup_users = UserStore::PrepareUsers(updates);
-        for (auto& inbound : inbounds) inbound.users.reset();
-    }
+    env.startup_users = std::move(prepared.users);
     env.worker_pool = CreateWorkerPool(
-        worker_runtime_config, config.limits, *env.stats, *env.dns_worker, *env.main_ctx);
-    env.tcp_probes = std::make_unique<TcpProbeListeners>(*env.main_ctx);
+        prepared.worker_config, config.limits, *env.stats, *env.dns_worker, *env.admission_ctx);
+    env.tcp_probes = std::make_unique<TcpProbeListeners>(*env.admission_ctx);
     env.controller = std::make_unique<controller::Controller>(
         *env.main_ctx, env.worker_pool.workers, *env.tcp_probes);
     for (const auto& inbound : inbounds) {
@@ -581,7 +521,7 @@ net::awaitable<void> StartStaticInbound(
         .rules = std::nullopt,
     };
     const auto& workers = env.worker_pool.workers;
-    env.tcp_probes->ReserveRequired(inbound.binding);
+    co_await env.tcp_probes->ReserveRequired(inbound.binding);
     PublicationPreparation prepared{};
     std::exception_ptr failure;
     try {
@@ -602,7 +542,7 @@ net::awaitable<void> StartStaticInbound(
     if (!stopping) {
         co_await FinishPublicationOnWorkers(
             env.main_ctx->get_executor(), workers, *publication, stopping);
-        env.tcp_probes->Finish({}, inbound.binding, prepared.quic_families, !failure);
+        co_await env.tcp_probes->Finish({}, inbound.binding, prepared.quic_families, !failure);
     }
     if (failure) std::rethrow_exception(failure);
 }
@@ -1007,6 +947,10 @@ public:
         // for the final traffic report. Every owner still joins on failure.
         try { co_await env.controller->AsyncJoin(); }
         catch (...) { RecordFailure(std::current_exception()); }
+        if (admission_started) {
+            try { co_await env.tcp_probes->AsyncJoin(); }
+            catch (...) { RecordFailure(std::current_exception()); }
+        }
         try { co_await env.auto_sign_renewal->AsyncJoin(); }
         catch (...) { RecordFailure(std::current_exception()); }
         try { co_await JoinMonitor(); }
@@ -1015,8 +959,12 @@ public:
             try { co_await workers[i]->AsyncDrain(); }
             catch (...) { RecordFailure(std::current_exception()); }
         }
-        try { co_await env.controller->FlushTraffic(); }
-        catch (...) { RecordFailure(std::current_exception()); }
+        // A partial thread startup never admits requests. Do not post a
+        // destructive take to a Worker whose event loop was never started.
+        if (started_threads == workers.size()) {
+            try { co_await env.controller->FlushTraffic(); }
+            catch (...) { RecordFailure(std::current_exception()); }
+        }
         auto coordinator = started_threads ? workers.front()->Coordinator() : nullptr;
         if (coordinator) {
             coordinator->CloseAdmission();
@@ -1055,11 +1003,26 @@ public:
     std::array<std::shared_ptr<common::MonitorLoop>, 2> monitor_loops;
     std::unique_ptr<net::signal_set> signals;
     size_t started_threads = 0;
+    bool admission_started = false;
     int exit_code = EXIT_SUCCESS;
     bool stopping = false;
     bool completed = false;
     std::atomic<bool> failure_pending{false};
 };
+
+void RunAdmissionThread(RuntimeOwner& owner) noexcept {
+    auto& context = *owner.env.admission_ctx;
+    for (;;) {
+        try { context.run(); break; }
+        catch (...) { owner.PublishFailure(std::current_exception()); }
+    }
+    transport::TimeoutScheduler::ReleaseForIoContext(context);
+    context.restart();
+    for (;;) {
+        try { context.run(); break; }
+        catch (...) { owner.PublishFailure(std::current_exception()); }
+    }
+}
 
 void RunDataThread(RuntimeOwner& owner, size_t index) noexcept {
     auto& context = *owner.env.worker_pool.io_contexts[index];
@@ -1079,6 +1042,7 @@ void RunDataThread(RuntimeOwner& owner, size_t index) noexcept {
 // Returns only after every live owner and fixed data thread has completed.
 int RunApplicationRuntime(BootstrapEnvironment& env) noexcept {
     std::vector<std::thread> threads;
+    std::thread admission_thread;
     try {
         RuntimeOwner owner(env);
         auto& main_ctx = *env.main_ctx;
@@ -1092,6 +1056,8 @@ int RunApplicationRuntime(BootstrapEnvironment& env) noexcept {
         });
         try {
             owner.signals = InstallShutdownHandler(main_ctx, [&owner] { owner.RequestStop(); });
+            admission_thread = std::thread([&owner] { RunAdmissionThread(owner); });
+            owner.admission_started = true;
             for (size_t i = 0; i < workers.size(); ++i) {
                 workers[i]->SetFailureHandler(&owner,
                     [](void* context, std::exception_ptr error) noexcept {
@@ -1115,6 +1081,8 @@ int RunApplicationRuntime(BootstrapEnvironment& env) noexcept {
         for (auto& thread : threads) thread.join();
         for (size_t i = owner.started_threads; i < env.worker_pool.work_guards.size(); ++i)
             env.worker_pool.work_guards[i].reset();
+        env.admission_work.reset();
+        if (admission_thread.joinable()) admission_thread.join();
         transport::TimeoutScheduler::ReleaseForIoContext(main_ctx);
         main_ctx.restart();
         for (;;) {
@@ -1126,7 +1094,8 @@ int RunApplicationRuntime(BootstrapEnvironment& env) noexcept {
         // Before the pre-owned lifecycle exists there are no data threads or
         // accepted startup jobs. An exception after that boundary is corruption
         // of the lifecycle itself and cannot unwind live thread owners.
-        if (!threads.empty()) common::FailRuntime("runtime-owner", "lifecycle owner failed");
+        if (!threads.empty() || admission_thread.joinable())
+            common::FailRuntime("runtime-owner", "lifecycle owner failed");
         return EXIT_FAILURE;
     }
 }
@@ -1152,17 +1121,11 @@ int RunFromCommandLine(int argc, char* argv[]) {
         return 2;
     }
 
-    bool config_error_reported = false;
-    auto config_opt = LoadConfigFromCli(cli, config_error_reported);
-    if (!config_opt) {
-        if (!config_error_reported) {
-            infra::Log::WriteConsole(infra::LogLevel::ERROR, std::format("Failed to load config from: {}", cli.config_path));
-        }
-        return 1;
-    }
+    auto config_opt = infra::LoadConfig(cli.config_path);
+    if (!config_opt) return 1;
     const infra::Config& config = *config_opt;
 
-    if (!infra::ValidateConfig(config, RegisteredListeners)) {
+    if (!infra::ValidateGlobalConfig(config)) {
         infra::Log::WriteConsole(infra::LogLevel::ERROR, "Invalid configuration");
         return 1;
     }
@@ -1176,6 +1139,11 @@ int RunFromCommandLine(int argc, char* argv[]) {
             infra::LogLevel::ERROR,
             std::format("Failed to prepare startup configuration: {}", e.what()));
         return 1;
+    }
+
+    if (cli.check_only) {
+        std::cout << "Configuration valid\n";
+        return 0;
     }
 
     if (!infra::Log::Init(config.log, config.workers)) {

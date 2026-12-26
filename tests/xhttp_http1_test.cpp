@@ -40,9 +40,9 @@ void Settle(net::io_context& io) {
 
 ::transport::StreamSettings XHttpSettings(::transport::XHttpMode mode) {
     ::transport::StreamSettings settings;
-    settings.network_mode = ::transport::NetworkMode::XHttp;
-    settings.xhttp.path = "/fixture";
-    settings.xhttp.mode = mode;
+    auto& xhttp = settings.EnsureXHttp();
+    xhttp.path = "/fixture";
+    xhttp.mode = mode;
     return ::transport::NormalizeStreamSettings(settings);
 }
 

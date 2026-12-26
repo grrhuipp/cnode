@@ -12,10 +12,16 @@
 #include "transport/stream_settings.hpp"
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
+
+namespace proxy {
+class AnyTlsPaddingScheme;
+}  // namespace proxy
 
 namespace infra {
 
@@ -104,18 +110,33 @@ enum class Ss2022UserKey : uint8_t {
     UuidDerived,
 };
 
-// Protocol-specific inbound source fields. Every source maps its own field
-// names into this one shape; protocols parse it once on the cold path.
-struct InboundProtocolSettings {
+struct ShadowsocksInboundSpec {
     std::string method = std::string(common::kAes256Gcm);
     // SS2022 server identity PSK (EIH). Empty disables the identity header.
-    std::string identity_password;
+    std::string server_key;
     Ss2022UserKey ss2022_user_key = Ss2022UserKey::Base64Psk;
-    std::string padding_scheme;
-    std::string vless_decryption = std::string(common::kNone);
-    uint32_t hysteria_up_mbps = 0;
-    uint32_t hysteria_down_mbps = 0;
 };
+
+struct VlessInboundSpec {
+    std::string decryption = std::string(common::kNone);
+};
+
+struct AnyTlsInboundSpec {
+    std::shared_ptr<const proxy::AnyTlsPaddingScheme> padding_scheme;
+};
+
+struct HysteriaInboundSpec {
+    uint32_t up_mbps = 0;
+    uint32_t down_mbps = 0;
+};
+
+// Symmetric pure-data variant of protocol-specific inbound settings.
+using InboundProtocolSettings = std::variant<
+    std::monostate,
+    ShadowsocksInboundSpec,
+    VlessInboundSpec,
+    AnyTlsInboundSpec,
+    HysteriaInboundSpec>;
 
 // One authenticated user. `credential` is already the protocol credential
 // (UUID, password or PSK); sources resolve their own field aliases.
@@ -147,8 +168,8 @@ struct InboundSpec {
     routing::OutboundSelectionPolicy outbound_policy;
 };
 
-// Static inbound source as written in inbounds.json. Only tag fallback and
-// outbound selection remain static-specific; the rest maps 1:1 to InboundSpec.
+// Static inbound source. Only tag fallback and default forced-"direct" outbound
+// policy remain static-specific; the rest maps 1:1 to InboundSpec.
 struct StaticInboundConfig {
     std::vector<std::string> tags;
     std::string protocol;
@@ -159,8 +180,7 @@ struct StaticInboundConfig {
     transport::StreamSettings stream_settings;
     routing::SniffConfig sniffing;
     transport::ProxyProtocolMode proxy_protocol = transport::ProxyProtocolMode::Auto;
-    bool routing_enabled = false;
-    std::optional<std::string> outbound_tag;
+    std::optional<routing::OutboundSelectionPolicy> outbound_policy;
     static StaticInboundConfig FromJson(const object& j);
 };
 

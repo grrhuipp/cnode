@@ -2,6 +2,7 @@
 #include "app/rate_limiter.hpp"
 #include "common/error.hpp"
 
+#include <asio/co_spawn.hpp>
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/posix/stream_descriptor.hpp>
@@ -160,24 +161,40 @@ void GroupCoordinator::ArmReserved() {
 }
 
 net::awaitable<void> GroupCoordinator::AsyncJoin() {
+    co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
+    if ((co_await net::this_coro::executor) != reactor_.get_executor()) {
+        co_await net::co_spawn(reactor_, [this]() -> net::awaitable<void> {
+            co_await mailbox_.AsyncJoinAccepted();
+            DrainReserved();
+        }, net::use_awaitable);
+        co_return;
+    }
     co_await mailbox_.AsyncJoinAccepted();
     DrainReserved();
 }
 
 net::awaitable<void> GroupCoordinator::Finalize() {
     co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
-    if (reserved_->joined) co_return;
-    if (!mailbox_.IsClosed() || mailbox_.Outstanding() != 0)
-        throw std::logic_error("finalizing coordinator before admission drained");
-    reserved_->stopping = true;
-    IoErrorCode error;
-    if (reserved_->started.load(std::memory_order_relaxed)) {
-        reserved_->event.cancel(error);
-        co_await reserved_->stopped.async_receive(net::use_awaitable);
+    auto finalize_on_owner = [this]() -> net::awaitable<void> {
+        co_await net::this_coro::reset_cancellation_state(net::disable_cancellation());
+        if (reserved_->joined) co_return;
+        if (!mailbox_.IsClosed() || mailbox_.Outstanding() != 0)
+            throw std::logic_error("finalizing coordinator before admission drained");
+        reserved_->stopping = true;
+        IoErrorCode error;
+        if (reserved_->started.load(std::memory_order_relaxed)) {
+            reserved_->event.cancel(error);
+            co_await reserved_->stopped.async_receive(net::use_awaitable);
+        }
+        DrainReserved();
+        reserved_->joined = true;
+        services_.reset();
+    };
+    if ((co_await net::this_coro::executor) != reactor_.get_executor()) {
+        co_await net::co_spawn(reactor_, finalize_on_owner(), net::use_awaitable);
+        co_return;
     }
-    DrainReserved();
-    reserved_->joined = true;
-    services_.reset();
+    co_await finalize_on_owner();
 }
 
 }  // namespace app

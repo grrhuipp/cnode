@@ -174,6 +174,9 @@ public:
     UdpFlowKey key;
     common::Context context;
     std::vector<sniff::QuicConnectionId> aliases;
+    // Non-owning links, valid only while registered in flows_.
+    UdpRouteFlow* previous_quic = nullptr;
+    UdpRouteFlow* next_quic = nullptr;
 
 private:
     struct QueuedDatagram {
@@ -198,7 +201,8 @@ private:
 struct UdpTargetState {
     const common::TargetAddress* target = nullptr;
     size_t references = 0;
-    bool saw_quic = false;
+    size_t active_flows = 0;
+    UdpRouteFlow* first_quic = nullptr;
 };
 
 struct QuicAliasEntry {
@@ -292,7 +296,7 @@ public:
                 .flow = {},
                 .error = common::ErrorCode::PROTOCOL_DECODE_FAILED,
             };
-        } else if (target_state.saw_quic && LooksLikeQuicShortHeader(payload)) {
+        } else if (target_state.first_quic && LooksLikeQuicShortHeader(payload)) {
             return ResolveShortHeader(target_state, payload);
         }
 
@@ -358,8 +362,14 @@ public:
         flow->aliases.clear();
         if (auto found = flows_.find(flow->key);
             found != flows_.end() && found->second.get() == flow.get()) {
+            if (flow->key.quic) {
+                auto*& link = flow->previous_quic ? flow->previous_quic->next_quic : target.first_quic;
+                link = flow->next_quic;
+                if (link) link->previous_quic = flow->previous_quic;
+            }
             flows_.erase(found);
             common::MaybeShrinkHashContainer(flows_);
+            --target.active_flows;
             --target.references;
         }
         ReleaseTargetIfUnused(target);
@@ -502,7 +512,11 @@ private:
         if (!accepted) return {.flow = inserted->second};
         auto& target = *key.target;
         ++target.references;
-        if (key.quic) target.saw_quic = true;
+        ++target.active_flows;
+        if (key.quic) {
+            flow->next_quic = std::exchange(target.first_quic, flow.get());
+            if (flow->next_quic) flow->next_quic->previous_quic = flow.get();
+        }
         return {.flow = std::move(flow), .created = true};
     }
 
@@ -547,6 +561,14 @@ private:
             selected = std::move(resolved.flow);
         }
         if (!selected) {
+            // RFC 9000 §19.15 delivers post-handshake NEW_CONNECTION_ID inside
+            // encrypted 1-RTT packets invisible to an intermediate proxy, and
+            // mixed non-QUIC UDP to the same target can also carry 01xxxxxx.
+            // When this target has a single unambiguous active flow, forward
+            // directly to it rather than dropping valid rotated-CID packets.
+            if (target.active_flows == 1) {
+                return {.flow = target.first_quic->shared_from_this()};
+            }
             return {
                 .flow = {},
                 .error = common::ErrorCode::PROTOCOL_DECODE_FAILED,
@@ -588,10 +610,7 @@ private:
 
     void ReleaseTargetIfUnused(UdpTargetState& target) noexcept {
         if (target.references != 0) return;
-        if (&target == &fixed_target_) {
-            target.saw_quic = false;
-            return;
-        }
+        if (&target == &fixed_target_) return;
         targets_.erase(*target.target);
         common::MaybeShrinkHashContainer(targets_);
     }

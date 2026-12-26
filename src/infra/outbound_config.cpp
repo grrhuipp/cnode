@@ -1,21 +1,17 @@
 #include "infra/config.hpp"
 #include "infra/json.hpp"
+#include "common/ascii.hpp"
 #include "common/scoped_cleanse.hpp"
 #include "proxy/anytls_padding.hpp"
 #include "proxy/vless_config.hpp"
+#include <array>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace infra {
 namespace {
-
-const object& SingleObject(const value* value, std::string_view key) {
-    if (!value || !value->is_array() || value->as_array().size() != 1 ||
-        !value->as_array()[0].is_object()) {
-        throw std::invalid_argument(std::string(key) + " must contain exactly one object");
-    }
-    return value->as_array()[0].as_object();
-}
 
 transport::OutboundServer Server(const object& source, uint16_t default_port) {
     const auto port = ReadJsonPort(source, "port");
@@ -23,7 +19,7 @@ transport::OutboundServer Server(const object& source, uint16_t default_port) {
         throw std::invalid_argument("outbound server port must be an integer between 1 and 65535");
     }
     auto server = transport::MakeOutboundServer(JsonStringOr(source, "address", ""),
-                                    port.Valid() ? port.value : default_port);
+                                                port.Valid() ? port.value : default_port);
     if (!server) throw std::invalid_argument(std::string(server.error()));
     return std::move(*server);
 }
@@ -34,37 +30,17 @@ std::string Password(const object& source) {
     return password;
 }
 
-proxy::UotVersion ParseUotVersion(const infra::value& value) {
-    const auto number = JsonUnsignedInteger(value);
-    if (number == 1) return proxy::UotVersion::V1;
-    if (number == 2) return proxy::UotVersion::V2;
-    throw std::invalid_argument("UoT version must be 1 or 2");
-}
-
-std::optional<proxy::UotVersion> Uot(const object& source) {
+std::optional<proxy::UotVersion> ParseCanonicalUot(const object& source) {
     const auto* value = source.if_contains("uot");
-    const auto* version = source.if_contains("uotVersion");
-    if (!value) {
-        if (version) throw std::invalid_argument("uotVersion requires uot");
-        return std::nullopt;
+    if (!value) return std::nullopt;
+    if (!value->is_string()) {
+        throw std::invalid_argument("Shadowsocks uot must be \"off\", \"v1\", or \"v2\"");
     }
-    if (value->is_bool()) {
-        if (!value->as_bool()) {
-            if (version) throw std::invalid_argument("disabled UoT cannot specify a version");
-            return std::nullopt;
-        }
-        return version ? ParseUotVersion(*version) : proxy::UotVersion::V2;
-    }
-    if (!value->is_object()) throw std::invalid_argument("uot must be a boolean or object");
-    if (version) throw std::invalid_argument("uot object cannot be combined with uotVersion");
-    const auto& object = value->as_object();
-    const bool enabled = JsonBoolOr(object, "enabled", true);
-    version = object.if_contains("version");
-    if (!enabled) {
-        if (version) throw std::invalid_argument("disabled UoT cannot specify a version");
-        return std::nullopt;
-    }
-    return version ? ParseUotVersion(*version) : proxy::UotVersion::V2;
+    const auto mode = common::LowerAscii(value->as_string());
+    if (mode == "off") return std::nullopt;
+    if (mode == "v1") return proxy::UotVersion::V1;
+    if (mode == "v2") return proxy::UotVersion::V2;
+    throw std::invalid_argument("Shadowsocks uot must be \"off\", \"v1\", or \"v2\"");
 }
 
 std::chrono::seconds PositiveSeconds(const object& source, std::string_view key,
@@ -79,11 +55,12 @@ std::chrono::seconds PositiveSeconds(const object& source, std::string_view key,
     return std::chrono::seconds(static_cast<std::chrono::seconds::rep>(*value));
 }
 
-
 }  // namespace
 
 OutboundSettings ParseOutboundSettings(std::string_view protocol, const object& source) {
     if (protocol == common::kFreedom) {
+        static constexpr std::array<std::string_view, 2> kKeys{"domainStrategy", "redirect"};
+        RejectUnknownKeys(source, kKeys, "freedom outbound settings");
         FreedomSettings result;
         const auto strategy = proxy::ParseDomainStrategy(
             JsonStringOr(source, "domainStrategy", "AsIs"));
@@ -99,8 +76,12 @@ OutboundSettings ParseOutboundSettings(std::string_view protocol, const object& 
         return result;
     }
     if (protocol == common::kBlackhole) {
+        static constexpr std::array<std::string_view, 1> kKeys{"response"};
+        RejectUnknownKeys(source, kKeys, "blackhole outbound settings");
         BlackholeSettings result;
         if (const auto* response = RequireJson(ParseJsonObject(source, "response"))) {
+            static constexpr std::array<std::string_view, 1> kResponseKeys{"type"};
+            RejectUnknownKeys(*response, kResponseKeys, "blackhole outbound settings.response");
             const auto type = common::LowerAscii(JsonStringOr(*response, "type", "none"));
             if (type != "none" && type != "http") {
                 throw std::invalid_argument("blackhole response.type must be none or http");
@@ -110,6 +91,10 @@ OutboundSettings ParseOutboundSettings(std::string_view protocol, const object& 
         return result;
     }
     if (protocol == common::kAnyTLS) {
+        static constexpr std::array<std::string_view, 6> kKeys{
+            "address", "port", "password",
+            "idleSessionCheckInterval", "idleSessionTimeout", "minIdleSession"};
+        RejectUnknownKeys(source, kKeys, "anytls outbound settings");
         AnyTlsSettings result;
         result.server = Server(source, 0);
         auto password = Password(source);
@@ -117,82 +102,87 @@ OutboundSettings ParseOutboundSettings(std::string_view protocol, const object& 
         result.password_hash = proxy::HashAnyTlsPassword(password);
         result.idle_session_check_interval = PositiveSeconds(
             source, "idleSessionCheckInterval", result.idle_session_check_interval);
-        result.idle_session_timeout = PositiveSeconds(source, "idleSessionTimeout", result.idle_session_timeout);
+        result.idle_session_timeout = PositiveSeconds(
+            source, "idleSessionTimeout", result.idle_session_timeout);
         result.min_idle_sessions = static_cast<size_t>(RequireJson(ParseJsonUint64(
             source, "minIdleSession", std::numeric_limits<size_t>::max())).value_or(0));
         return result;
     }
-    if (protocol == common::kShadowsocks || protocol == common::kTrojan) {
-        const bool shadowsocks = protocol == common::kShadowsocks;
-        const object* server = &source;
-        if (const auto* servers = source.if_contains("servers")) {
-            server = &SingleObject(servers, "servers");
-        }
-        if (shadowsocks) {
-            ShadowsocksSettings result;
-            result.server = Server(*server, 8388);
-            const auto cipher = proxy::ParseCipherMethod(JsonStringOr(*server, "method", "aes-256-gcm"));
-            if (!cipher) throw std::invalid_argument("unsupported Shadowsocks method");
-            result.cipher = *cipher;
-            result.password = Password(*server);
-            result.uot_version = Uot(*server);
-            return result;
-        }
-        auto alpn = RequireJson(ParseJsonStringArray(*server, "alpn")).value_or(std::vector<std::string>{});
-        if (!transport::IsValidTlsAlpn(alpn)) {
-            throw std::invalid_argument("invalid Trojan ALPN policy");
-        }
+    if (protocol == common::kShadowsocks) {
+        static constexpr std::array<std::string_view, 5> kKeys{
+            "address", "port", "method", "password", "uot"};
+        RejectUnknownKeys(source, kKeys, "shadowsocks outbound settings");
+        ShadowsocksSettings result;
+        result.server = Server(source, 8388);
+        const auto cipher = proxy::ParseCipherMethod(JsonStringOr(source, "method", "aes-256-gcm"));
+        if (!cipher) throw std::invalid_argument("unsupported Shadowsocks method");
+        result.cipher = *cipher;
+        result.password = Password(source);
+        result.uot_version = ParseCanonicalUot(source);
+        return result;
+    }
+    if (protocol == common::kTrojan) {
+        static constexpr std::array<std::string_view, 3> kKeys{"address", "port", "password"};
+        RejectUnknownKeys(source, kKeys, "trojan outbound settings");
         return TrojanSettings{
-            .server = Server(*server, 443),
-            .password = Password(*server),
-            .server_name = RequireJson(NormalizeTlsServerName(
-                JsonStringOr(*server, "serverName", ""), "trojan serverName")),
-            .allow_insecure = JsonBoolOr(*server, "allowInsecure", false),
-            .alpn = std::move(alpn),
+            .server = Server(source, 443),
+            .password = Password(source),
         };
     }
-    if (protocol == common::kVless || protocol == common::kVmess) {
-        const bool vless_protocol = protocol == common::kVless;
-        const object* server = &source;
-        const object* user = &source;
-        if (const auto* vnext = source.if_contains("vnext")) {
-            server = &SingleObject(vnext, "vnext");
-            user = &SingleObject(server->if_contains("users"), "users");
+    if (protocol == common::kVless) {
+        static constexpr std::array<std::string_view, 6> kKeys{
+            "address", "port", "id", "flow", "encryption", "packetEncoding"};
+        RejectUnknownKeys(source, kKeys, "vless outbound settings");
+        VlessSettings result;
+        result.server = Server(source, 443);
+        const auto id = JsonStringOr(source, "id", "");
+        const auto uuid = proxy::ParseUuidBytes(id);
+        if (!uuid) throw std::invalid_argument("VLESS id must be a UUID or a 1-30 byte custom id");
+        result.id = *uuid;
+        result.flow = common::LowerAscii(JsonStringOr(source, "flow", ""));
+        if (!result.flow.empty() && result.flow != "xtls-rprx-vision" &&
+            result.flow != "xtls-rprx-vision-udp443") {
+            throw std::invalid_argument("unsupported VLESS flow");
         }
-        auto endpoint = Server(*server, 443);
-        const auto id = JsonStringOr(*user, "id", "");
-        if (vless_protocol) {
-            VlessSettings result;
-            result.server = std::move(endpoint);
-            const auto uuid = proxy::ParseUuidBytes(id);
-            if (!uuid) throw std::invalid_argument("VLESS id must be a UUID or a 1-30 byte custom id");
-            result.id = *uuid;
-            result.flow = common::LowerAscii(JsonStringOr(*user, "flow", ""));
-            if (!result.flow.empty() && result.flow != "xtls-rprx-vision" &&
-                result.flow != "xtls-rprx-vision-udp443") {
-                throw std::invalid_argument("unsupported VLESS flow");
-            }
-            auto encryption = proxy::ParseVlessClientEncryption(JsonStringOr(*user, "encryption", ""));
-            if (!encryption) throw std::invalid_argument(std::string(proxy::VlessEncryptionParseErrorMessage(encryption.error())));
-            if (*encryption) result.encryption = std::make_shared<const proxy::VlessEncryptionConfig>(std::move(**encryption));
-            const auto packet = JsonStringOr(*user, "packetEncoding", "xudp");
-            if (common::EqualsAsciiCI(packet, "none")) result.packet_encoding = PacketEncoding::None;
-            else if (common::EqualsAsciiCI(packet, "packetaddr")) result.packet_encoding = PacketEncoding::PacketAddr;
-            else if (packet.empty() || common::EqualsAsciiCI(packet, "xudp")) result.packet_encoding = PacketEncoding::Xudp;
-            else throw std::invalid_argument("packetEncoding must be none, packetaddr, or xudp");
-            return result;
+        auto value = JsonStringOr(source, "encryption", common::kNone);
+        if (value.empty()) throw std::invalid_argument("VLESS encryption must not be empty");
+        auto encryption = proxy::ParseVlessClientEncryption(value);
+        if (!encryption) {
+            throw std::invalid_argument(
+                std::string(proxy::VlessEncryptionParseErrorMessage(encryption.error())));
         }
+        if (*encryption) {
+            result.encryption =
+                std::make_shared<const proxy::VlessEncryptionConfig>(std::move(**encryption));
+        }
+        const auto packet = JsonStringOr(source, "packetEncoding", "xudp");
+        if (common::EqualsAsciiCI(packet, "none")) result.packet_encoding = PacketEncoding::None;
+        else if (common::EqualsAsciiCI(packet, "packetaddr")) result.packet_encoding = PacketEncoding::PacketAddr;
+        else if (common::EqualsAsciiCI(packet, "xudp")) result.packet_encoding = PacketEncoding::Xudp;
+        else throw std::invalid_argument("packetEncoding must be none, packetaddr, or xudp");
+        return result;
+    }
+    if (protocol == common::kVmess) {
+        static constexpr std::array<std::string_view, 4> kKeys{
+            "address", "port", "id", "security"};
+        RejectUnknownKeys(source, kKeys, "vmess outbound settings");
+        auto endpoint = Server(source, 443);
+        const auto id = JsonStringOr(source, "id", "");
         const auto uuid = common::ParseUuid(id);
         if (!uuid) throw std::invalid_argument("VMess id must be a UUID");
-        const auto alter_id = RequireJson(ParseJsonUint64(*user, "alterId"));
-        if (alter_id && *alter_id != 0) throw std::invalid_argument("VMess alterId must be zero");
-        const auto security = common::LowerAscii(JsonStringOr(*user, "security", "auto"));
+        const auto security = common::LowerAscii(JsonStringOr(source, "security", "auto"));
         proxy::VmessSecurity cipher;
-        if (security.empty() || security == "auto" || security == "aes-128-gcm") cipher = proxy::VmessSecurity::AES_128_GCM;
-        else if (security == "chacha20-poly1305") cipher = proxy::VmessSecurity::CHACHA20_POLY1305;
-        else if (security == "none") cipher = proxy::VmessSecurity::NONE;
-        else if (security == "zero") cipher = proxy::VmessSecurity::ZERO;
-        else throw std::invalid_argument("unsupported VMess security");
+        if (security == "auto" || security == "aes-128-gcm") {
+            cipher = proxy::VmessSecurity::AES_128_GCM;
+        } else if (security == "chacha20-poly1305") {
+            cipher = proxy::VmessSecurity::CHACHA20_POLY1305;
+        } else if (security == "none") {
+            cipher = proxy::VmessSecurity::NONE;
+        } else if (security == "zero") {
+            cipher = proxy::VmessSecurity::ZERO;
+        } else {
+            throw std::invalid_argument("unsupported VMess security");
+        }
         return VmessSettings{.server = std::move(endpoint), .id = *uuid, .security = cipher};
     }
     throw std::invalid_argument("unsupported outbound protocol");

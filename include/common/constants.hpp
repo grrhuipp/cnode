@@ -8,9 +8,6 @@
 namespace common {
 
 inline constexpr std::string_view kDefaultConfigFile = "config.json";
-inline constexpr std::string_view kInboundFile = "inbounds.json";
-inline constexpr std::string_view kOutboundFile = "outbounds.json";
-inline constexpr std::string_view kRouteFile = "routing.json";
 inline constexpr std::string_view kGeoIpFile = "geoip.dat";
 inline constexpr std::string_view kGeoSiteFile = "geosite.dat";
 inline constexpr std::string_view kDefaultLogDir = "/var/log/cnode";
@@ -76,9 +73,19 @@ inline constexpr std::string_view kPanelNodeTagPrefix = "panel/";
                        panel_name, node_id, protocol, port);
 }
 
+[[nodiscard]] inline constexpr std::string_view CanonicalPanelNodeFamily(
+    std::string_view node_type) noexcept {
+    return (node_type == kHysteria || node_type == kHysteria2) ? kHysteria : node_type;
+}
+
 [[nodiscard]] inline std::string BuildPanelNodeAccountingKey(std::string_view panel_name,
+                                                             std::string_view node_type,
                                                              int node_id) {
-    return std::format("{}{}/{}/", kPanelNodeTagPrefix, panel_name, node_id);
+    return std::format("{}{}/{}/{}/",
+                       kPanelNodeTagPrefix,
+                       panel_name,
+                       CanonicalPanelNodeFamily(node_type),
+                       node_id);
 }
 
 }  // namespace common

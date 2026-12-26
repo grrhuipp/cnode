@@ -23,7 +23,7 @@ TEST(ProxyProtocol, OffAutoOnAndDefaultPreserveOptionalHeaderBoundaries) {
         inbounds.push_back(in);
     }
     Json config{{"timeouts", {{"handshake", 2}, {"connIdle", 5}}},
-        {"log", {{"loglevel", "info"}, {"access", "access.log"}, {"error", "error.log"}, {"rotateDaily", false}, {"gzip", false}}}};
+        {"log", {{"logLevel", "info"}, {"access", "access.log"}, {"error", "error.log"}, {"rotateDaily", false}, {"gzip", false}}}};
     Config(root.Path(), inbounds, Json::array({Direct()}), config);
     auto child = Start(root.Path());
     const std::string payload = "proxy-mode-boundary";

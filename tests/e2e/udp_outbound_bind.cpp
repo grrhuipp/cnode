@@ -9,15 +9,15 @@ constexpr std::string_view UserA = "11111111-1111-4111-8111-111111111111";
 constexpr std::string_view UserB = "22222222-2222-4222-8222-222222222222";
 constexpr std::string_view RelayUser = "99999999-9999-4999-8999-999999999999";
 
-void ConfigFiles(const TempDir& root, Json config, const Json& inbounds, const Json& outbounds) {
+void WriteConfig(const TempDir& root, Json config, Json inbounds, Json outbounds) {
     config["log"]["logDir"] = (root.Path() / "logs").string();
+    config["inbounds"] = std::move(inbounds);
+    config["outbounds"] = std::move(outbounds);
     WriteJson(root.Path(), "config.json", config);
-    WriteJson(root.Path(), "inbounds.json", inbounds);
-    WriteJson(root.Path(), "outbounds.json", outbounds);
 }
 Json Inbound(uint16_t port, std::string_view tag = "probe", std::string_view outbound = "chosen") {
     return {{"tag", tag}, {"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", port},
-        {"outboundTag", outbound}, {"settings", {{"clients", Json::array({{{"id", UserA}}})}}}};
+        {"outbound", outbound}, {"settings", {{"clients", Json::array({{{"id", UserA}}})}}}};
 }
 Json Outbound(const Json& addresses, std::string_view strategy,
               std::string_view domain_strategy = "UseIPv6v4") {
@@ -109,9 +109,9 @@ TEST_P(OutboundBind, RespectsAddressFamilyAndOrderedBinding) {
         dns = std::make_unique<DualStackDns>();
         config["dns"] = {{"servers", Json::array({"127.0.0.1:" + std::to_string(dns->Port())})}, {"timeout", 5}};
     }
-    ConfigFiles(root, config, Json::array({Inbound(inbound.port)}),
+    WriteConfig(root, std::move(config), Json::array({Inbound(inbound.port)}),
                 Json::array({Outbound(item.addresses, item.strategy, item.domain_strategy)}));
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
     if (item.succeeds) {
         std::string source;
@@ -162,9 +162,9 @@ class RejectedBind : public testing::TestWithParam<RejectedCase> {};
 TEST_P(RejectedBind, ReportsInvalidSendThroughBeforeStartup) {
     TempDir root;
     PortReservation inbound;
-    ConfigFiles(root, {{"workers", 1}, {"log", Json::object()}}, Json::array({Inbound(inbound.port)}),
+    WriteConfig(root, {{"workers", 1}, {"log", Json::object()}}, Json::array({Inbound(inbound.port)}),
         Json::array({Outbound(GetParam().addresses, GetParam().strategy)}));
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     EXPECT_NE(child.Wait(5s), 0);
     EXPECT_NE(ReadFile(child.LogPath()).find("sendThrough"), std::string::npos);
 }
@@ -193,10 +193,10 @@ TEST_P(PassthroughHash, PreservesOriginAcrossAnyTlsAndVlessHops) {
     tls_client["tlsSettings"]["serverName"] = "us.example.com";
     tls_client["tlsSettings"]["allowInsecure"] = true;
     auto last_tag = ip_hash ? "jp-out-ip" : "jp-out-user";
-    Json inbounds = Json::array({a, b,
-        {{"tag", "us-anytls-in"}, {"protocol", "anytls"}, {"listen", "127.0.0.1"}, {"port", us.port}, {"outboundTag", "us-to-jp"},
+    Json inbounds = Json::array({std::move(a), std::move(b),
+        {{"tag", "us-anytls-in"}, {"protocol", "anytls"}, {"listen", "127.0.0.1"}, {"port", us.port}, {"outbound", "us-to-jp"},
          {"settings", {{"clients", Json::array({{{"password", "us-anytls-password"}, {"email", "hop1@us.example"}}})}}}, {"streamSettings", tls_server}},
-        {{"tag", "jp-in"}, {"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", jp.port}, {"outboundTag", last_tag},
+        {{"tag", "jp-in"}, {"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", jp.port}, {"outbound", last_tag},
          {"settings", {{"clients", Json::array({{{"id", RelayUser}, {"email", "relay@jp.example"}}})}}}}});
     Json outbounds = Json::array({
         {{"tag", "entry-to-us-anytls"}, {"protocol", "anytls"}, {"passthrough", true},
@@ -204,9 +204,10 @@ TEST_P(PassthroughHash, PreservesOriginAcrossAnyTlsAndVlessHops) {
         {{"tag", "us-to-jp"}, {"protocol", "vless"}, {"passthrough", true},
          {"settings", {{"address", "127.0.0.1"}, {"port", jp.port}, {"id", RelayUser}}}},
         {{"tag", last_tag}, {"protocol", "freedom"}, {"sendThrough", Json::array({"127.0.0.0/24"})}, {"sendThroughStrategy", ip_hash ? "ip_hash" : "user_hash"}}});
-    ConfigFiles(root, {{"workers", 1}, {"log", {{"rotateDaily", false}, {"access", (root.Path() / "access.log").string()}}}}, inbounds, outbounds);
+    WriteConfig(root, {{"workers", 1}, {"log", {{"rotateDaily", false}, {"access", (root.Path() / "access.log").string()}}}},
+                std::move(inbounds), std::move(outbounds));
     auto target = Socket::Listen();
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
     std::vector<std::string> sources;
     PeerThread echo([&] {

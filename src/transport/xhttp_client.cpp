@@ -987,9 +987,9 @@ net::awaitable<DialResult> DialXHttpSplitOutboundTransport(
     const XHttpSessionId session_id = GenerateXHttpSessionId();
     const std::string_view session_id_text(session_id.data(), session_id.size());
     const std::string downlink_path = BuildXHttpSplitPath(
-        downlink_target.stream_settings->xhttp, session_id_text);
+        downlink_target.stream_settings->XHttp(), session_id_text);
     std::string upload_path = BuildXHttpSplitPath(
-        target.stream_settings->xhttp, session_id_text);
+        target.stream_settings->XHttp(), session_id_text);
 
     auto downlink = co_await DialAndBuildXHttpDownlink(
         io_context, ctx, downlink_target, downlink_path);

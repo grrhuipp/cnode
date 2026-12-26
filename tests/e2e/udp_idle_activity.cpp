@@ -10,17 +10,18 @@ TEST(UdpIdleActivity, DownlinkTrafficKeepsNativeAssociation) {
     TempDir root;
     PortReservation reservation(true);
     auto target = Socket::BindUdp();
-    WriteJson(root.Path(), "config.json", Json{{"workers", 1},
+    Json config = {{"workers", 1},
         {"timeouts", {{"connIdle", 2}, {"downlinkOnly", 1}}},
-        {"log", {{"logDir", (root.Path() / "logs").string()}}}});
-    WriteJson(root.Path(), "inbounds.json", Json::array({{{"tag", "native-ss"},
-        {"protocol", "shadowsocks"}, {"listen", "127.0.0.1"}, {"port", reservation.port},
-        {"settings", {{"method", "aes-128-gcm"}, {"clients", Json::array({{{"password", "secret"}}})}}}}}));
-    WriteJson(root.Path(), "outbounds.json", Json::array({{{"tag", "direct"},
-        {"protocol", "freedom"}, {"settings", Json::object()}}}));
-    WriteJson(root.Path(), "routing.json", Json{{"rules", Json::array({{{"type", "field"},
-        {"inboundTag", Json::array({"native-ss"})}, {"outboundTag", "direct"}}})}});
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+        {"log", {{"logDir", (root.Path() / "logs").string()}}}};
+    config["inbounds"] = Json::array({{
+        {"tag", "native-ss"}, {"protocol", "shadowsocks"}, {"listen", "127.0.0.1"},
+        {"port", reservation.port}, {"outbound", Json::object()},
+        {"settings", {{"method", "aes-128-gcm"}, {"clients", Json::array({{{"password", "secret"}}})}}}}});
+    config["outbounds"] = Json::array({{{"tag", "direct"}, {"protocol", "freedom"}}});
+    config["routing"]["rules"] = Json::array({{
+        {"inboundTag", Json::array({"native-ss"})}, {"outboundTag", "direct"}}});
+    WriteJson(root.Path(), "config.json", config);
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
 
     Client client(reservation.port, target.Port(), true);

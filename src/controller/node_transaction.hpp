@@ -30,14 +30,14 @@
 #include <vector>
 namespace controller {
 [[nodiscard]] inline bool ShouldEnableInboundTls(
-    const infra::PanelConfig& panel_config,
+    const infra::PanelNodeRuntimeConfig& panel_config,
     const api::NodeInfo& node_config) noexcept {
-    if (!panel_config.TLSEnable) {
+    if (!panel_config.tls.enabled) {
         return false;
     }
 
     // These protocols always terminate TLS; the panel switch declares that
-    // this cnode instance owns a usable certificate.
+    // this cnode instance owns a usable certificate or explicit selfSigned mode.
     return node_config.EnableTLS ||
         app::RegisteredProtocolTraits(node_config.NodeType).requires_tls;
 }
@@ -46,7 +46,7 @@ namespace controller {
 // InboundSpec consumed by the shared inbound builder. Throws
 // std::invalid_argument when the node's stream settings are unsupported.
 [[nodiscard]] infra::InboundSpec MapPanelInbound(
-    const infra::PanelConfig& panel_config,
+    const infra::PanelNodeRuntimeConfig& panel_config,
     const api::NodeInfo& node_config,
     std::span<const api::UserInfo> users);
 
@@ -118,7 +118,9 @@ struct NodeState {
         || current.TLSServerName != candidate.TLSServerName
         || current.CypherMethod != candidate.CypherMethod
         || current.ShadowsocksServerKey != candidate.ShadowsocksServerKey
-        || current.PaddingScheme != candidate.PaddingScheme
+        || (current.PaddingScheme != candidate.PaddingScheme &&
+            (!current.PaddingScheme || !candidate.PaddingScheme ||
+             current.PaddingScheme->Raw() != candidate.PaddingScheme->Raw()))
         || current.HysteriaUpMbps != candidate.HysteriaUpMbps
         || current.HysteriaDownMbps != candidate.HysteriaDownMbps;
 }
@@ -335,10 +337,9 @@ net::awaitable<void> CleanPendingNodeRuntime(Runtime& runtime, NodeState& state)
     state.pending.reset();
 }
 
-// Node-local staging ledger for destructive per-Worker traffic takes. Partial
-// collection failures preserve already-taken Worker deltas here until the next
-// push attempt; once TakeForReport() hands a batch to HTTP /push, any HTTP
-// failure drops that batch per UniProxy additive push semantics.
+// A node has one sequential push loop; shutdown joins it before the final
+// collection. Keep ownership during HTTP so an unsent batch needs no rollback
+// allocation and the next collection can merge into it exactly once.
 class TrafficLedger {
 public:
     [[nodiscard]] std::span<app::UserTrafficCounters> BeginCollection(size_t worker_count) {
@@ -348,7 +349,7 @@ public:
         return collected_;
     }
 
-    [[nodiscard]] std::vector<api::UserTraffic> TakeForReport() {
+    [[nodiscard]] std::vector<api::UserTraffic> PrepareReport() {
         MergeCollected();
         std::vector<api::UserTraffic> traffic;
         if (pending_.empty()) return traffic;
@@ -359,8 +360,13 @@ public:
         }
         // The push body lists users in ascending uid, independent of hash order.
         std::ranges::sort(traffic, {}, &api::UserTraffic::UID);
-        std::unordered_map<int64_t, api::UserTraffic>{}.swap(pending_);
         return traffic;
+    }
+
+    void FinishReport(api::TrafficReportStatus status) noexcept {
+        if (status != api::TrafficReportStatus::Unsent) {
+            std::unordered_map<int64_t, api::UserTraffic>{}.swap(pending_);
+        }
     }
 
 private:

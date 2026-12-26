@@ -2,6 +2,10 @@
 #include "app/user_store.hpp"
 #include "proxy/vmess/body.hpp"
 #include "proxy/vmess/vmess_crypto.hpp"
+#include "worker_coordinator_fixture.hpp"
+#include <asio/co_spawn.hpp>
+#include <asio/use_future.hpp>
+#include <array>
 #include <chrono>
 
 namespace {
@@ -44,6 +48,25 @@ TEST_F(VmessSnapshot, ReplacingUsersReleasesIdleCredentialLeaseAndAuthenticatesN
     Commit(UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{user}}));
     EXPECT_TRUE(old.expired());
     EXPECT_TRUE(::proxy::FindByAuthIDForTag(views, tag, auth.data(), &timestamp));
+}
+
+TEST_F(VmessSnapshot, ReplayRegistrationSurvivesCredentialReplacementWithoutRetainingItsLease) {
+    ReplayWorkerPair pair;
+    auto credential = ::proxy::FindByAuthIDForTag(views, tag, auth.data(), &timestamp);
+    ASSERT_TRUE(credential);
+    std::weak_ptr<const UserStore::VmessCredential> old = credential;
+    std::array<uint8_t, 16> key{}, iv{};
+    auto pending = ::proxy::RegisterSessionIfNew(*credential, key, iv);
+    credential.reset();
+    Commit(UserStore::PrepareUsers(tag, UserSet{PreparedVmessUsers{user}}));
+    ASSERT_TRUE(old.expired());
+    credential = ::proxy::FindByAuthIDForTag(views, tag, auth.data(), &timestamp);
+    ASSERT_TRUE(credential);
+
+    pair.Start();
+    EXPECT_TRUE(net::co_spawn(pair.first, std::move(pending), net::use_future).get());
+    EXPECT_FALSE(net::co_spawn(pair.second, ::proxy::RegisterSessionIfNew(*credential, key, iv),
+                               net::use_future).get());
 }
 
 TEST_F(VmessSnapshot, RemovingUsersReleasesIdleLeaseAndRejectsCachedAuthentication) {

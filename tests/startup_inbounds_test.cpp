@@ -119,36 +119,15 @@ TEST_F(StartupInboundTest, InvalidCredentialsLeavePublishedUsersUntouched) {
     EXPECT_EQ(user_views.VmessUsers("static-owner").users, old);
 }
 
-enum class StartupPolicy { Routed, Forced, ForcedOverridesRouting };
-class StartupDispatchPolicy : public StartupInboundTest,
-                              public ::testing::WithParamInterface<StartupPolicy> {};
-
-TEST_P(StartupDispatchPolicy, PreservesExplicitRoutingAndOutboundSelection) {
+TEST_F(StartupInboundTest, PreservesProxyProtocolAndRoutingFallback) {
     auto source = Source("configured", 12002);
-    source.routing_enabled = GetParam() != StartupPolicy::Forced;
     source.proxy_protocol = transport::ProxyProtocolMode::On;
-    if (GetParam() != StartupPolicy::Routed) source.outbound_tag = "custom-out";
+    source.outbound_policy = routing::RouteWithFallback("custom-out");
     const auto prepared = app::PrepareStartupInbounds({source}, false);
     ASSERT_EQ(prepared.size(), 1u);
     EXPECT_EQ(prepared[0].receiver.proxy_protocol, transport::ProxyProtocolMode::On);
     const auto& policy = prepared[0].receiver.dispatch_policy.Outbound();
-    if (GetParam() == StartupPolicy::Routed) {
-        EXPECT_TRUE(std::holds_alternative<routing::RouteWithFallback>(policy));
-    } else {
-        ASSERT_TRUE(std::holds_alternative<routing::ForceOutbound>(policy));
-        EXPECT_EQ(std::get<routing::ForceOutbound>(policy).outbound_tag, "custom-out");
-    }
+    ASSERT_TRUE(std::holds_alternative<routing::RouteWithFallback>(policy));
+    EXPECT_EQ(std::get<routing::RouteWithFallback>(policy).outbound_tag, "custom-out");
 }
-
-INSTANTIATE_TEST_SUITE_P(ExplicitConfiguration, StartupDispatchPolicy,
-    ::testing::Values(StartupPolicy::Routed, StartupPolicy::Forced,
-                      StartupPolicy::ForcedOverridesRouting),
-    [](const ::testing::TestParamInfo<StartupPolicy>& info) {
-        switch (info.param) {
-            case StartupPolicy::Routed: return "RoutingEnabled";
-            case StartupPolicy::Forced: return "ForcedOutbound";
-            case StartupPolicy::ForcedOverridesRouting: return "ForcedOverridesRouting";
-        }
-        return "Unknown";
-    });
 }

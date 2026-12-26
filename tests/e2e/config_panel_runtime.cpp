@@ -86,22 +86,23 @@ void WaitEvent(Child& child, std::string_view event, int node, Milliseconds time
 void ShutdownConfig(const std::filesystem::path& root, const std::vector<uint16_t>& ports,
                     uint16_t panel, std::string_view listen) {
     Json config = {{"workers", 2}, {"log", {{"logDir", (root / "logs").string()}}},
-        {"dns", {{"servers", {"127.0.0.1", "::1"}}, {"timeout", 5}, {"cacheSize", 1000}, {"minTTL", 30}, {"maxTTL", 3600}}},
-        {"limits", {{"maxConnections", 0}, {"maxConnectionsPerIP", 100}}},
+        {"dns", {{"servers", {"127.0.0.1", "::1"}}, {"timeout", 5}, {"cacheSize", 1000}, {"minTtl", 30}, {"maxTtl", 3600}}},
+        {"limits", {{"maxConnections", 0}, {"maxConnectionsPerIp", 100}}},
         {"timeouts", {{"handshake", 60}, {"dial", 10}, {"write", 30}, {"connIdle", 300}, {"uplinkOnly", 5}, {"downlinkOnly", 5}}},
         {"panels", Json::array({{{"name", "shutdown-panel"}, {"type", "V2board"},
-            {"apiHost", "http://127.0.0.1:" + std::to_string(panel)}, {"key", "shutdown-key"}, {"nodeIDs", {1}},
-            {"nodeType", "vmess"}, {"listenIP", "auto"}, {"sendIP", "auto"}}})}};
-    WriteJson(root, "config.json", config);
+            {"apiHost", "http://127.0.0.1:" + std::to_string(panel)}, {"key", "shutdown-key"},
+            {"listenIp", "auto"}, {"sendThrough", "auto"},
+            {"nodes", Json::array({{{"nodeIds", {1}}, {"nodeType", "vmess"}}})}}})}};
     Json inbounds = Json::array();
     for (const auto port : ports) inbounds.push_back({{"tag", "shutdown-test-" + std::to_string(inbounds.size())},
         {"protocol", "shadowsocks"}, {"listen", listen}, {"port", port},
-        {"settings", {{"method", "aes-128-gcm"}, {"password", "shutdown-fixture"}}},
+        {"settings", {{"method", "aes-128-gcm"}, {"clients", Json::array({{{"password", "shutdown-fixture"}}})}}},
         {"streamSettings", {{"network", "tcp"}, {"security", "none"}}}});
-    WriteJson(root, "inbounds.json", inbounds);
-    WriteJson(root, "outbounds.json", Json::array({{{"tag", "explicit-bind"}, {"protocol", "freedom"}, {"sendThrough", "127.0.0.1"}}}));
-    WriteJson(root, "routing.json", {{"rules", Json::array({{{"port", "80,443,1000-2000"},
-        {"sourcePort", Json::array({53, "1024-65535"})}, {"outboundTag", "direct"}}})}});
+    config["inbounds"] = std::move(inbounds);
+    config["outbounds"] = Json::array({{{"tag", "explicit-bind"}, {"protocol", "freedom"}, {"sendThrough", "127.0.0.1"}}});
+    config["routing"] = {{"rules", Json::array({{{"port", "80,443,1000-2000"},
+        {"sourcePort", Json::array({53, "1024-65535"})}, {"outboundTag", "direct"}}})}};
+    WriteJson(root, "config.json", config);
 }
 void ExpectPortsReleased(uint16_t port, std::string_view address) {
     EXPECT_NO_THROW({ auto tcp = Socket::Listen(port, address); auto udp = Socket::BindUdp(port, address); });
@@ -117,6 +118,9 @@ TEST(RuntimeExit, StartupFailureRollsBackEarlierTcpAndUdpListeners) {
     reservation.udp.Close();
     auto child = Start(directory.Path());
     EXPECT_EQ(child->Wait(), 1) << ReadFile(child->LogPath());
+    const auto failure = "static inbound startup failed tag=shutdown-test-1 port=" +
+        std::to_string(blocked.Port()) + " stage=tcp-listen";
+    EXPECT_NE(ReadFile(child->LogPath()).find(failure), std::string::npos) << ReadFile(child->LogPath());
     ExpectPortsReleased(port, reservation.address);
 }
 TEST(RuntimeExit, SigtermJoinsPendingTcpUdpAndHangingPanelOperations) {
@@ -149,33 +153,64 @@ TEST(RuntimeExit, SigtermJoinsPendingTcpUdpAndHangingPanelOperations) {
     ExpectPortsReleased(port, reservation.address);
 }
 class TestMode : public testing::TestWithParam<std::string> {};
-TEST_P(TestMode, ExplicitAndImplicitListenerOwnership) {
-    const auto mode = GetParam();
+TEST_P(TestMode, OnlyExplicitTestModeOwnsTheBuiltinListener) {
+    const auto& mode = GetParam();
     TestPortLock lock;
     TempDir directory;
     auto reservation = Socket::ReserveTcp();
     const uint16_t port = mode == "port_collision" ? 10086 : reservation.Port();
-    WriteJson(directory.Path(), "config.json", {{"workers", 2},
-        {"log", {{"logDir", (directory.Path() / "logs").string()}}}});
-    if (mode != "implicit") {
+    Json config = {{"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}}};
+    if (mode != "implicit" && mode != "explicit") {
         auto inbound = Inbound(port, "vmess", "22f6ee21-7dd1-4e62-9cf3-96ca6c7e8b72");
         inbound["tag"] = mode == "tag_collision" ? "test-vmess-10086" : "static-test-owner";
-        WriteJson(directory.Path(), "inbounds.json", Json::array({inbound}));
+        config["inbounds"] = Json::array({std::move(inbound)});
     }
-    std::vector<std::string> args{Binary().string(), "--config-dir", directory.Path().string()};
-    if (mode != "implicit") args.push_back("--test");
-    Child child(args, directory.Path() / "child.log", directory.Path());
-    if (mode == "coexist" || mode == "implicit") {
+    WriteJson(directory.Path(), "config.json", config);
+    std::vector<std::string> args{Binary().string()};
+    if (mode != "implicit") args.push_back(mode == "explicit" ? "-t" : "--test");
+    Child child(std::move(args), directory.Path() / "child.log", directory.Path());
+    if (mode == "coexist" || mode == "explicit") {
         child.WaitForServerStart();
         EXPECT_TRUE(Listening(10086));
         if (mode == "coexist") EXPECT_TRUE(Listening(port));
         EXPECT_EQ(child.Stop(), 0);
     } else {
         EXPECT_EQ(child.Wait(), 1) << ReadFile(child.LogPath());
-        EXPECT_FALSE(Listening(port));
+        const auto reason = mode == "implicit" ? "no panels or static inbounds" :
+            mode == "tag_collision" ? "duplicates tag" : "duplicates listen endpoint";
+        EXPECT_NE(ReadFile(child.LogPath()).find(reason), std::string::npos) << ReadFile(child.LogPath());
+        EXPECT_FALSE(Listening(10086));
+        EXPECT_FALSE(Listening(reservation.Port()));
     }
 }
-INSTANTIATE_TEST_SUITE_P(CliContract, TestMode, testing::Values("tag_collision", "port_collision", "coexist", "implicit"));
+INSTANTIATE_TEST_SUITE_P(CliContract, TestMode,
+    testing::Values("tag_collision", "port_collision", "coexist", "implicit", "explicit"));
+
+TEST(CliContract, CheckPreparesConfigurationWithoutBindingListeners) {
+    TempDir directory;
+    auto occupied = Socket::Listen();
+    Configure(directory.Path(), Inbound(occupied.Port()), Direct());
+    Child child({Binary().string(), "--check", "-c", (directory.Path() / "config.json").string()},
+        directory.Path() / "check.log", directory.Path());
+    ASSERT_EQ(child.Wait(5s), 0) << ReadFile(child.LogPath());
+    EXPECT_NE(ReadFile(child.LogPath()).find("Configuration valid"), std::string::npos);
+}
+
+TEST(CliContract, RejectsDirectoryAndRetiredOptions) {
+    TempDir directory;
+    auto reservation = Socket::ReserveTcp();
+    Configure(directory.Path(), Inbound(reservation.Port()), Direct());
+    for (const auto* option : {"--config", "--config-dir", "--config-file"}) {
+        SCOPED_TRACE(option);
+        const bool directory_argument = std::string_view(option) != "--config-file";
+        const auto path = directory_argument ? directory.Path() : directory.Path() / "config.json";
+        Child child({Binary().string(), option, path.string()}, directory.Path() / "cli.log", directory.Path());
+        const bool supported_option = std::string_view(option) == "--config";
+        EXPECT_EQ(child.Wait(5s), supported_option ? 1 : 2) << ReadFile(child.LogPath());
+        const auto reason = supported_option ? "expects a file" : "Unknown option";
+        EXPECT_NE(ReadFile(child.LogPath()).find(reason), std::string::npos) << ReadFile(child.LogPath());
+    }
+}
 
 class PanelRuntime : public testing::TestWithParam<PanelHttpFixture::Mode> {};
 TEST_P(PanelRuntime, RequestLifecycleAndListenerOwnership) {
@@ -183,7 +218,7 @@ TEST_P(PanelRuntime, RequestLifecycleAndListenerOwnership) {
     const auto mode = GetParam();
     TempDir directory;
     PanelHttpFixture fixture(mode);
-    ASSERT_TRUE(fixture.WriteConfig(directory.Path()));
+    fixture.WriteConfig(directory.Path());
     auto child = Start(directory.Path());
     child->WaitForServerStart();
     const bool collision = mode == Mode::Collision || mode == Mode::CollisionRace || mode == Mode::StaticCollision;
@@ -205,7 +240,7 @@ TEST_P(PanelRuntime, RequestLifecycleAndListenerOwnership) {
         WaitEvent(*child, "Panel sync unavailable: operation=pull", loser, 8s);
         const auto expected = mode == Mode::StaticCollision ?
             "tag=panel/replay-panel/2/vmess/" + std::to_string(port) + " owner=static-owner port=" + std::to_string(port) :
-            "owner=replay-panel/" + std::to_string(3 - loser) + " port=" + std::to_string(port);
+            "owner=replay-panel/vmess/" + std::to_string(3 - loser) + " port=" + std::to_string(port);
         Until([&] { return Logs(directory.Path() / "logs").find(expected) != std::string::npos; }, 1s);
         EXPECT_TRUE(Listening(port, fixture.ListenAddress()));
         EXPECT_EQ(child->Stop(), 0);
@@ -282,7 +317,8 @@ TEST(Hysteria2TcpProbe, PanelNodeAcceptsAndClosesTcpWithoutSendingBytes) {
         {"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}},
         {"panels", Json::array({{{"name", "hy2-probe"}, {"type", "V2Board"},
             {"apiHost", "http://127.0.0.1:" + std::to_string(panel.Port())}, {"key", "probe-key"},
-            {"nodeIDs", {1}}, {"nodeType", "hysteria2"}, {"listenIP", address}, {"tlsEnable", true}}})}});
+            {"listenIp", address}, {"nodes", Json::array({{{"nodeIds", {1}}, {"nodeType", "hysteria2"},
+                {"tls", {{"enabled", true}, {"selfSigned", true}}}}})}}})}});
     reservation.tcp.Close();
     reservation.udp.Close();
     auto child = Start(directory.Path());
@@ -315,7 +351,8 @@ TEST(Hysteria2TcpProbe, PanelNodeNeverJoinsAnExternalReuseportGroup) {
         {"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}},
         {"panels", Json::array({{{"name", "hy2-busy-tcp"}, {"type", "V2Board"},
             {"apiHost", "http://127.0.0.1:" + std::to_string(panel.Port())}, {"key", "probe-key"},
-            {"nodeIDs", {1}}, {"nodeType", "hysteria2"}, {"listenIP", address}, {"tlsEnable", true}}})}});
+            {"listenIp", address}, {"nodes", Json::array({{{"nodeIds", {1}}, {"nodeType", "hysteria2"},
+                {"tls", {{"enabled", true}, {"selfSigned", true}}}}})}}})}});
     // The child runs under the same UID, so a reuseport-enabled probe could
     // otherwise join this live group and increasingly steal production TCP.
     Socket external(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
@@ -354,16 +391,16 @@ TEST(Hysteria2TcpProbe, StaticHysteria2ProbesTcpWhileHysteriaV1StaysUdpOnly) {
     auto v1 = ReserveRuntimePort();
     const auto v2_port = v2.tcp.Port();
     const auto v1_port = v1.tcp.Port();
-    WriteJson(directory.Path(), "config.json", {
-        {"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}}});
-    WriteJson(directory.Path(), "inbounds.json", Json::array({
+    Json config = {{"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}}};
+    config["inbounds"] = Json::array({
         {{"tag", "hy2-static"}, {"protocol", "hysteria2"}, {"listen", v2.address}, {"port", v2_port},
          {"settings", {{"clients", Json::array({{{"password", "secret-v2"}}})}}},
-         {"streamSettings", {{"security", "tls"}}}},
+         {"streamSettings", {{"security", "tls"}, {"tlsSettings", {{"selfSigned", true}}}}}},
         {{"tag", "hy1-static"}, {"protocol", "hysteria"}, {"listen", v1.address}, {"port", v1_port},
          {"settings", {{"clients", Json::array({{{"password", "secret-v1"}}})}}},
-         {"streamSettings", {{"security", "tls"}}}},
-    }));
+         {"streamSettings", {{"security", "tls"}, {"tlsSettings", {{"selfSigned", true}}}}}},
+    });
+    WriteJson(directory.Path(), "config.json", config);
     v2.tcp.Close();
     v2.udp.Close();
     v1.tcp.Close();
@@ -396,16 +433,14 @@ TEST(Hysteria2TcpProbe, StaticProbeYieldsToRequiredPanelTcp) {
         }
     });
     LoopServer echo(EchoPeer);
-    PanelConfig(directory.Path(), panel.Port(), "priority");
-    auto config = Json::parse(ReadFile(directory.Path() / "config.json"));
-    config["panels"][0]["listenIP"] = reservation.address;
+    auto config = PanelConfig(directory.Path(), panel.Port(), "priority", reservation.address);
     config["panels"][0]["requestTimeout"] = 5;
-    WriteJson(directory.Path(), "config.json", config);
-    WriteJson(directory.Path(), "inbounds.json", Json::array({
+    config["inbounds"] = Json::array({
         {{"tag", "hy2-static"}, {"protocol", "hysteria2"}, {"listen", reservation.address},
          {"port", port}, {"settings", {{"clients", Json::array({{{"password", "secret-v2"}}})}}},
-         {"streamSettings", {{"security", "tls"}}}},
-    }));
+         {"streamSettings", {{"security", "tls"}, {"tlsSettings", {{"selfSigned", true}}}}}},
+    });
+    WriteJson(directory.Path(), "config.json", config);
     reservation.tcp.Close();
     reservation.udp.Close();
     auto child = Start(directory.Path());
@@ -433,13 +468,13 @@ TEST(Hysteria2TcpProbe, AutoListenOmitsAFamilyWhereQuicCouldNotBind) {
     auto tcp_reservation = Socket::Listen(port, "0.0.0.0");
     auto udp_reservation = Socket::BindUdp(port, "0.0.0.0");
     auto ipv6_tcp_reservation = Socket::Listen(port, "::");
-    WriteJson(directory.Path(), "config.json", {
-        {"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}}});
-    WriteJson(directory.Path(), "inbounds.json", Json::array({
+    Json config = {{"workers", 2}, {"log", {{"logDir", (directory.Path() / "logs").string()}}}};
+    config["inbounds"] = Json::array({
         {{"tag", "hy2-auto"}, {"protocol", "hysteria2"}, {"listen", "auto"}, {"port", port},
          {"settings", {{"clients", Json::array({{{"password", "secret-v2"}}})}}},
-         {"streamSettings", {{"security", "tls"}}}},
-    }));
+         {"streamSettings", {{"security", "tls"}, {"tlsSettings", {{"selfSigned", true}}}}}},
+    });
+    WriteJson(directory.Path(), "config.json", config);
     tcp_reservation.Close();
     udp_reservation.Close();
     ipv6_tcp_reservation.Close();

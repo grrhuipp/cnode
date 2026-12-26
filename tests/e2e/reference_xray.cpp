@@ -3,6 +3,13 @@
 
 namespace cnode::e2e::reference {
 namespace {
+Json XrayServerStream() {
+    const auto fixture = SourceRoot() / "tests/fixtures/anytls-pool";
+    return {{"network", "tcp"}, {"security", "tls"}, {"tlsSettings", {
+        {"certificates", Json::array({{{"certificateFile", (fixture / "cert.pem").string()},
+                                       {"keyFile", (fixture / "key.pem").string()}}})}}}};
+}
+
 // A memory BIO strips the outer VLESS response before the inner TLS engine sees it.
 class InnerTls {
 public:
@@ -126,14 +133,14 @@ TEST_P(VisionReference, BidirectionalPaddingDirectAndInnerTlsEof) {
             {"flow", "xtls-rprx-vision"}}}, {"streamSettings", TlsSettings(false)}}, 4);
         auto inbound = VlessInbound(server_port);
         inbound["settings"]["clients"][0]["flow"] = "xtls-rprx-vision";
-        inbound["streamSettings"] = TlsSettings(true);
+        inbound["streamSettings"] = XrayServerStream();
         xray = {{"inbounds", Json::array({inbound})}, {"outbounds", Json::array({Freedom(true)})}};
     }
     xray["log"]["loglevel"] = "debug";
     WriteJson(root.Path(), "xray.json", xray);
     Child reference({CNODE_REFERENCE_XRAY, "run", "-config", (root.Path() / "xray.json").string()}, root.Path() / "xray.log");
     reference.WaitForLog(XrayStarted);
-    Child cnode({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Child cnode({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     cnode.WaitForServerStart();
     for (int number = 0; number != 2; ++number) {
         auto socket = Connect(front_port);
@@ -200,13 +207,13 @@ TEST_P(VisionUdpReference, XudpDatagramsRoundTripThroughVision) {
             {"flow", "xtls-rprx-vision"}}}, {"streamSettings", TlsSettings(false)}}, 4);
         auto inbound = VlessInbound(server_port);
         inbound["settings"]["clients"][0]["flow"] = "xtls-rprx-vision";
-        inbound["streamSettings"] = TlsSettings(true);
+        inbound["streamSettings"] = XrayServerStream();
         xray = {{"inbounds", Json::array({inbound})}, {"outbounds", Json::array({Freedom(true)})}};
     }
     WriteJson(root.Path(), "xray.json", xray);
     Child reference({CNODE_REFERENCE_XRAY, "run", "-config", (root.Path() / "xray.json").string()}, root.Path() / "xray.log");
     reference.WaitForLog(XrayStarted);
-    Child cnode({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Child cnode({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     cnode.WaitForServerStart();
     auto control = Connect(front_port);
     if (xray_client) {
@@ -274,7 +281,7 @@ TEST_P(EncryptionReference, CrossWorkerTicketsReplayAndHandshakeBoundaries) {
     WriteJson(root.Path(), "xray.json", {{"log", {{"loglevel", "debug"}}},
         {"inbounds", Json::array({SocksInbound(front_port)})},
         {"outbounds", Json::array({XrayOutbound(bridge.Port(), {{"id", UserId}, {"encryption", encryption}})})}});
-    Child cnode({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Child cnode({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     Child reference({CNODE_REFERENCE_XRAY, "run", "-config", (root.Path() / "xray.json").string()}, root.Path() / "xray.log");
     for (size_t number = 0; number != 17; ++number) {
         auto socket = Connect(front_port); Socks(socket, target.Port()); socket.Write("vless-0rtt-real-xray");
@@ -369,7 +376,7 @@ TEST_P(EncryptionReference, CnodeOutboundResumesRealXrayTickets) {
         {"address", "127.0.0.1"}, {"port", bridge.Port()}, {"id", UserId}, {"encryption", encryption}}}});
     Child reference({CNODE_REFERENCE_XRAY, "run", "-config", (root.Path() / "xray.json").string()}, root.Path() / "xray.log");
     reference.WaitForLog(XrayStarted);
-    Child cnode({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Child cnode({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     Socket first;
     for (size_t number = 0; number != 17; ++number) {
         auto socket = Connect(front_port);
@@ -418,10 +425,10 @@ TEST(XhttpReference, FourConcurrentStreamUpRequestsDrainUploadResponses) {
     Child reference({CNODE_REFERENCE_XRAY, "run", "-config", (root.Path() / "xray.json").string()}, root.Path() / "xray.log");
     reference.WaitForLog(XrayStarted);
     Bridge bridge(xray_port, true);
-    auto outbound = XrayOutbound(bridge.Port(), {{"id", UserId}, {"encryption", "none"}});
-    outbound["streamSettings"] = stream;
-    Configure(root.Path(), VlessInbound(front_port), outbound);
-    Child cnode({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Configure(root.Path(), VlessInbound(front_port), {{"protocol", "vless"},
+        {"settings", {{"address", "127.0.0.1"}, {"port", bridge.Port()}, {"id", UserId}, {"encryption", "none"}}},
+        {"streamSettings", stream}});
+    Child cnode({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     const auto started = std::chrono::steady_clock::now();
     std::vector<std::unique_ptr<PeerThread>> clients;
     for (int index = 0; index != 4; ++index) clients.push_back(std::make_unique<PeerThread>([&, index] {

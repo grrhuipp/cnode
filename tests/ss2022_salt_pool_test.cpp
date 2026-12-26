@@ -1,19 +1,19 @@
 #include <gtest/gtest.h>
 
-#include "app/group_coordinator.hpp"
-#include "proxy/register_builtins.hpp"
+#include "common/defaults.hpp"
+#include "common/hash.hpp"
 #include "proxy/shadowsocks/ss_salt_pool.hpp"
+#include "worker_coordinator_fixture.hpp"
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/cancellation_signal.hpp>
 #include <asio/co_spawn.hpp>
-#include <asio/executor_work_guard.hpp>
 #include <asio/post.hpp>
 #include <asio/use_future.hpp>
 
 #include <array>
 #include <chrono>
 #include <future>
-#include <thread>
+#include <stdexcept>
 
 namespace {
 using Admission = proxy::Ss2022SaltAdmission;
@@ -94,99 +94,100 @@ TEST(Ss2022SaltPool, AllocationFailureRejectsWithoutForgettingAcceptedSalt) {
     EXPECT_EQ(pool.Admit(second.span(), now), Admission::Accepted);
 }
 
-class SaltCoordinator : public testing::Test {
-protected:
-    net::io_context control, first, second;
-    net::executor_work_guard<net::io_context::executor_type> control_work{control.get_executor()};
-    net::executor_work_guard<net::io_context::executor_type> first_work{first.get_executor()};
-    net::executor_work_guard<net::io_context::executor_type> second_work{second.get_executor()};
-    std::shared_ptr<app::GroupCoordinator> coordinator;
-    std::thread control_thread, first_thread, second_thread;
+TEST(Ss2022SaltPool, UnpreparedExecutorCannotCreateAnIndependentHistory) {
+    net::io_context io;
+    auto result = net::co_spawn(io, proxy::AdmitSs2022RequestSalt(Salt(1)), net::use_future);
+    io.run();
+    EXPECT_THROW((void)result.get(), std::logic_error);
+}
 
-    void Start(size_t capacity) {
-        coordinator = std::make_shared<app::GroupCoordinator>(
-            control, app::CoordinatorConfig{
-                .capacity = capacity, .protocols = proxy::PrepareCoordinatorServices()});
-        coordinator->RegisterWorker();
-        coordinator->RegisterWorker();
-        control_thread = std::thread([this] { control.run(); });
-        first_thread = std::thread([this] { first.run(); });
-        second_thread = std::thread([this] { second.run(); });
+class SaltWorkers : public testing::Test {
+protected:
+    ReplayWorkerPair pair;
+
+    static size_t Owner(const proxy::KeyBytes& salt) {
+        return common::ProcessSipHash24(salt.span()) % 2;
     }
-    Admission Admit(net::io_context& worker, const proxy::KeyBytes& salt) {
-        return net::co_spawn(worker, proxy::AdmitSs2022RequestSalt(*coordinator, salt), net::use_future).get();
-    }
-    void TearDown() override {
-        if (coordinator) {
-            coordinator->CloseAdmission();
-            net::co_spawn(control, [this]() -> net::awaitable<void> {
-                co_await coordinator->AsyncJoin();
-                co_await coordinator->Finalize();
-            }, net::use_future).get();
-            coordinator.reset();
-        }
-        control_work.reset(); first_work.reset(); second_work.reset();
-        if (control_thread.joinable()) control_thread.join();
-        if (first_thread.joinable()) first_thread.join();
-        if (second_thread.joinable()) second_thread.join();
+
+    static Admission Admit(net::io_context& worker, const proxy::KeyBytes& salt) {
+        return net::co_spawn(worker, proxy::AdmitSs2022RequestSalt(salt), net::use_future).get();
     }
 };
 
-TEST_F(SaltCoordinator, TwoExplicitWorkerReactorsShareOneAuthoritativePool) {
-    Start(2);
+TEST_F(SaltWorkers, TwoExplicitWorkerReactorsShareOneAuthoritativePool) {
+    pair.Start();
     const auto salt = Salt(9, 32);
-    EXPECT_EQ(Admit(first, salt), Admission::Accepted);
-    EXPECT_EQ(Admit(second, salt), Admission::Replayed);
-    EXPECT_EQ(Admit(first, salt), Admission::Replayed);
-    EXPECT_EQ(Admit(second, Salt(10)), Admission::Accepted);
+    EXPECT_EQ(Admit(pair.first, salt), Admission::Accepted);
+    EXPECT_EQ(Admit(pair.second, salt), Admission::Replayed);
+    EXPECT_EQ(Admit(pair.first, salt), Admission::Replayed);
+    EXPECT_EQ(Admit(pair.second, Salt(10)), Admission::Accepted);
 }
 
-TEST_F(SaltCoordinator, MailboxCapacityAndClosedAdmissionFailClosedAndJoin) {
-    Start(1);
-    const auto salt = Salt(4);
-    std::promise<void> entered, release;
-    auto released = release.get_future().share();
-    auto held = net::co_spawn(first, coordinator->PostCall([&entered, released] {
-        entered.set_value();
-        released.wait();
-    }), net::use_future);
-    entered.get_future().get();
-    const auto limited = Admit(second, salt);
-    release.set_value();
-    held.get();
-    EXPECT_EQ(limited, Admission::Limited);
-    EXPECT_EQ(Admit(second, salt), Admission::Accepted);
-    coordinator->CloseAdmission();
-    try {
-        (void)Admit(first, Salt(5));
-        ADD_FAILURE() << "closed salt admission succeeded";
-    } catch (const IoSystemError& error) {
-        EXPECT_EQ(error.code(), net::error::operation_aborted);
+TEST_F(SaltWorkers, MailboxCapacityAndClosedAdmissionFailClosedAndJoin) {
+    // Three distinct salts guarantee two assigned to the same Worker, even
+    // though the process hash seed is random.
+    auto held = Salt(4), salt = Salt(5);
+    if (Owner(held) != Owner(salt)) {
+        const auto third = Salt(6);
+        if (Owner(third) == Owner(held)) salt = third;
+        else held = third;
+    }
+    auto& sender = *pair.workers[1 - Owner(salt)];
+    std::array<std::future<Admission>, common::kWorkerMailboxCapacity> pending;
+    for (auto& result : pending) {
+        result = net::co_spawn(sender, proxy::AdmitSs2022RequestSalt(held), net::use_future);
+    }
+    sender.poll();
+    auto limited = net::co_spawn(sender, proxy::AdmitSs2022RequestSalt(salt), net::use_future);
+    sender.poll();
+
+    pair.Start();
+    EXPECT_EQ(limited.get(), Admission::Limited);
+    size_t accepted = 0;
+    for (auto& result : pending) {
+        const auto outcome = result.get();
+        EXPECT_NE(outcome, Admission::Limited);
+        accepted += outcome == Admission::Accepted;
+    }
+    EXPECT_EQ(accepted, 1u);
+    EXPECT_EQ(Admit(sender, salt), Admission::Accepted);
+    pair.RequestStop(Owner(salt)).get();
+    for (auto* worker : pair.workers) {
+        try {
+            (void)Admit(*worker, salt);
+            ADD_FAILURE() << "closed salt admission succeeded";
+        } catch (const IoSystemError& error) {
+            EXPECT_EQ(error.code(), net::error::operation_aborted);
+        }
     }
 }
 
-TEST_F(SaltCoordinator, CancellationJoinsAcceptedOwnerWorkBeforeReturning) {
-    Start(2);
-    const auto salt = Salt(11);
-    std::promise<void> entered, release, submitted;
-    auto released = release.get_future().share();
-    auto held = net::co_spawn(first, coordinator->PostCall([&entered, released] {
-        entered.set_value();
-        released.wait();
-    }), net::use_future);
-    entered.get_future().get();
-    net::cancellation_signal cancellation;
-    auto admitted = net::co_spawn(second, proxy::AdmitSs2022RequestSalt(*coordinator, salt),
-        net::bind_cancellation_slot(cancellation.slot(), net::use_future));
-    net::post(second, [&] {
-        cancellation.emit(net::cancellation_type::all);
-        submitted.set_value();
-    });
-    submitted.get_future().get();
-    release.set_value();
-    held.get();
+TEST_F(SaltWorkers, ShutdownDrainsAcceptedCallsBeforeReleasingHistory) {
+    const auto salt = Salt(12);
+    auto& sender = *pair.workers[1 - Owner(salt)];
+    // Queue the stop first, but let the sender reserve its mailbox slot
+    // before the owner's event loop can close admission.
+    const auto& joined = pair.RequestStop(Owner(salt));
+    auto admitted = net::co_spawn(sender, proxy::AdmitSs2022RequestSalt(salt), net::use_future);
+    sender.poll();
+    pair.Start();
+    joined.get();
     EXPECT_EQ(admitted.get(), Admission::Accepted);
-    EXPECT_EQ(Admit(first, salt), Admission::Replayed);
+}
+
+TEST_F(SaltWorkers, CancellationJoinsAcceptedOwnerWorkBeforeReturning) {
+    const auto salt = Salt(11);
+    auto& sender = *pair.workers[1 - Owner(salt)];
+    net::cancellation_signal cancellation;
+    auto admitted = net::co_spawn(sender, proxy::AdmitSs2022RequestSalt(salt),
+        net::bind_cancellation_slot(cancellation.slot(), net::use_future));
+    sender.poll();
+    net::post(sender, [&cancellation] { cancellation.emit(net::cancellation_type::all); });
+    sender.poll();
+    EXPECT_EQ(admitted.wait_for(std::chrono::seconds::zero()), std::future_status::timeout);
+    pair.Start();
+    EXPECT_EQ(admitted.get(), Admission::Accepted);
+    EXPECT_EQ(Admit(*pair.workers[Owner(salt)], salt), Admission::Replayed);
 }
 
 }  // namespace

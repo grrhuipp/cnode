@@ -272,10 +272,11 @@ TEST(Reality, V2BoardTlsTwoSynchronizesPostQuantumListenerAndUsers) {
     auto outbound = ClientOutbound(node);
     outbound["tag"] = "panel-reality-out";
     auto inbound = Inbound(entry);
-    inbound["outboundTag"] = "panel-reality-out";
+    inbound["outbound"] = "panel-reality-out";
     Json config{{"panels", {{{"name", "v2b"}, {"type", "V2board"},
         {"apiHost", "http://127.0.0.1:" + std::to_string(panel.Port())}, {"key", "test-token"},
-        {"nodeIDs", {1}}, {"nodeType", "vless"}, {"listenIP", "127.0.0.1"}, {"requestTimeout", 1}}}}};
+        {"nodes", Json::array({{{"nodeIds", {1}}, {"nodeType", "vless"}}})},
+        {"listenIp", "127.0.0.1"}, {"requestTimeout", 1}}}}};
     Config(root.Path(), Json::array({inbound}), Json::array({Direct(), outbound}), config);
     auto child = Start(root.Path());
     Until([&] { return panel.users.load() > 0; }, 10s);

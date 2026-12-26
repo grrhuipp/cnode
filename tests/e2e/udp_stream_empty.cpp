@@ -41,9 +41,7 @@ TEST_P(StreamUdpEmpty, PreservesEmptyFirstPacketRepliesAndAssociationLifetime) {
                       {"password", "secret"}}}};
     if (shadowsocks) {
         front_outbound["settings"]["method"] = "aes-128-gcm";
-        front_outbound["settings"]["uot"] = {
-            {"enabled", true},
-            {"version", protocol == StreamProtocol::ShadowsocksUotV1 ? 1 : 2}};
+        front_outbound["settings"]["uot"] = protocol == StreamProtocol::ShadowsocksUotV1 ? "v1" : "v2";
     } else {
         front_outbound["streamSettings"] = TlsSettings(false);
     }
@@ -61,7 +59,7 @@ TEST_P(StreamUdpEmpty, PreservesEmptyFirstPacketRepliesAndAssociationLifetime) {
             : protocol == StreamProtocol::Shadowsocks2022Identity128Middle ? 8 : 16;
         const auto user_key = Base64(Sequence(key_size, selected));
         back_inbound["settings"] = {{"method", method}, {"clients", std::move(clients)}};
-        if (identity) back_inbound["settings"]["password"] = identity_key;
+        if (identity) back_inbound["settings"]["serverKey"] = identity_key;
         front_outbound["settings"]["method"] = method;
         front_outbound["settings"]["password"] = identity ? identity_key + ':' + user_key : user_key;
     }

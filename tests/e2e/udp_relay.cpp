@@ -10,6 +10,7 @@ namespace {
 struct Case {
     std::string protocol, mode, cipher;
     std::string_view block_quic = {};
+    unsigned idle_seconds = 30;
 };
 
 class RelayRun {
@@ -20,7 +21,7 @@ public:
         port = reservation.port;
         bool isolated = IsIsolation() || EmptyDatagrams();
         Json inbound = {{"tag", "udp-probe"}, {"protocol", "vless"}, {"listen", "127.0.0.1"},
-            {"port", port}, {"routingEnabled", !force_outbound},
+            {"port", port}, {"outbound", force_outbound ? Json("udp-out") : Json::object()},
             {"settings", {{"clients", Json::array({{{"id", UserId}}})}}},
             {"sniffing", {{"enabled", Sniffing()}}}};
         if (isolated) inbound["settings"]["clients"].push_back({{"id", SecondUser}});
@@ -31,11 +32,11 @@ public:
         }
         // Rebinding moves a session's datagrams between SO_REUSEPORT
         // sockets: with four Workers most new paths reach another Worker.
-        Json config = {{"workers", Handoff() ? 4 : 1}, {"timeouts", {{"write", 1}, {"connIdle", 30}, {"downlinkOnly", 1}}},
+        Json config = {{"workers", Handoff() ? 4 : 1},
+            {"timeouts", {{"write", 1}, {"connIdle", this->value.idle_seconds}, {"downlinkOnly", 1}}},
             {"dns", {{"servers", Json::array({std::string(IsQuic() ? "127.0.0.1:" : "127.77.0.2:") + std::to_string(dns.Port())})}, {"timeout", 10}}},
             {"log", {{"logDir", (root.Path() / "logs").string()}}}};
         if (!this->value.block_quic.empty()) config["blockQuic"] = this->value.block_quic;
-        if (force_outbound) inbound["outboundTag"] = "udp-out";
         if (Native() && !this->value.cipher.empty()) {
             size_t size = this->value.cipher == "aes" ? 16 : 32;
             inbound["settings"] = {{"method", this->value.cipher == "aes" ? "2022-blake3-aes-128-gcm" : "2022-blake3-chacha20-poly1305"},
@@ -43,32 +44,33 @@ public:
         }
         Json outbound = {{"tag", "udp-out"}, {"protocol", this->value.protocol}, {"settings", Json::object()}};
         if (this->value.protocol == "shadowsocks") outbound["settings"] = SsSettings(peer.Port(), this->value.mode == "dns_timeout" ? "udp-sink.test" : "127.0.0.1");
-        Json outbounds = Json::array({outbound});
-        Json routing = {{"rules", Json::array({{{"type", "field"}, {"inboundTag", Json::array({"udp-probe"})}, {"outboundTag", "udp-out"}}})}};
+        Json outbounds = Json::array({std::move(outbound)});
+        Json routing = {{"rules", Json::array({{{"inboundTag", Json::array({"udp-probe"})}, {"outboundTag", "udp-out"}}})}};
         if (TargetSplit()) {
             outbounds.push_back({{"tag", "fallback-out"}, {"protocol", "shadowsocks"},
                 {"settings", SsSettings(fallback.Port())}});
             routing = {{"domainStrategy", "AsIs"}, {"rules", Json::array({
-                {{"type", "field"}, {"ip", Json::array({"198.18.0.1/32"})}, {"outboundTag", "udp-out"}},
-                {{"type", "field"}, {"ip", Json::array({"198.18.0.2/32"})}, {"outboundTag", "fallback-out"}},
-                {{"type", "field"}, {"inboundTag", Json::array({"udp-probe"})}, {"outboundTag", "fallback-out"}}})}};
+                {{"ip", Json::array({"198.18.0.1/32"})}, {"outboundTag", "udp-out"}},
+                {{"ip", Json::array({"198.18.0.2/32"})}, {"outboundTag", "fallback-out"}},
+                {{"inboundTag", Json::array({"udp-probe"})}, {"outboundTag", "fallback-out"}}})}};
         } else if (IsQuic()) {
             inbound["sniffing"]["routeOnly"] = true;
             inbound["sniffing"]["destOverride"] = Json::array({"quic"});
             outbounds.push_back({{"tag", "fallback-out"}, {"protocol", "shadowsocks"}, {"settings", SsSettings(fallback.Port())}});
             routing = {{"domainStrategy", "AsIs"}, {"rules", Json::array({
-                {{"type", "field"}, {"domain", Json::array({"full:fragmented-quic.test"})}, {"outboundTag", "udp-out"}},
-                {{"type", "field"}, {"inboundTag", Json::array({"udp-probe"})}, {"outboundTag", "fallback-out"}}})}};
+                {{"domain", Json::array({"full:fragmented-quic.test"})}, {"outboundTag", "udp-out"}},
+                {{"inboundTag", Json::array({"udp-probe"})}, {"outboundTag", "fallback-out"}}})}};
         }
+        config["inbounds"] = Json::array({std::move(inbound)});
+        config["outbounds"] = std::move(outbounds);
+        config["routing"] = std::move(routing);
         WriteJson(root.Path(), "config.json", config);
-        WriteJson(root.Path(), "inbounds.json", Json::array({inbound}));
-        WriteJson(root.Path(), "outbounds.json", outbounds);
-        WriteJson(root.Path(), "routing.json", routing);
-        child = std::make_unique<Child>(std::vector<std::string>{Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+        child = std::make_unique<Child>(std::vector<std::string>{
+            Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
         child->WaitForServerStart();
     }
     static Json SsSettings(uint16_t port, std::string_view address = "127.0.0.1") {
-        return {{"servers", Json::array({{{"address", address}, {"port", port}, {"method", "aes-128-gcm"}, {"password", "secret"}}})}};
+        return {{"address", address}, {"port", port}, {"method", "aes-128-gcm"}, {"password", "secret"}};
     }
     bool Native() const { return value.mode.starts_with("native_"); }
     bool TargetSplit() const { return value.mode == "native_target_split"; }
@@ -316,7 +318,13 @@ void ExerciseQuic(RelayRun& run, Client& client) {
         EXPECT_LT(std::chrono::steady_clock::now() - started, 1s);
     } else if (interrupted) {
         std::this_thread::sleep_for(20ms);
-        client.Send("non-QUIC-between-CRYPTO-fragments");
+        // A leading 01xxxxxx would instead identify a short header on the
+        // only live QUIC flow. This packet unambiguously starts a UDP flow.
+        const std::string plain = "!non-QUIC-between-CRYPTO-fragments";
+        client.Send(plain);
+        run.Echo(run.fallback, plain);
+        client.Expect(plain, 1s);
+        expected.insert(expected.begin(), plain);
         expected.push_back(packets[1]);
         client.Send(packets[1]);
         for (const auto& packet : packets) {
@@ -372,6 +380,8 @@ void ExerciseQuicAfterPlain(RelayRun& run, Client& client) {
         run.Echo(run.peer, packet);
         client.Expect(packet, 1s);
     }
+    // An unmapped CID must not select either the QUIC or ordinary UDP flow.
+    client.Send("@unmapped-in-mixed-target");
     const auto short_packet =
         std::string(1, '\x40') + QuicServerConnectionId() + "new-connection";
     client.Send(short_packet);
@@ -383,6 +393,95 @@ void ExerciseQuicAfterPlain(RelayRun& run, Client& client) {
         plain, packets[0], packets[1], short_packet}));
     EXPECT_FALSE(Readable(run.peer.Fd(), 100ms));
     EXPECT_FALSE(Readable(run.fallback.Fd(), 100ms));
+}
+
+TEST(UdpFlowIsolation, RotatedCidRequiresOneUnambiguousFlowOnTheTarget) {
+    RelayRun run({"shadowsocks", "quic_rotated", {}, "off"});
+    Client client(run.port, run.Destination(), false);
+    const auto exchange = [&](std::string_view payload) {
+        client.Send(payload);
+        auto datagram = Receive(run.peer);
+        const auto plain = LegacyDecrypt(datagram.payload);
+        EXPECT_EQ(plain, SocksAddress(run.Destination()) + std::string(payload));
+        Reply(run.peer, datagram, LegacyEncrypt(plain));
+        client.Expect(payload);
+        return datagram;
+    };
+    const auto open = [&](uint64_t id) {
+        auto packets = QuicInitials(id);
+        client.Send(packets[0]);
+        client.Send(packets[1]);
+        for (const auto& packet : packets) {
+            run.Echo(run.peer, packet);
+            client.Expect(packet);
+        }
+        return exchange("@" + BigEndian(id, 8) + "known");
+    };
+    constexpr uint64_t first_id = 0x1001020304050607ULL;
+    const auto first = open(first_id);
+    EXPECT_TRUE(exchange("@rotated-unseen-CID").SameEndpoint(first));
+    const auto other = open(0x2001020304050607ULL);
+    EXPECT_FALSE(other.SameEndpoint(first));
+    // The ordered stream's next known CID is a barrier: neither the unknown
+    // CID nor the server CID claimed by both replies may reach any target.
+    client.Send("@rotated-unseen-CID");
+    client.Send("@" + QuicServerConnectionId() + "shared");
+    EXPECT_TRUE(exchange("@" + BigEndian(first_id, 8) + "still-first").SameEndpoint(first));
+    client.Finish();
+    client.ExpectEof();
+    EXPECT_FALSE(Readable(run.peer.Fd(), 100ms));
+    EXPECT_FALSE(Readable(run.fallback.Fd(), 100ms));
+}
+
+TEST(UdpFlowIsolation, RetiringOneQuicFlowRestoresUniqueCidFallbackOnlyOnItsTarget) {
+    RelayRun run({"freedom", "native_quic_rotation", {}, "off", 1});
+    auto independent = Socket::BindUdp();
+    Client client(run.port, run.peer.Port(), true);
+    const auto open = [&](const Socket& target, uint64_t id) {
+        client.SetTarget(target.Port(), "127.0.0.1");
+        const auto packets = QuicInitials(id);
+        client.Send(packets[0]);
+        client.Send(packets[1]);
+        auto first = Receive(target);
+        EXPECT_EQ(first.payload, packets[0]);
+        const auto second = Receive(target);
+        EXPECT_EQ(second.payload, packets[1]);
+        EXPECT_TRUE(second.SameEndpoint(first));
+        return first;
+    };
+    constexpr uint64_t active_id = 0x1001020304050607ULL;
+    const auto active = open(run.peer, active_id);
+    const auto idle = open(run.peer, 0x2001020304050607ULL);
+    ASSERT_FALSE(idle.SameEndpoint(active));
+
+    // The same DCID at a different destination is not an alias of either flow.
+    const auto separate = open(independent, active_id);
+    const std::string rotated = "@rotated-on-single-flow";
+    client.Send(rotated);
+    const auto received = Receive(independent);
+    EXPECT_EQ(received.payload, rotated);
+    EXPECT_TRUE(received.SameEndpoint(separate));
+
+    client.SetTarget(run.peer.Port(), "127.0.0.1");
+    const auto known = "@" + BigEndian(active_id, 8) + "keep-active";
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    bool resumed = false;
+    do {
+        client.Send(known);
+        const auto packet = Receive(run.peer, 1s);
+        ASSERT_EQ(packet.payload, known);
+        ASSERT_TRUE(packet.SameEndpoint(active));
+        client.Send(rotated);
+        if (Readable(run.peer.Fd(), 100ms)) {
+            const auto resumed_packet = Receive(run.peer);
+            EXPECT_EQ(resumed_packet.payload, rotated);
+            EXPECT_TRUE(resumed_packet.SameEndpoint(active));
+            resumed = true;
+        }
+    } while (!resumed && std::chrono::steady_clock::now() < deadline);
+    EXPECT_TRUE(resumed) << "unknown CID did not resume on the surviving flow";
+    EXPECT_FALSE(Readable(run.fallback.Fd(), 100ms));
+    EXPECT_EQ(run.child->Stop(), 0);
 }
 
 TEST(QuicBlocking, FixedLinkInspectsLaterDatagramsWithoutSniffing) {

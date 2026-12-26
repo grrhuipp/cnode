@@ -389,6 +389,61 @@ net::awaitable<std::pair<std::string, std::string>> ReadSingleHttpRequest(
     co_return std::pair{std::move(head), std::move(body)};
 }
 
+TEST(PanelKeepAlivePool, OnlyPreWriteFailureAllowsAnAdditivePushToBeRetried) {
+    net::io_context io;
+    app::DnsConfig dns_config{.servers = {{net::ip::address_v4::loopback(), 53}}};
+    app::DNSWorker resolver(io, dns_config, 16);
+    tcp::acceptor peer(io);
+    peer.open(tcp::v4());
+    peer.bind({net::ip::address_v4::loopback(), 0});
+    api::Config config;
+    config.Name = "push-cancellation";
+    config.APIHost = "http://127.0.0.1:" + std::to_string(peer.local_endpoint().port());
+    config.Key = "test-key";
+    config.NodeID = 1;
+    config.RequestTimeout = 2s;
+    auto client = api::CreatePanelClient(io, std::move(config), resolver);
+    const std::vector<api::UserTraffic> batch{{.UID = 9, .Upload = 23, .Download = 42}};
+    net::cancellation_signal stop;
+    bool received = false;
+    unsigned completions = 0;
+    std::exception_ptr failure;
+    auto push = [&]() -> net::awaitable<void> {
+        // The endpoint is reserved, but is not listening yet.
+        EXPECT_EQ(co_await client->ReportUserTraffic(batch), api::TrafficReportStatus::Unsent);
+        peer.listen();
+        auto serve = [&]() -> net::awaitable<void> {
+            auto socket = co_await peer.async_accept(net::use_awaitable);
+            net::streambuf buffer;
+            auto [head, body] = co_await ReadSingleHttpRequest(socket, buffer);
+            EXPECT_TRUE(head.starts_with("POST /api/v1/server/UniProxy/push?"));
+            EXPECT_EQ(body, R"({"9":[23,42]})");
+            received = true;
+            stop.emit(net::cancellation_type::terminal);
+            std::array<char, 1> byte;
+            const auto [error, count] = co_await socket.async_read_some(
+                net::buffer(byte), net::as_tuple(net::use_awaitable));
+            EXPECT_EQ(count, 0u);
+            EXPECT_TRUE(error == net::error::eof || error == net::error::connection_reset);
+        };
+        net::co_spawn(io, client->ReportUserTraffic(batch), net::bind_cancellation_slot(stop.slot(),
+            [&failure, &peer, &completions](std::exception_ptr error, api::TrafficReportStatus status) {
+                ++completions;
+                if (error) failure = error;
+                EXPECT_EQ(status, api::TrafficReportStatus::IndeterminateAfterWrite);
+                peer.close();
+            }));
+        co_await serve();
+        co_await resolver.AsyncJoin();
+    };
+    net::co_spawn(io, push(), [&](std::exception_ptr error) { if (error) failure = error; });
+    io.run_for(5s);
+    if (failure) std::rethrow_exception(failure);
+    EXPECT_TRUE(io.stopped()) << "cancelled HTTP exchange did not drain";
+    EXPECT_TRUE(received);
+    EXPECT_EQ(completions, 1u);
+}
+
 TEST(PanelKeepAlivePool, SharesSingleTcpConnectionAcrossMultipleNodesOfSamePanel) {
     net::io_context io;
     net::thread_pool decoder(1);
@@ -452,9 +507,9 @@ TEST(PanelKeepAlivePool, SharesSingleTcpConnectionAcrossMultipleNodesOfSamePanel
         const auto users1 = co_await node1->GetUserList({}, decoder.get_executor());
         EXPECT_TRUE(users1.Ok());
 
-        const bool pushed = co_await node2->ReportUserTraffic(
+        const auto pushed = co_await node2->ReportUserTraffic(
             {::api::UserTraffic{.UID = 7, .Upload = 100, .Download = 200}});
-        EXPECT_TRUE(pushed);
+        EXPECT_EQ(pushed, api::TrafficReportStatus::Delivered);
 
         co_await resolver.AsyncJoin();
     };
@@ -550,9 +605,9 @@ TEST(PanelKeepAlivePool, EvictsConnectionCloseAndPeerClosedIdleSocketsAndNeverRe
         EXPECT_TRUE(r3.Ok());
         EXPECT_EQ(r3.etag, "e3");
 
-        const bool pushed = co_await client->ReportUserTraffic(
+        const auto pushed = co_await client->ReportUserTraffic(
             {::api::UserTraffic{.UID = 1, .Upload = 10, .Download = 20}});
-        EXPECT_FALSE(pushed);
+        EXPECT_EQ(pushed, api::TrafficReportStatus::IndeterminateAfterWrite);
 
         co_await resolver.AsyncJoin();
     };

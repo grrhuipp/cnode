@@ -8,16 +8,16 @@ TEST_P(Http2WorkerMigration, SourceIndependentSessionsMergeAndDetachWithActiveRe
     Targets target([](Socket& socket) { for (;;) { auto data = socket.Read(16384, 30s); if (data.empty()) break; socket.Write(data); } });
     Socket extra_reservation = Socket::ReserveTcp(); const auto extra = extra_reservation.Port();
     Node node; node.Setup("xhttp", tls, mode == "stream-up" || mode == "h2-stream" ? "stream-up" : "packet-up", 4);
-    if (mode == "isolation") {
-        auto inbounds = Json::parse(ReadFile(node.root.Path() / "inbounds.json"));
-        auto second = inbounds.at(0); second["tag"] = "isolated-in"; second["port"] = extra; inbounds.push_back(second);
-        WriteJson(node.root.Path(), "inbounds.json", inbounds);
-        auto routing = Json::parse(ReadFile(node.root.Path() / "routing.json"));
-        routing["rules"].at(0)["inboundTag"].push_back("isolated-in");
-        WriteJson(node.root.Path(), "routing.json", routing);
-    }
-    PatchConfig(node.root.Path(), [](Json& config) {
-        config["workers"] = 4; config["log"]["loglevel"] = "debug";
+    PatchConfig(node.root.Path(), [&](Json& config) {
+        if (mode == "isolation") {
+            auto& inbounds = config.at("inbounds");
+            auto second = inbounds.at(0);
+            second["tag"] = "isolated-in";
+            second["port"] = extra;
+            inbounds.push_back(std::move(second));
+            config.at("routing").at("rules").at(0).at("inboundTag").push_back("isolated-in");
+        }
+        config["log"]["logLevel"] = "debug";
         config["timeouts"]["handshake"] = 15; config["timeouts"]["connIdle"] = 30;
     });
     node.Start();

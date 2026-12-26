@@ -56,7 +56,7 @@ struct WorkerRuntimeConfig {
 class Worker {
 public:
     // coordinator 是整个 Worker 池共享的有界全局准入协调器，必须由调用方提供
-    // （运行在主控事件循环上）；构造即完成本 Worker 的路由登记。
+    // （运行在独立准入事件循环上）；构造即完成本 Worker 的路由登记。
     Worker(uint32_t id, net::io_context& io_context,
            const WorkerRuntimeConfig& runtime_config, StatsShard& stats,
            app::DNSWorker& dns_worker,

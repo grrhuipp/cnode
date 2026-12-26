@@ -4,9 +4,8 @@
 #include "common/target_address.hpp"
 #include "proxy/ss_cipher.hpp"
 #include "transport/hysteria_wire.hpp"
-#include <openssl/mem.h>
-
 #include <openssl/aes.h>
+#include <openssl/mem.h>
 
 #include <algorithm>
 #include <array>
@@ -23,6 +22,7 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
 namespace proxy {
 class AnyTlsPaddingScheme;
 struct VlessEncryptionConfig;
@@ -68,10 +68,6 @@ struct PreparedKeyBytes {
     }
 };
 
-struct AnyTlsInboundSettings {
-    std::shared_ptr<const proxy::AnyTlsPaddingScheme> padding_scheme;
-};
-
 struct ShadowsocksInboundSettings {
     proxy::SsCipherInfo cipher{};
     PreparedKeyBytes identity_key;
@@ -82,11 +78,10 @@ struct VlessInboundSettings {
     std::shared_ptr<const proxy::VlessEncryptionConfig> decryption;
 };
 
+// A datagram association retains the immutable prepared configuration as
+// part of its identity, across publications and until replay state expires.
 using PreparedInboundSettings = std::variant<
-    std::monostate,
-    AnyTlsInboundSettings,
-    ShadowsocksInboundSettings,
-    VlessInboundSettings,
+    std::shared_ptr<const proxy::AnyTlsPaddingScheme>, ShadowsocksInboundSettings, VlessInboundSettings,
     transport::HysteriaSettings>;
 
 struct BuildRequest {

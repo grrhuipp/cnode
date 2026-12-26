@@ -107,13 +107,6 @@ void Settle(net::io_context& io) {
     io.run_for(50ms);
 }
 
-::transport::StreamSettings GrpcSettings() {
-    ::transport::StreamSettings settings;
-    settings.network_mode = transport::NetworkMode::Grpc;
-    settings.grpc.service_name = "fixture";
-    return ::transport::NormalizeStreamSettings(settings);
-}
-
 struct WireFrame {
     uint8_t type = 0;
     uint8_t flags = 0;
@@ -222,7 +215,7 @@ TEST(Http2FlowControl, ClientWaitsForPeerWindows) {
     dialed.connect(acceptor.local_endpoint());
     acceptor.accept(server);
     auto raw = std::make_unique<::transport::TcpStream>(std::move(dialed));
-    const auto settings = GrpcSettings();
+    const auto settings = Http2FixtureSettings("grpc");
     const std::string payload(200000, 'x');
     std::unique_ptr<::transport::AsyncStream> stream;
     bool written = false;
@@ -280,7 +273,7 @@ TEST(Http2FlowControl, ClientWaitsForPeerWindows) {
 struct ParkedWriterClient {
     explicit ParkedWriterClient(net::io_context& io, std::optional<uint32_t> recv_window = kDefaultWindow)
         : io_(io), acceptor(io, {net::ip::address_v4::loopback(), 0}), dialed(io), server(io) {
-        settings.grpc.initial_window_size = recv_window;
+        settings.EnsureGrpc().initial_window_size = recv_window;
         dialed.connect(acceptor.local_endpoint());
         acceptor.accept(server);
         auto client = [this, raw = std::make_unique<::transport::TcpStream>(std::move(dialed))]()
@@ -324,7 +317,7 @@ struct ParkedWriterClient {
     ::tcp::acceptor acceptor;
     ::tcp::socket dialed;
     ::tcp::socket server;
-    ::transport::StreamSettings settings = GrpcSettings();
+    ::transport::StreamSettings settings = Http2FixtureSettings("grpc");
     std::string payload = std::string(200000, 'x');
     std::unique_ptr<::transport::AsyncStream> stream;
     std::exception_ptr writer_failure;
@@ -451,7 +444,7 @@ TEST(Http2FlowControl, ServerWaitsForPeerWindows) {
     acceptor.accept(accepted);
     auto raw = std::make_unique<::transport::TcpStream>(std::move(accepted));
     auto sink = std::make_shared<WritingSink>(io, 100000);
-    const auto settings = GrpcSettings();
+    const auto settings = Http2FixtureSettings("grpc");
     bool returned = false;
     std::exception_ptr failure;
     auto build = [&]() -> net::awaitable<void> {

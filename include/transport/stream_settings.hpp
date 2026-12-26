@@ -15,9 +15,11 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tl/expected.hpp>
+#include <variant>
 #include <vector>
 
 namespace transport {
@@ -311,6 +313,7 @@ struct TlsConfig {
     std::string cert_file;              // 证书链文件路径
     std::string key_file;               // 私钥文件路径
     std::string ca_file;                // CA 证书（可选，用于客户端验证）
+    bool self_signed = false;           // 显式允许入站使用自动续期自签证书
     // Loaded from the three paths above by LoadTlsPemMaterial; null when none
     // is configured.
     std::shared_ptr<const TlsPemMaterial> pem;
@@ -356,6 +359,7 @@ struct RealityConfig {
     RealityShortId short_id{};
     std::string spider_x;
     std::shared_ptr<const RealityMldsa65PublicKey> mldsa65_verify;
+    std::vector<std::string> alpn;
 
     RealityConfig() = default;
     RealityConfig(const RealityConfig&) = default;
@@ -411,29 +415,37 @@ struct RealityConfig {
                public_key == other.public_key &&
                CRYPTO_memcmp(short_id.data(), other.short_id.data(), short_id.size()) == 0 &&
                spider_x == other.spider_x &&
-               verify_equal;
+               verify_equal &&
+               alpn == other.alpn;
     }
 };
 
+struct TcpConfig {
+    bool operator==(const TcpConfig&) const = default;
+};
+
+using TransportConfigVariant = std::variant<
+    TcpConfig,
+    WsConfig,
+    HttpUpgradeConfig,
+    HttpConfig,
+    GrpcConfig,
+    XHttpConfig>;
+
+using SecurityConfigVariant = std::variant<
+    std::monostate,
+    TlsConfig,
+    RealityConfig>;
+
 // ============================================================================
-// StreamSettings - 传输层 + 安全层组合配置
+// StreamSettings - 传输层 × 安全层互斥 variant 聚合
 //
-// network × security 自由组合；REALITY 按 Xray 生态约束只与 raw/tcp、grpc、
-// xhttp 组合。network_mode 决定下方哪一个传输子配置生效，security_mode
-// 决定 tls 或 reality 是否生效；其余子配置保持默认值且不被读取。
+// 传输和安全模式由活动配置类型决定，不单独保存可与配置矛盾的枚举。
 // ============================================================================
 struct StreamSettings {
+    TransportConfigVariant transport{TcpConfig{}};
+    SecurityConfigVariant security{std::monostate{}};
 
-    TlsConfig tls;
-    RealityConfig reality;
-    WsConfig  ws;
-    HttpUpgradeConfig http_upgrade;
-    HttpConfig http;
-    GrpcConfig grpc;
-    XHttpConfig xhttp;
-
-    NetworkMode  network_mode  = NetworkMode::Tcp;
-    SecurityMode security_mode = SecurityMode::None;
     // True when the protocol above raw TCP+TLS/REALITY may invoke EnableRawRead()
     // (VLESS Vision cmd2). Defers kernel TLS offload until DisableRawRead().
     bool allow_raw_read = false;
@@ -441,26 +453,124 @@ struct StreamSettings {
     // layer; empty means derive it from the dial address.
     std::string configured_http_host;
     // Configuration-prepared, read-only security shared by all Workers.
-    // Not part of wire configuration identity; rebuild on config changes.
     std::shared_ptr<const TransportSecurity> prepared_security;
 
-    bool IsTls() const noexcept { return security_mode == SecurityMode::Tls; }
-    bool IsReality() const noexcept { return security_mode == SecurityMode::Reality; }
-    bool IsTlsLike() const noexcept { return IsTls() || IsReality(); }
-    bool IsWs() const noexcept { return network_mode == NetworkMode::Ws; }
-    bool IsHttpUpgrade() const noexcept { return network_mode == NetworkMode::HttpUpgrade; }
-    bool IsHttp() const noexcept { return network_mode == NetworkMode::Http; }
-    bool IsGrpc() const noexcept { return network_mode == NetworkMode::Grpc; }
-    bool IsXHttp() const noexcept { return network_mode == NetworkMode::XHttp; }
-    bool IsUnsupported() const noexcept {
-        return network_mode == NetworkMode::Unsupported ||
-               security_mode == SecurityMode::Unsupported;
+    [[nodiscard]] NetworkMode network_mode() const noexcept {
+        if (IsTcp()) return NetworkMode::Tcp;
+        if (IsWs()) return NetworkMode::Ws;
+        if (IsHttpUpgrade()) return NetworkMode::HttpUpgrade;
+        if (IsHttp()) return NetworkMode::Http;
+        if (IsGrpc()) return NetworkMode::Grpc;
+        if (IsXHttp()) return NetworkMode::XHttp;
+        return NetworkMode::Unsupported;
+    }
+
+    void SetNetworkMode(NetworkMode mode) {
+        if (network_mode() == mode) return;
+        switch (mode) {
+            case NetworkMode::Tcp: transport.emplace<TcpConfig>(); return;
+            case NetworkMode::Ws: transport.emplace<WsConfig>(); return;
+            case NetworkMode::HttpUpgrade: transport.emplace<HttpUpgradeConfig>(); return;
+            case NetworkMode::Http: transport.emplace<HttpConfig>(); return;
+            case NetworkMode::Grpc: transport.emplace<GrpcConfig>(); return;
+            case NetworkMode::XHttp: transport.emplace<XHttpConfig>(); return;
+            case NetworkMode::Unsupported:
+                throw std::invalid_argument("unsupported stream network mode");
+        }
+    }
+
+    [[nodiscard]] SecurityMode security_mode() const noexcept {
+        if (IsSecurityNone()) return SecurityMode::None;
+        if (IsTls()) return SecurityMode::Tls;
+        if (IsReality()) return SecurityMode::Reality;
+        return SecurityMode::Unsupported;
+    }
+
+    void SetSecurityMode(SecurityMode mode) {
+        if (security_mode() == mode) return;
+        switch (mode) {
+            case SecurityMode::None: security.emplace<std::monostate>(); return;
+            case SecurityMode::Tls: security.emplace<TlsConfig>(); return;
+            case SecurityMode::Reality: security.emplace<RealityConfig>(); return;
+            case SecurityMode::Unsupported:
+                throw std::invalid_argument("unsupported stream security mode");
+        }
+    }
+
+    [[nodiscard]] bool IsTcp() const noexcept { return std::holds_alternative<TcpConfig>(transport); }
+    [[nodiscard]] bool IsWs() const noexcept { return std::holds_alternative<WsConfig>(transport); }
+    [[nodiscard]] bool IsHttpUpgrade() const noexcept { return std::holds_alternative<HttpUpgradeConfig>(transport); }
+    [[nodiscard]] bool IsHttp() const noexcept { return std::holds_alternative<HttpConfig>(transport); }
+    [[nodiscard]] bool IsGrpc() const noexcept { return std::holds_alternative<GrpcConfig>(transport); }
+    [[nodiscard]] bool IsXHttp() const noexcept { return std::holds_alternative<XHttpConfig>(transport); }
+
+    [[nodiscard]] bool IsSecurityNone() const noexcept { return std::holds_alternative<std::monostate>(security); }
+    [[nodiscard]] bool IsTls() const noexcept { return std::holds_alternative<TlsConfig>(security); }
+    [[nodiscard]] bool IsReality() const noexcept { return std::holds_alternative<RealityConfig>(security); }
+    [[nodiscard]] bool IsTlsLike() const noexcept { return IsTls() || IsReality(); }
+
+    [[nodiscard]] const WsConfig* FindWs() const noexcept { return std::get_if<WsConfig>(&transport); }
+    [[nodiscard]] const HttpUpgradeConfig* FindHttpUpgrade() const noexcept { return std::get_if<HttpUpgradeConfig>(&transport); }
+    [[nodiscard]] const HttpConfig* FindHttp() const noexcept { return std::get_if<HttpConfig>(&transport); }
+    [[nodiscard]] const GrpcConfig* FindGrpc() const noexcept { return std::get_if<GrpcConfig>(&transport); }
+    [[nodiscard]] const XHttpConfig* FindXHttp() const noexcept { return std::get_if<XHttpConfig>(&transport); }
+    [[nodiscard]] XHttpConfig* MutableXHttp() noexcept { return std::get_if<XHttpConfig>(&transport); }
+
+    [[nodiscard]] const XHttpConfig& XHttp() const { return std::get<XHttpConfig>(transport); }
+
+    [[nodiscard]] WsConfig& EnsureWs() {
+        if (auto* p = std::get_if<WsConfig>(&transport)) return *p;
+        return transport.emplace<WsConfig>();
+    }
+    [[nodiscard]] HttpUpgradeConfig& EnsureHttpUpgrade() {
+        if (auto* p = std::get_if<HttpUpgradeConfig>(&transport)) return *p;
+        return transport.emplace<HttpUpgradeConfig>();
+    }
+    [[nodiscard]] HttpConfig& EnsureHttp() {
+        if (auto* p = std::get_if<HttpConfig>(&transport)) return *p;
+        return transport.emplace<HttpConfig>();
+    }
+    [[nodiscard]] GrpcConfig& EnsureGrpc() {
+        if (auto* p = std::get_if<GrpcConfig>(&transport)) return *p;
+        return transport.emplace<GrpcConfig>();
+    }
+    [[nodiscard]] XHttpConfig& EnsureXHttp() {
+        if (auto* p = std::get_if<XHttpConfig>(&transport)) return *p;
+        return transport.emplace<XHttpConfig>();
+    }
+
+    [[nodiscard]] const TlsConfig* FindTls() const noexcept { return std::get_if<TlsConfig>(&security); }
+    [[nodiscard]] TlsConfig* MutableTls() noexcept { return std::get_if<TlsConfig>(&security); }
+    [[nodiscard]] const TlsConfig& Tls() const { return std::get<TlsConfig>(security); }
+    [[nodiscard]] TlsConfig& EnsureTls() {
+        if (auto* p = std::get_if<TlsConfig>(&security)) return *p;
+        return security.emplace<TlsConfig>();
+    }
+
+    [[nodiscard]] const RealityConfig* FindReality() const noexcept { return std::get_if<RealityConfig>(&security); }
+    [[nodiscard]] RealityConfig* MutableReality() noexcept { return std::get_if<RealityConfig>(&security); }
+    [[nodiscard]] const RealityConfig& Reality() const { return std::get<RealityConfig>(security); }
+    [[nodiscard]] RealityConfig& EnsureReality() {
+        if (auto* p = std::get_if<RealityConfig>(&security)) return *p;
+        return security.emplace<RealityConfig>();
+    }
+
+    [[nodiscard]] std::span<const std::string> ConfiguredAlpn() const noexcept {
+        if (const auto* tls = FindTls()) return tls->alpn;
+        if (const auto* reality = FindReality()) return reality->alpn;
+        return {};
+    }
+
+    [[nodiscard]] std::string_view ConfiguredServerName() const noexcept {
+        if (const auto* reality = FindReality()) return reality->server_name;
+        if (const auto* tls = FindTls()) return tls->server_name;
+        return {};
     }
 
     [[nodiscard]] std::string_view NetworkName() const noexcept {
-        return IsHttp() && http.force_http2 ? "h2" : NetworkModeName(network_mode);
+        if (const auto* http = FindHttp(); http && http->force_http2) return "h2";
+        return NetworkModeName(network_mode());
     }
-
 };
 
 struct XHttpDownloadSettings {
@@ -472,18 +582,15 @@ struct XHttpDownloadSettings {
 
 struct OutboundStreamDefaults {
     bool require_tls = false;
-    std::string_view fallback_server_name;
-    bool allow_insecure = false;
-    std::span<const std::string> alpn;
+    std::string_view fallback_server_name{};
 };
 
-// Cold-path value transformations. The source remains unchanged, including
-// when normalization or default construction fails to allocate.
-[[nodiscard]] StreamSettings NormalizeStreamSettings(const StreamSettings& source);
+// Cold path: callers can pass a copy or transfer their parsed configuration.
+[[nodiscard]] StreamSettings NormalizeStreamSettings(StreamSettings settings);
 // The one network-name classification (case-insensitive) used by normalization;
 // lets builders select the transport sub-config before normalizing once.
 [[nodiscard]] NetworkMode ParseNetworkMode(std::string_view network) noexcept;
-// Concrete XHTTP client mode; auto follows Xray-core: downloadSettings →
+// Requires settings.IsXHttp(). Auto follows Xray-core: downloadSettings →
 // stream-up, REALITY → stream-one, TLS without an http/1.1-only ALPN →
 // stream-up, otherwise packet-up. Never returns XHttpMode::Auto.
 [[nodiscard]] XHttpMode ResolveXHttpOutboundMode(const StreamSettings& settings) noexcept;

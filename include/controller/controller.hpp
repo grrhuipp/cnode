@@ -27,7 +27,7 @@ class Worker;
 }  // namespace app
 namespace infra {
 
-struct PanelConfig;
+struct PanelNodeRuntimeConfig;
 
 }  // namespace infra
 
@@ -49,7 +49,7 @@ public:
     Controller(Controller&&) = delete;
     Controller& operator=(Controller&&) = delete;
 
-    void AddPanel(std::unique_ptr<api::API> panel, const infra::PanelConfig& panel_config);
+    void AddPanel(std::unique_ptr<api::API> panel, const infra::PanelNodeRuntimeConfig& node_config);
     // Register a static inbound's listener binding so control-plane endpoint
     // conflict checks cover both static inbounds and panel nodes uniformly.
     void AddStaticEndpoint(const app::PortBinding& binding);

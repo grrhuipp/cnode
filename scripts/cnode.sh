@@ -1,10 +1,9 @@
-#!/bin/sh
+#!/bin/bash
 
 # cnode 一键部署脚本
 # 用法: bash <(curl -sL <url>) -name xxx -api_host xxx -api_key xxx -node_id 1,2 -node_type vmess
-# 无参数时更新二进制和 geodata，并迁移 timeouts.idle；部署模式添加/覆盖一个 panel，
-# 其余已有配置保留，
-# 指定 URL 的 sidecar 文件会覆盖下载。
+# 无参数时更新二进制和 geodata；部署模式按名称创建或更新 panel 及其对应协议的 nodes[] 节点组，
+# 指定 URL 的配置片段文件会下载并自动登记至 config.json 的 includes。
 
 ALLOWED_OPTIONS="name api_host api_key node_id node_type dns tls_enable tls_cert tls_key outbound_url route_url inbound_url v debug_file"
 REQUIRED_OPTIONS="name api_host api_key node_id node_type"
@@ -13,6 +12,8 @@ INSTALL_DIR="/opt/cnode"
 CONFIG_DIR="$INSTALL_DIR/config"
 BIN_PATH="$INSTALL_DIR/cnode"
 SERVICE_NAME="cnode"
+SERVICE_DIR="/etc/systemd/system"
+SERVICE_FILE="$SERVICE_DIR/$SERVICE_NAME.service"
 REPO="grrhuipp/cnode"
 LOG_DIR="$INSTALL_DIR/log"
 CONFIG_JSON="$CONFIG_DIR/config.json"
@@ -33,7 +34,7 @@ usage() {
     echo ""
     echo "可选选项:"
     echo "  -dns <ip>              DNS 服务器（默认使用系统 /etc/resolv.conf）"
-    echo "  -tls_enable true       启用 TLS（trojan 需要）"
+    echo "  -tls_enable true       启用节点 TLS（未指定证书对时显式使用自签证书）"
     echo "  -tls_cert <path>       TLS 证书路径"
     echo "  -tls_key <path>        TLS 私钥路径"
     echo "  -outbound_url <url>    远程 outbounds.json 下载地址（指定则覆盖下载）"
@@ -45,6 +46,11 @@ usage() {
 }
 
 parse_options() {
+    local opt allowed valid
+    DEPLOY=0
+    for opt in $ALLOWED_OPTIONS; do
+        unset "$opt"
+    done
     while [ $# -gt 0 ]; do
         case "$1" in
             -*)
@@ -61,11 +67,15 @@ parse_options() {
                     usage
                 fi
                 shift
-                if [ $# -eq 0 ]; then
+                if [ $# -eq 0 ] || [ -z "$1" ]; then
                     echo "选项 -$opt 缺少参数"
                     usage
                 fi
-                eval "$opt=\$1"
+                printf -v "$opt" '%s' "$1"
+                case "$opt" in
+                    v|debug_file) ;;
+                    *) DEPLOY=1 ;;
+                esac
                 ;;
             *)
                 echo "无法识别的参数: $1"
@@ -76,34 +86,30 @@ parse_options() {
     done
 }
 
-has_deploy_options() {
-    for req in $REQUIRED_OPTIONS; do
-        eval "value=\$$req"
-        if [ -n "$value" ]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
 validate_deploy_inputs() {
-    if ! printf '%s\n' "$node_id" | grep -Eq '^[1-9][0-9]*(,[1-9][0-9]*)*$'; then
-        echo "错误: -node_id 必须是正整数或逗号分隔的正整数列表（例如 1 或 1,2）: $node_id" >&2
+    if ! [[ $node_id =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]]; then
+        echo "错误: -node_id 必须是正整数或逗号分隔的正整数列表（例如 1 或 1,2）。" >&2
         return 1
     fi
-    if ! NODE_ID_JSON=$(printf '%s\n' "$node_id" | tr ',' '\n' | jq -s -e '
-        if length == 0 or any(.[]; type != "number" or . < 1 or . > 2147483647 or floor != .)
-            or (unique | length) != length then
-            error("invalid node_id")
-        else . end
-    ' 2>/dev/null); then
-        echo "错误: -node_id 包含重复或超出 int32 范围的节点 ID: $node_id" >&2
-        return 1
-    fi
-    if [ -n "$dns" ] && ! printf '%s\n' "$dns" | grep -Eq '^[0-9A-Fa-f:.%\[\]]+$'; then
-        echo "错误: 无效的 -dns 参数: $dns" >&2
-        return 1
-    fi
+    case "${tls_enable:-false}" in
+        true)
+            if { [ -n "$tls_cert" ] && [ -z "$tls_key" ]; } ||
+                { [ -z "$tls_cert" ] && [ -n "$tls_key" ]; }; then
+                echo "错误: -tls_cert 与 -tls_key 必须成对指定。" >&2
+                return 1
+            fi
+            ;;
+        false)
+            if [ -n "$tls_cert" ] || [ -n "$tls_key" ]; then
+                echo "错误: 指定证书时必须使用 -tls_enable true。" >&2
+                return 1
+            fi
+            ;;
+        *)
+            echo "错误: -tls_enable 仅支持 true/false。" >&2
+            return 1
+            ;;
+    esac
 }
 
 # ============================================================================
@@ -215,15 +221,40 @@ prepare_geodata() {
 # systemd 服务
 # ============================================================================
 
-install_service() {
-    cat > "/etc/systemd/system/$SERVICE_NAME.service" <<EOF
+prepare_service() {
+    local revision staged old_command="ExecStart=$BIN_PATH --config-dir $CONFIG_DIR"
+    revision=$(file_revision "$SERVICE_FILE") || return 1
+    if [ "$revision" = missing ]; then
+        [ "$DEPLOY" -eq 1 ] || return 0
+    else
+        # 只替换旧安装器生成的启动行，不重写用户自定义的服务。
+        grep -Fxq "$old_command" "$SERVICE_FILE"
+        case $? in
+            0) ;;
+            1) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    SERVICE_STAGE=$(mktemp -d "$SERVICE_DIR/.cnode-update.XXXXXX") || return 1
+    staged="$SERVICE_STAGE/$SERVICE_NAME.service"
+    printf '%s\n' "$revision" > "$staged.before" || return 1
+    if [ "$revision" != missing ]; then
+        awk -v old="$old_command" \
+            -v current="ExecStart=$BIN_PATH -c $CONFIG_JSON" \
+            '{print ($0 == old ? current : $0)}' "$SERVICE_FILE" > "$staged.new" &&
+            cp --attributes-only --preserve=mode,ownership "$SERVICE_FILE" "$staged.new"
+        return $?
+    fi
+
+    NEW_SERVICE=1
+    cat > "$staged.new" <<EOF || return 1
 [Unit]
 Description=cnode proxy server
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=$BIN_PATH --config-dir $CONFIG_DIR
+ExecStart=$BIN_PATH -c $CONFIG_JSON
 Restart=always
 RestartSec=5
 LimitNOFILE=1048576
@@ -232,9 +263,7 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
 
-    systemctl daemon-reload
-    systemctl enable "$SERVICE_NAME"
-    echo "systemd 服务已创建: $SERVICE_NAME"
+    chmod 0644 "$staged.new"
 }
 
 # ============================================================================
@@ -242,206 +271,143 @@ EOF
 # ============================================================================
 
 write_default_config_template() {
-    DNS_SERVERS_LINE=""
-    if [ -n "$dns" ]; then
-        DNS_SERVERS_LINE="    \"servers\": [\"$dns\"],
-"
-    fi
-    cat > "$1" <<EOF
-{
-  "log": {
-    "loglevel": "info",
-    "access": "$LOG_DIR/access.log",
-    "error": "$LOG_DIR/error.log",
-    "logDir": "$LOG_DIR"
-  },
-  "workers": 0,
-  "dns": {
-${DNS_SERVERS_LINE}    "timeout": 5,
-    "cacheSize": 10240,
-    "minTTL": 60,
-    "maxTTL": 3600
-  },
-  "timeouts": {
-    "handshake": 60,
-    "dial": 10,
-    "write": 30,
-    "connIdle": 300
-  },
-  "panels": []
-}
-EOF
-    chmod 0600 "$1"
+    jq -n --arg dir "$LOG_DIR" --arg dns "$dns" '{
+        log: {logLevel: "info", access: ($dir + "/access.log"), error: ($dir + "/error.log"), logDir: $dir},
+        workers: 0,
+        dns: {timeout: 5, cacheSize: 10240, minTtl: 60, maxTtl: 3600},
+        timeouts: {handshake: 60, dial: 10, write: 30, connIdle: 300},
+        panels: []
+    } | if $dns != "" then .dns.servers = [$dns] else . end' > "$1"
 }
 
-prepare_sidecar() {
-    [ -n "$1" ] || return 0
-    echo "下载 $2: $1"
-    if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 \
-        "$1" -o "$CONFIG_STAGE/$2.new" \
-        || ! jq -e . "$CONFIG_STAGE/$2.new" >/dev/null 2>&1 \
-        || ! chmod 0644 "$CONFIG_STAGE/$2.new"; then
-        rm -f "$CONFIG_STAGE/$2.new"
-        echo "错误: $2 下载失败或不是有效 JSON，保留原文件。" >&2
+prepare_fragment() {
+    local staged="$CONFIG_STAGE/$2.json" target="$CONFIG_DIR/$2.json" revision
+    revision=$(file_revision "$target") || return 1
+    printf '%s\n' "$revision" > "$staged.before" || return 1
+    echo "下载 $2.json"
+    # 只检查 URL 与集合的对应关系。保留原始字节，让 cnode 看到包括重复键在内的完整输入。
+    if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 -o "$staged.new" -- "$1" ||
+        ! jq -e --arg section "$2" 'type == "object" and keys == [$section]' "$staged.new" >/dev/null; then
+        echo "错误: $2.json 下载失败或不是包含 $2 的配置片段对象。" >&2
         return 1
     fi
+    if [ "$revision" = missing ]; then
+        chmod 0600 "$staged.new"
+    else
+        cp --attributes-only --preserve=mode,ownership "$target" "$staged.new"
+    fi
 }
 
-prepare_sidecars() {
-    [ "$DEPLOY" -eq 1 ] || return 0
-    prepare_sidecar "$inbound_url" inbounds.json &&
-    prepare_sidecar "$outbound_url" outbounds.json &&
-    prepare_sidecar "$route_url" routing.json
-}
-
-# ============================================================================
-# 配置文件校验
-# ============================================================================
-
-inspect_config_json() {
-    # 普通 jq 对象会吞掉同名键；从流事件检查每个打开的对象，再重建原文档。
-    jq -n --stream --argjson migrate "$2" '
-        def checked_events(events):
-            foreach events as $event ([];
-                $event[0] as $path |
-                if ($event | length) == 1 then .[:(($path | length) - 1)]
-                else
-                    reduce range(([(length - 1), 0] | max); ($path | length)) as $i (.;
-                        $path[$i] as $key |
-                        if ($key | type) == "string" then
-                            ($key | ascii_downcase) as $folded |
-                            if .[$i][$folded] then error("config.json 中存在重复或大小写冲突的字段")
-                            else .[$i][$folded] = true end
-                        else .[$i] = {} end)
-                end;
-                $event);
-        def uint32:
-            type == "number" and . >= 0 and . <= 4294967295 and floor == .;
-        [fromstream(checked_events(inputs))] |
-        if length != 1 or (.[0] | type) != "object" then
-            error("config.json 必须包含一个 JSON 对象")
-        else .[0] end |
-        if any(to_entries[] | select(.key | ascii_downcase | IN("log", "dns", "limits"));
-            .value | type != "object") then
-            error("log、dns 和 limits 必须是对象")
-        else . end |
-        if any(to_entries[] | select(.key | ascii_downcase == "panels");
-            .value | type != "array" or any(.[]; type != "object")) then
-            error("panels 必须是对象数组")
-        else . end |
-        (keys_unsorted | map(select(ascii_downcase == "timeouts")) | .[0]) as $timeouts |
-        if $timeouts == null then empty
-        elif (.[$timeouts] | type) != "object" then error("timeouts 必须是对象")
+stage_panel_upsert() {
+    local source="$1"
+    shift
+    # 只修改唯一匹配的组，保留其他组的相对次序以及已有的组级覆盖项。
+    jq -e --arg name "$name" --arg host "$api_host" --arg key "$api_key" \
+        --arg ids "$node_id" --arg type "$node_type" \
+        --arg tls "$tls_enable" --arg cert "$tls_cert" --arg private_key "$tls_key" \
+        --args '
+        ($type | ascii_downcase) as $protocol |
+        ({nodeIds: ($ids | split(",") | map(tonumber)), nodeType: $protocol} |
+            if $tls == "false" then .tls = {enabled: false}
+            elif $tls == "true" then
+                .tls = (if $cert == "" then {enabled: true, selfSigned: true}
+                        else {enabled: true, certFile: $cert, keyFile: $private_key} end)
+            else . end) as $group |
+        if any(.panels[]?; .name == $name) then
+            (.panels[] | select(.name == $name)) |= (
+                .apiHost = $host | .key = $key |
+                [.nodes | to_entries[] | select((.value.nodeType | ascii_downcase) == $protocol) | .key] as $matches |
+                if ($matches | length) > 1 then error("同一面板存在多个同协议节点组，无法唯一定位")
+                elif ($matches | length) == 1 then .nodes[$matches[0]] += $group
+                else .nodes += [$group] end
+            )
         else
-            .[$timeouts] as $settings |
-            ($settings | keys_unsorted | map(select(ascii_downcase == "idle")) | .[0]) as $idle |
-            if any($settings | to_entries[] | select(.key | ascii_downcase |
-                    IN("handshake", "dial", "write", "connidle", "uplinkonly", "downlinkonly"));
-                    .value | ((uint32 and (tostring | test("^[0-9]+$"))) | not)) then
-                error("timeouts 字段必须是 uint32 整数")
-            elif $idle == null then empty
-            elif any($settings | keys_unsorted[]; ascii_downcase == "connidle") then
-                error("timeouts 同时包含 idle 和 connIdle")
-            elif ($settings[$idle] | uint32 | not) or $settings[$idle] == 0 then
-                error("timeouts.idle 必须是 uint32 正整数")
-            elif $migrate then
-                .[$timeouts] |= with_entries(
-                    if .key == $idle then .key = "connIdle" | .value |= floor else . end)
-            else empty end
-        end
-    ' "$1"
+            .panels += [{name: $name, type: "V2board", apiHost: $host, key: $key,
+                         listenIp: "auto", sendThrough: "auto", enableDns: true, nodes: [$group]}]
+        end |
+        if ($ARGS.positional | length) > 0 then .includes += $ARGS.positional else . end
+    ' "$@" < "$source" > "$CONFIG_STAGE/config.json.new" || return 1
+    if [ "$CONFIG_REVISION" = missing ]; then
+        chmod 0600 "$CONFIG_STAGE/config.json.new"
+    else
+        cp --attributes-only --preserve=mode,ownership "$source" "$CONFIG_STAGE/config.json.new"
+    fi
 }
+
+check_config() (
+    # 与 systemd 默认工作目录一致；证书等相对路径不依赖执行脚本时所在的目录。
+    cd / || exit 1
+    if ! timeout 60 "$INSTALL_STAGE/cnode.new" --check "$@"; then
+        echo "错误: 候选版本配置校验失败，保留现有文件。" >&2
+        exit 1
+    fi
+)
 
 prepare_config() {
-    CONFIG_REVISION=$(file_revision "$CONFIG_JSON") || return 1
+    local source="$CONFIG_STAGE/config.json.old" entry section url target index found
+    local -a paths=() additions=() check_options=()
     if [ "$CONFIG_REVISION" = missing ]; then
-        if [ "$DEPLOY" -eq 1 ]; then
-            write_default_config_template "$CONFIG_STAGE/config.json.base" || return 1
-        else
-            return 0
-        fi
+        source="$CONFIG_STAGE/config.json.base"
+        write_default_config_template "$source" || return 1
     else
-        if ! cp -p "$CONFIG_JSON" "$CONFIG_STAGE/config.json.old" \
-            || ! inspect_config_json "$CONFIG_STAGE/config.json.old" true > "$CONFIG_STAGE/config.json.new"; then
-            echo "错误: 无法验证或迁移 config.json，保留现有文件。" >&2
-            return 1
+        # 此时只读取路径，不用 jq 重写任何待验证的文档。
+        jq -j --arg base "$CONFIG_DIR/" '
+            .includes[]? | (if index("\u0000") != null then error("includes 路径含有 NUL")
+                            elif startswith("/") then . else $base + . end), "\u0000"
+        ' "$source" > "$CONFIG_STAGE/includes" || return 1
+        while IFS= read -r -d '' entry; do
+            paths+=("$entry")
+        done < "$CONFIG_STAGE/includes"
+        # 允许向尚无节点的合法配置首次添加面板。最终检查始终禁用测试入站。
+        if [ "$DEPLOY" -eq 1 ]; then
+            timeout 60 jq -ne '
+                any(inputs; (.panels | length) > 0 or (.inbounds | length) > 0)
+            ' "$source" "${paths[@]}" >/dev/null
+            case $? in
+                0) ;;
+                1) check_options+=(--test) ;;
+                *) return 1 ;;
+            esac
         fi
-        config_still_current || return 1
-        if [ -s "$CONFIG_STAGE/config.json.new" ]; then
-            MIGRATED_CONN_IDLE=1
-            cp --attributes-only --preserve=mode,ownership \
-                "$CONFIG_STAGE/config.json.old" "$CONFIG_STAGE/config.json.new" || return 1
-        else
-            rm -f "$CONFIG_STAGE/config.json.new"
-        fi
+        config_still_current && check_config "${check_options[@]}" -c "$CONFIG_JSON" &&
+            config_still_current || return 1
     fi
 
     if [ "$DEPLOY" -eq 1 ]; then
-        stage_panel_upsert || return 1
-    fi
-}
-
-# ============================================================================
-# 暂存添加/覆盖 panel
-# ============================================================================
-
-stage_panel_upsert() {
-    PANEL_JSON=$(jq -n \
-        --arg name "$name" \
-        --arg api_host "$api_host" \
-        --arg api_key "$api_key" \
-        --argjson node_ids "$NODE_ID_JSON" \
-        --arg node_type "$node_type" \
-        '{
-            name: $name,
-            type: "V2board",
-            apiHost: $api_host,
-            key: $api_key,
-            nodeIDs: $node_ids,
-            nodeType: $node_type,
-            listenIP: "auto",
-            sendIP: "auto",
-            enableDNS: true,
-            tlsEnable: false,
-            tlsCert: "",
-            tlsKey: ""
-        }') || return 1
-
-    if [ "$tls_enable" = "true" ]; then
-        PANEL_JSON=$(printf '%s\n' "$PANEL_JSON" | jq \
-            --arg cert "$tls_cert" \
-            --arg key  "$tls_key" \
-            '.tlsEnable = true
-             | if $cert != "" then .tlsCert = $cert else . end
-             | if $key  != "" then .tlsKey = $key else . end') || return 1
+        for section in inbounds outbounds routing; do
+            case "$section" in
+                inbounds) url="$inbound_url" ;;
+                outbounds) url="$outbound_url" ;;
+                routing) url="$route_url" ;;
+            esac
+            [ -n "$url" ] || continue
+            prepare_fragment "$url" "$section" || return 1
+            target=$(realpath -- "$CONFIG_DIR/$section.json") || return 1
+            found=0
+            for index in "${!paths[@]}"; do
+                IFS= read -r -d '' entry < <(realpath -ez -- "${paths[$index]}") || return 1
+                if [ "$entry" = "$target" ]; then
+                    paths[$index]="$CONFIG_STAGE/$section.json.new"
+                    found=1
+                    break
+                fi
+            done
+            if [ "$found" -eq 0 ]; then
+                additions+=("$section.json")
+                paths+=("$CONFIG_STAGE/$section.json.new")
+            fi
+        done
+        stage_panel_upsert "$source" "${additions[@]}" || return 1
+        source="$CONFIG_STAGE/config.json.new"
     fi
 
-    if [ -f "$CONFIG_STAGE/config.json.new" ]; then
-        PANEL_SOURCE="$CONFIG_STAGE/config.json.new"
-    elif [ -f "$CONFIG_STAGE/config.json.old" ]; then
-        PANEL_SOURCE="$CONFIG_STAGE/config.json.old"
-    else
-        PANEL_SOURCE="$CONFIG_STAGE/config.json.base"
-    fi
-
-    # Match keys case-insensitively, preserving unrelated spelling; panel name is case-sensitive.
-    if ! jq --arg name "$name" --argjson panel "$PANEL_JSON" '
-        (keys_unsorted | map(select(ascii_downcase == "panels")) | .[0] // "panels") as $key |
-        .[$key] = [(.[$key] // [])[] |
-            select((with_entries(.key |= ascii_downcase) | .name) != $name)] + [$panel]
-    ' "$PANEL_SOURCE" > "$CONFIG_STAGE/config.json.panel" \
-        || ! inspect_config_json "$CONFIG_STAGE/config.json.panel" false >/dev/null; then
-        echo "错误: panel 配置生成或校验失败，保留原文件。" >&2
-        return 1
-    fi
-
-    if [ -f "$CONFIG_STAGE/config.json.old" ]; then
-        cp --attributes-only --preserve=mode,ownership \
-            "$CONFIG_STAGE/config.json.old" "$CONFIG_STAGE/config.json.panel" || return 1
-    else
-        chmod 0600 "$CONFIG_STAGE/config.json.panel" || return 1
-    fi
-    mv -f "$CONFIG_STAGE/config.json.panel" "$CONFIG_STAGE/config.json.new" || return 1
+    # 检查副本与候选 geo 同目录；仅副本把原有相对路径定位到线上目录、下载项定位到暂存文件。
+    prepare_geodata &&
+        ln "$CONFIG_STAGE/geoip.dat.new" "$CONFIG_STAGE/geoip.dat" &&
+        ln "$CONFIG_STAGE/geosite.dat.new" "$CONFIG_STAGE/geosite.dat" &&
+        jq -e --args 'if has("includes") then .includes = $ARGS.positional else . end' \
+            "${paths[@]}" < "$source" > "$CONFIG_STAGE/config.json" &&
+        check_config -c "$CONFIG_STAGE/config.json"
 }
 
 # ============================================================================
@@ -474,6 +440,7 @@ file_revision() {
 update_paths() {
     case "$1" in
         cnode|cnode-linux-amd64.debug) TARGET="$INSTALL_DIR/$1"; STAGED="$INSTALL_STAGE/$1" ;;
+        "$SERVICE_NAME.service") TARGET="$SERVICE_FILE"; STAGED="$SERVICE_STAGE/$1" ;;
         *) TARGET="$CONFIG_DIR/$1"; STAGED="$CONFIG_STAGE/$1" ;;
     esac
 }
@@ -493,10 +460,20 @@ config_still_current() {
 }
 
 plan_update() {
-    for FILE in cnode geoip.dat geosite.dat cnode-linux-amd64.debug config.json inbounds.json outbounds.json routing.json; do
+    for FILE in cnode geoip.dat geosite.dat cnode-linux-amd64.debug inbounds.json outbounds.json routing.json config.json "$SERVICE_NAME.service"; do
+        if [ "$FILE" = "$SERVICE_NAME.service" ] && [ -z "$SERVICE_STAGE" ]; then
+            continue
+        fi
         update_paths "$FILE"
         [ -f "$STAGED.new" ] || continue
         BEFORE=$(file_revision "$TARGET") || return 1
+        if [ -f "$STAGED.before" ]; then
+            IFS= read -r EXPECTED < "$STAGED.before" || return 1
+            if [ "$BEFORE" != "$EXPECTED" ]; then
+                echo "错误: $FILE 在准备期间变更，保留现有文件。" >&2
+                return 1
+            fi
+        fi
         if { [ "$FILE" != cnode ] || [ -x "$TARGET" ]; } && [ "$BEFORE" != missing ] &&
             cmp -s "$STAGED.new" "$TARGET"; then
             continue
@@ -531,11 +508,6 @@ publish_update() {
         fi
         config_still_current || return 1
     done
-    if [ "$MIGRATED_CONN_IDLE" -eq 1 ] && [ -f "$CONFIG_STAGE/config.json.after" ] &&
-        [ -f "$CONFIG_STAGE/config.json.old" ]; then
-        MIGRATION_BACKUP=$(mktemp "$CONFIG_JSON.before-connIdle.XXXXXX") || return 1
-        cp -p "$CONFIG_STAGE/config.json.old" "$MIGRATION_BACKUP" || return 1
-    fi
 }
 
 restart_service() {
@@ -547,6 +519,12 @@ abort_update() {
     trap '' HUP INT TERM
     ROLLBACK_FAILED=0
     RECOVERY_CONFIG="$CONFIG_REVISION"
+    if [ "$RESTART_ATTEMPTED" -eq 1 ] && [ "$WAS_ACTIVE" -eq 0 ]; then
+        systemctl stop "$SERVICE_NAME" || ROLLBACK_FAILED=1
+    fi
+    if [ "$ENABLE_ATTEMPTED" -eq 1 ]; then
+        systemctl disable "$SERVICE_NAME" || ROLLBACK_FAILED=1
+    fi
     for FILE in $ATTEMPTED_FILES; do
         update_paths "$FILE"
         [ ! -e "$STAGED.new" ] || continue
@@ -569,6 +547,9 @@ abort_update() {
             mv -fT "$STAGED.old" "$TARGET" || ROLLBACK_FAILED=1
         fi
     done
+    if [ "$RELOAD_ATTEMPTED" -eq 1 ]; then
+        systemctl daemon-reload || ROLLBACK_FAILED=1
+    fi
     if [ "$RESTART_ATTEMPTED" -eq 1 ] && [ "$WAS_ACTIVE" -eq 1 ]; then
         if [ "$ROLLBACK_FAILED" -eq 1 ] ||
             ! CURRENT_CONFIG=$(file_revision "$CONFIG_JSON") || [ "$CURRENT_CONFIG" != "$RECOVERY_CONFIG" ] ||
@@ -580,20 +561,15 @@ abort_update() {
             echo "错误: 旧文件已恢复，但服务恢复失败；请检查 journalctl -u $SERVICE_NAME。" >&2
             ROLLBACK_FAILED=1
         fi
-    elif [ "$RESTART_ATTEMPTED" -eq 1 ]; then
-        systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
     fi
     if [ "$ROLLBACK_FAILED" -eq 0 ]; then
-        if [ -n "$MIGRATION_BACKUP" ]; then
-            rm -f "$MIGRATION_BACKUP" || ROLLBACK_FAILED=1
-        fi
-        rm -rf "$INSTALL_STAGE" "$CONFIG_STAGE" || ROLLBACK_FAILED=1
+        rm -rf "$INSTALL_STAGE" "$CONFIG_STAGE" ${SERVICE_STAGE:+"$SERVICE_STAGE"} || ROLLBACK_FAILED=1
         if [ "$ROLLBACK_FAILED" -eq 0 ] && [ -n "$ATTEMPTED_FILES" ]; then
             echo "更新已回滚，恢复原文件。" >&2
         fi
     fi
     if [ "$ROLLBACK_FAILED" -eq 1 ]; then
-        echo "错误: 更新恢复未完成，请检查暂存目录 $INSTALL_STAGE 和 $CONFIG_STAGE。" >&2
+        echo "错误: 更新恢复未完成，请检查暂存目录 $INSTALL_STAGE $CONFIG_STAGE $SERVICE_STAGE。" >&2
     fi
     exit 1
 }
@@ -607,8 +583,10 @@ update_installation() {
         return 1
     fi
     CONFIG_REVISION=""
-    MIGRATION_BACKUP=""
-    MIGRATED_CONN_IDLE=0
+    SERVICE_STAGE=""
+    NEW_SERVICE=0
+    RELOAD_ATTEMPTED=0
+    ENABLE_ATTEMPTED=0
     CHANGED_FILES=""
     ATTEMPTED_FILES=""
     RUNTIME_CHANGED=0
@@ -619,12 +597,24 @@ update_installation() {
     if [ "$DEPLOY" -eq 1 ]; then
         mkdir -p "$LOG_DIR" || exit 1
     fi
+    CONFIG_REVISION=$(file_revision "$CONFIG_JSON") || exit 1
+    if [ "$CONFIG_REVISION" != missing ]; then
+        cp -p "$CONFIG_JSON" "$CONFIG_STAGE/config.json.old" && config_still_current || exit 1
+    elif [ "$DEPLOY" -eq 0 ]; then
+        echo "错误: 未找到 $CONFIG_JSON，无法校验并更新现有部署。" >&2
+        exit 1
+    fi
     install_dependency curl curl || exit 1
-    prepare_config && prepare_sidecars && prepare_binary && prepare_geodata &&
+    prepare_binary && prepare_config && prepare_service &&
         config_still_current && plan_update && publish_update || exit 1
 
-    if [ "$DEPLOY" -eq 1 ] && [ ! -f "/etc/systemd/system/$SERVICE_NAME.service" ]; then
-        install_service || exit 1
+    if [ -n "$SERVICE_STAGE" ]; then
+        RELOAD_ATTEMPTED=1
+        systemctl daemon-reload || exit 1
+        if [ "$NEW_SERVICE" -eq 1 ]; then
+            ENABLE_ATTEMPTED=1
+            systemctl enable "$SERVICE_NAME" || exit 1
+        fi
     fi
 
     if [ "$DEPLOY" -eq 1 ] || { [ "$WAS_ACTIVE" -eq 1 ] && [ "$RUNTIME_CHANGED" -eq 1 ] &&
@@ -638,15 +628,12 @@ update_installation() {
     fi
     config_still_current || exit 1
     trap - 0 HUP INT TERM
-    if ! rm -rf "$INSTALL_STAGE" "$CONFIG_STAGE"; then
+    if ! rm -rf "$INSTALL_STAGE" "$CONFIG_STAGE" ${SERVICE_STAGE:+"$SERVICE_STAGE"}; then
         echo "错误: 更新已提交，但无法清理暂存目录。" >&2
         return 1
     fi
-    if [ -n "$MIGRATION_BACKUP" ]; then
-        echo "已迁移 timeouts.idle -> timeouts.connIdle；原配置备份: $MIGRATION_BACKUP"
-    fi
     if [ "$DEPLOY" -eq 1 ]; then
-        echo "已添加/更新 panel: $name (nodeType=$node_type, NodeIDs=$node_id)"
+        echo "已添加/更新 panel: $name (nodeType=$node_type, nodeIds=$node_id)"
     elif [ -n "$CHANGED_FILES" ]; then
         echo "更新完成:$CHANGED_FILES"
     else
@@ -668,13 +655,10 @@ main() {
             exit 1
             ;;
     esac
-    DEPLOY=0
     WAS_ACTIVE=0
-    if has_deploy_options; then
-        DEPLOY=1
+    if [ "$DEPLOY" -eq 1 ]; then
         for req in $REQUIRED_OPTIONS; do
-            eval "value=\$$req"
-            if [ -z "$value" ]; then
+            if [ -z "${!req}" ]; then
                 echo "缺少必填选项: -$req"
                 usage
             fi

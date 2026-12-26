@@ -135,9 +135,6 @@ void RegisterTrojanOutbound() {
             cfg, settings->server,
             ::transport::OutboundStreamDefaults{
                 .require_tls = true,
-                .fallback_server_name = settings->server_name,
-                .allow_insecure = settings->allow_insecure,
-                .alpn = settings->alpn,
             });
 
         return ::app::PreparedOutboundProxy{

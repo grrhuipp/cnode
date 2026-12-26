@@ -116,7 +116,7 @@ struct VmessSession {
                 request->target,
                 std::move(request->forwarded)});
         if (!co_await ::proxy::RegisterSessionIfNew(
-                context.admission.coordinator, *request->user, request->body_key, request->body_iv)) {
+                *request->user, request->body_key, request->body_iv)) {
             // Replay is not a credential failure: it never feeds the ban table.
             constexpr std::string_view reason = "session replay admission rejected";
             co_return tl::unexpected(std::move(bound).Reject(reason, common::ErrorCode::PERMISSION_DENIED));

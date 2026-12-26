@@ -22,7 +22,12 @@ std::string FixtureKey(std::string_view hex) {
     return encoded;
 }
 void Deadlines(Node& node, unsigned handshake) {
-    PatchConfig(node.root.Path(), [&](Json& config) { config["timeouts"]["handshake"] = handshake; config["timeouts"]["write"] = 30; config["timeouts"]["connIdle"] = 30; config["log"]["loglevel"] = "debug"; });
+    PatchConfig(node.root.Path(), [&](Json& config) {
+        config["timeouts"]["handshake"] = handshake;
+        config["timeouts"]["write"] = 30;
+        config["timeouts"]["connIdle"] = 30;
+        config["log"]["logLevel"] = "debug";
+    });
 }
 class Http2H1Deadline : public testing::TestWithParam<std::string> {};
 TEST_P(Http2H1Deadline, IncompleteProxyExpiresButActiveTransportOutlivesHandshake) {
@@ -390,16 +395,20 @@ TEST(Http2EncryptedDeadline, ExpiredChildReturnsQuotaBeforeBlockedSiblingResumes
     });
     Socket probe_reservation = Socket::ReserveTcp(); const auto probe_port = probe_reservation.Port();
     Node server, client; server.Setup("xhttp", false, "packet-up");
-    auto inbounds = Json::parse(ReadFile(server.root.Path() / "inbounds.json"));
-    // RFC 7748 section 6.1 public fixture vector, never deployment keys.
-    inbounds.at(0)["settings"]["decryption"] = "mlkem768x25519plus.native.0s." +
-        FixtureKey("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
-    auto probe = inbounds.at(0); probe["tag"] = "probe-in"; probe["port"] = probe_port; probe["settings"] = Protocol(); probe.erase("streamSettings"); inbounds.push_back(probe);
-    WriteJson(server.root.Path(), "inbounds.json", inbounds); Deadlines(server, 8);
-    auto routing = Json::parse(ReadFile(server.root.Path() / "routing.json"));
-    routing["rules"].at(0)["inboundTag"].push_back("probe-in");
-    WriteJson(server.root.Path(), "routing.json", routing);
-    PatchConfig(server.root.Path(), [](Json& config) { config["limits"] = {{"maxConnections", 3}, {"maxConnectionsPerIP", 3}}; });
+    PatchConfig(server.root.Path(), [probe_port](Json& config) {
+        auto& inbounds = config.at("inbounds");
+        auto probe = inbounds.at(0);
+        probe["tag"] = "probe-in";
+        probe["port"] = probe_port;
+        probe.erase("streamSettings");
+        // RFC 7748 section 6.1 public fixture vector, never deployment keys.
+        inbounds.at(0)["settings"]["decryption"] = "mlkem768x25519plus.native.0s." +
+            FixtureKey("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        inbounds.push_back(std::move(probe));
+        config.at("routing").at("rules").at(0).at("inboundTag").push_back("probe-in");
+        config["limits"] = {{"maxConnections", 3}, {"maxConnectionsPerIp", 3}};
+    });
+    Deadlines(server, 8);
     server.Start();
     Peer peer(server.port, false, "xhttp"); int receive_buffer = 65536; setsockopt(peer.wire.Fd(), SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
     EncryptedBridge bridge(server.port);

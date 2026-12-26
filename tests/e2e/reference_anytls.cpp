@@ -35,7 +35,7 @@ TEST_P(AnyTlsReference, FinAndRecoveryReuseOnePhysicalConnection) {
             {"address", "127.0.0.1"}, {"port", bridge.Port()}, {"password", "secret"}, {"minIdleSession", 1}}},
             {"streamSettings", TlsSettings(false)}});
     }
-    Child cnode({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "cnode.log");
+    Child cnode({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "cnode.log");
     for (size_t number = 0; number != 2; ++number) {
         auto socket = Connect(front_port);
         if (reference_client) { Socks(socket, target.Port()); socket.Write("request!"); }

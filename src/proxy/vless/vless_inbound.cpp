@@ -449,11 +449,6 @@ proxy::VlessInboundHandler<Encrypted>::VlessInboundHandler(
 
 
 namespace {
-[[nodiscard]] const ::app::VlessInboundSettings* GetVlessSettings(
-    const ::app::BuildRequest& req) noexcept {
-    return req.settings ? std::get_if<::app::VlessInboundSettings>(req.settings.get()) : nullptr;
-}
-
 [[nodiscard]] std::optional<::app::PreparedVlessUser>
 BuildPreparedVlessUser(const ::infra::InboundUserSpec& spec) {
     auto uuid_bytes = ::proxy::ParseUuidBytes(spec.credential);
@@ -479,7 +474,7 @@ void RegisterVlessInbound() {
         [](const ::app::AdmissionEnvironment& environment,
            const ::app::BuildRequest& req)
             -> std::unique_ptr<::proxy::Inbound> {
-            const auto* settings = GetVlessSettings(req);
+            const auto* settings = std::get_if<app::VlessInboundSettings>(req.settings.get());
             if (!settings) {
                 return nullptr;
             }
@@ -496,9 +491,15 @@ void RegisterVlessInbound() {
            transport::StreamSettings& stream_settings)
             -> std::optional<std::shared_ptr<
                 const ::app::PreparedInboundSettings>> {
-            ::app::VlessInboundSettings settings;
+            const ::infra::VlessInboundSpec empty_spec{};
+            const auto* spec = std::get_if<::infra::VlessInboundSpec>(&config);
+            if (!spec && !std::holds_alternative<std::monostate>(config)) {
+                return std::nullopt;
+            }
+            const auto& effective = spec ? *spec : empty_spec;
+            app::VlessInboundSettings settings;
             auto parsed = ::proxy::ParseVlessServerDecryption(
-                config.vless_decryption);
+                effective.decryption);
             if (!parsed) {
                 LOG_WARN("VLESS inbound '{}': invalid decryption: {}",
                          tag,
@@ -510,11 +511,11 @@ void RegisterVlessInbound() {
                 settings.decryption =
                     std::make_shared<const ::proxy::VlessEncryptionConfig>(
                         std::move(**parsed));
-            } else if (stream_settings.network_mode == ::transport::NetworkMode::Tcp &&
+            } else if (stream_settings.IsTcp() &&
                        stream_settings.IsTlsLike()) {
                 stream_settings.allow_raw_read = true;
             }
-            return std::make_shared<const ::app::PreparedInboundSettings>(std::move(settings));
+            return std::make_shared<const app::PreparedInboundSettings>(std::move(settings));
         };
 
     // Decryption settings are validated once by prepare_settings; inbound

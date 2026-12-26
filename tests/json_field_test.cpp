@@ -2,6 +2,7 @@
 
 #include "infra/json.hpp"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -14,6 +15,19 @@ namespace {
 
 ::infra::object ParseObject(std::string_view body) {
     return ::infra::parse(body).as_object();
+}
+
+TEST(JsonField, MissingExactFieldAndUnknownSpellingAreDistinct) {
+    constexpr std::array<std::string_view, 1> allowed{"camelFlag"};
+    for (const auto json : {R"({"CamelFlag":true})", R"({"camel_flag":false})",
+                            R"({"camelFlag\u0000suffix":false})"}) {
+        SCOPED_TRACE(json);
+        const auto source = ParseObject(json);
+        const auto field = infra::ParseJsonBool(source, "camelFlag");
+        ASSERT_TRUE(field);
+        EXPECT_FALSE(field->has_value());
+        EXPECT_THROW(infra::RejectUnknownKeys(source, allowed, "settings"), std::invalid_argument);
+    }
 }
 
 TEST(JsonField, Bool) {

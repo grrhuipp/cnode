@@ -1,4 +1,4 @@
-#include "transport/tls_stream.hpp"
+#include "tls_stream.hpp"
 #include "transport/tcp_stream.hpp"
 #include "ktls.hpp"
 #include "reality_tls.hpp"
@@ -572,6 +572,58 @@ net::awaitable<void> TlsStream::Impl::Write(
     if (failure) {
         std::rethrow_exception(failure);
     }
+}
+
+void InitializeTlsIo() {
+    TlsStream::InitializeIo();
+}
+
+std::shared_ptr<SslContext> AcquireHttpsClientContext() {
+    static std::weak_ptr<SslContext> shared;
+    if (auto context = shared.lock()) return context;
+    TlsStream::InitializeIo();
+    auto created = SslContext::CreateClient(TlsConfig{});
+    if (!created) {
+        throw std::runtime_error("failed to initialize HTTPS client TLS context");
+    }
+    std::shared_ptr<SslContext> context(std::move(created));
+    shared = context;
+    return context;
+}
+
+net::awaitable<ClientTlsHandshakeResult> HandshakeClientTlsStream(
+    std::unique_ptr<TcpStream> inner,
+    const SslContext& context,
+    std::string_view server_identity,
+    std::chrono::seconds timeout) {
+    auto tls = std::make_unique<TlsStream>(std::move(inner), context, false);
+    if (!tls->SetServerIdentity(server_identity)) {
+        tls->Close();
+        co_return ClientTlsHandshakeResult{
+            .status = ClientTlsHandshakeStatus::InvalidServerIdentity,
+            .stream = nullptr,
+        };
+    }
+    (void)tls->StartPhaseDeadline(timeout);
+    bool shook = false;
+    try {
+        shook = co_await tls->Handshake();
+    } catch (...) {
+        tls->ClearPhaseDeadline();
+        throw;
+    }
+    tls->ClearPhaseDeadline();
+    if (!shook) {
+        tls->Close();
+        co_return ClientTlsHandshakeResult{
+            .status = ClientTlsHandshakeStatus::HandshakeFailed,
+            .stream = nullptr,
+        };
+    }
+    co_return ClientTlsHandshakeResult{
+        .status = ClientTlsHandshakeStatus::Ok,
+        .stream = std::move(tls),
+    };
 }
 
 void TlsStream::InitializeIo() {

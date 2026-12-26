@@ -40,9 +40,6 @@ struct ShadowsocksSettings {
 struct TrojanSettings {
     transport::OutboundServer server;
     std::string password;
-    std::string server_name;
-    bool allow_insecure = false;
-    std::vector<std::string> alpn;
 };
 
 enum class PacketEncoding : uint8_t { None, PacketAddr, Xudp };

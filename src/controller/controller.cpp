@@ -43,63 +43,100 @@ namespace controller {
 namespace {
 
 [[nodiscard]] transport::StreamSettings MapPanelStreamSettings(
-    const infra::PanelConfig& panel_config,
+    const infra::PanelNodeRuntimeConfig& panel_config,
     const api::NodeInfo& node_config) {
+    const auto network_mode = transport::ParseNetworkMode(node_config.TransportProtocol);
+    if (network_mode == transport::NetworkMode::Unsupported) {
+        throw std::invalid_argument("panel inbound has unsupported stream settings");
+    }
     transport::StreamSettings stream;
-    stream.network_mode = transport::ParseNetworkMode(node_config.TransportProtocol);
-    stream.http.force_http2 = common::EqualsAsciiCI(node_config.TransportProtocol, "h2");
+    stream.SetNetworkMode(network_mode);
 
     // The panel permits local TLS termination; the protocol's registered
     // requirement and node setting decide whether this inbound uses it.
     if (node_config.EnableReality) {
-        stream.security_mode = transport::SecurityMode::Reality;
-        stream.reality = node_config.Reality;
+        stream.EnsureReality() = node_config.Reality;
     } else if (ShouldEnableInboundTls(panel_config, node_config)) {
-        stream.security_mode = transport::SecurityMode::Tls;
-        stream.tls.cert_file = panel_config.TLSCert;
-        stream.tls.key_file = panel_config.TLSKey;
-        stream.tls.server_name = node_config.TLSServerName;
-        stream.tls.pem = panel_config.TLSPem;
+        auto& tls = stream.EnsureTls();
+        tls.self_signed = panel_config.tls.self_signed;
+        tls.cert_file = panel_config.tls.cert_file;
+        tls.key_file = panel_config.tls.key_file;
+        tls.server_name = node_config.TLSServerName;
+        tls.pem = panel_config.tls.pem;
     }
 
     // Fill the transport sub-config first: normalization derives cached
     // fields (gRPC request path, XHTTP path, Host) from it.
-    switch (stream.network_mode) {
-    case transport::NetworkMode::Ws:
-        stream.ws.path = node_config.Path;
+    switch (network_mode) {
+    case transport::NetworkMode::Ws: {
+        auto& ws = stream.EnsureWs();
+        ws.path = node_config.Path;
         if (!node_config.Host.empty()) {
-            stream.ws.headers.emplace(
-                "host",
-                node_config.Host);
+            ws.headers.emplace("host", node_config.Host);
         }
         break;
-    case transport::NetworkMode::HttpUpgrade:
-        stream.http_upgrade.path = node_config.Path;
-        stream.http_upgrade.host = node_config.Host;
+    }
+    case transport::NetworkMode::HttpUpgrade: {
+        auto& upgrade = stream.EnsureHttpUpgrade();
+        upgrade.path = node_config.Path;
+        upgrade.host = node_config.Host;
         break;
-    case transport::NetworkMode::Http:
-        stream.http.path = node_config.Path;
-        stream.http.host = node_config.Host;
+    }
+    case transport::NetworkMode::Http: {
+        auto& http = stream.EnsureHttp();
+        http.path = node_config.Path;
+        http.host = node_config.Host;
+        http.force_http2 = common::EqualsAsciiCI(node_config.TransportProtocol, "h2");
         break;
-    case transport::NetworkMode::Grpc:
-        stream.grpc.service_name = node_config.ServiceName;
-        stream.grpc.authority = node_config.Host;
+    }
+    case transport::NetworkMode::Grpc: {
+        auto& grpc = stream.EnsureGrpc();
+        grpc.service_name = node_config.ServiceName;
+        grpc.authority = node_config.Host;
         break;
-    case transport::NetworkMode::XHttp:
-        stream.xhttp.path = node_config.Path;
-        stream.xhttp.host = node_config.Host;
+    }
+    case transport::NetworkMode::XHttp: {
+        auto& xhttp = stream.EnsureXHttp();
+        xhttp.path = node_config.Path;
+        xhttp.host = node_config.Host;
         break;
+    }
     default:
         break;
     }
 
-    stream = transport::NormalizeStreamSettings(stream);
-    if (stream.network_mode == transport::NetworkMode::Unsupported ||
-        stream.security_mode == transport::SecurityMode::Unsupported) {
-        throw std::invalid_argument("panel inbound has unsupported stream settings");
-    }
-    return stream;
+    return transport::NormalizeStreamSettings(std::move(stream));
 }
+
+[[nodiscard]] infra::InboundProtocolSettings MapPanelProtocolSettings(
+    const api::NodeInfo& node_config) {
+    if (node_config.NodeType == common::kShadowsocks) {
+        return infra::ShadowsocksInboundSpec{
+            .method = node_config.CypherMethod,
+            .server_key = node_config.ShadowsocksServerKey,
+            .ss2022_user_key = infra::Ss2022UserKey::UuidDerived,
+        };
+    }
+    if (node_config.NodeType == common::kVless) {
+        return infra::VlessInboundSpec{
+            .decryption = std::string(common::kNone),
+        };
+    }
+    if (node_config.NodeType == common::kAnyTLS) {
+        return infra::AnyTlsInboundSpec{
+            .padding_scheme = node_config.PaddingScheme,
+        };
+    }
+    if (node_config.NodeType == common::kHysteria ||
+        node_config.NodeType == common::kHysteria2) {
+        return infra::HysteriaInboundSpec{
+            .up_mbps = node_config.HysteriaUpMbps,
+            .down_mbps = node_config.HysteriaDownMbps,
+        };
+    }
+    return std::monostate{};
+}
+
 }  // namespace
 
 std::vector<infra::InboundUserSpec> MapPanelUsers(
@@ -121,31 +158,24 @@ std::vector<infra::InboundUserSpec> MapPanelUsers(
 }
 
 infra::InboundSpec MapPanelInbound(
-    const infra::PanelConfig& panel_config,
+    const infra::PanelNodeRuntimeConfig& panel_config,
     const api::NodeInfo& node_config,
     std::span<const api::UserInfo> users) {
-    const int node_id = panel_config.NodeIDs.Front();
+    const int node_id = panel_config.node_id;
     std::string tag = common::BuildPanelNodeTag(
-        panel_config.Name, node_id, node_config.NodeType, node_config.Port);
+        panel_config.panel_name, node_id, node_config.NodeType, node_config.Port);
     std::vector<std::string> all_tags{tag, std::string(common::kNode)};
     routing::OutboundSelectionPolicy outbound_policy{routing::RouteWithFallback(tag)};
     return infra::InboundSpec{
         .tag = std::move(tag),
         .all_tags = std::move(all_tags),
-        .accounting_key = common::BuildPanelNodeAccountingKey(panel_config.Name, node_id),
+        .accounting_key = common::BuildPanelNodeAccountingKey(
+            panel_config.panel_name, panel_config.node_type, node_id),
         .protocol = node_config.NodeType,
-        .listen = panel_config.ListenIP,
+        .listen = panel_config.listen_ip,
         .port = node_config.Port,
-        .proxy_protocol = panel_config.ProxyProtocol,
-        .settings = infra::InboundProtocolSettings{
-            .method = node_config.CypherMethod,
-            .identity_password = node_config.ShadowsocksServerKey,
-            .ss2022_user_key = infra::Ss2022UserKey::UuidDerived,
-            .padding_scheme = node_config.PaddingScheme,
-            .vless_decryption = std::string(common::kNone),
-            .hysteria_up_mbps = node_config.HysteriaUpMbps,
-            .hysteria_down_mbps = node_config.HysteriaDownMbps,
-        },
+        .proxy_protocol = panel_config.proxy_protocol,
+        .settings = MapPanelProtocolSettings(node_config),
         .users = MapPanelUsers(node_config, users),
         .stream_settings = MapPanelStreamSettings(panel_config, node_config),
         .sniffing = routing::SniffConfig{},
@@ -161,7 +191,7 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
          const std::vector<std::unique_ptr<app::Worker>>& workers,
          app::TcpProbeListeners& probes);
 
-    void AddPanel(std::unique_ptr<api::API> panel, const infra::PanelConfig& panel_config);
+    void AddPanel(std::unique_ptr<api::API> panel, const infra::PanelNodeRuntimeConfig& node_config);
     void AddStaticEndpoint(const app::PortBinding& binding);
     void Start();
     void RequestStop() noexcept;
@@ -201,11 +231,11 @@ struct controller::Controller::Impl : std::enable_shared_from_this<controller::C
         uint64_t bytes_down   = 0;
     };
     struct PanelRuntime {
-        PanelRuntime(std::unique_ptr<api::API> api, const infra::PanelConfig& source,
+        PanelRuntime(std::unique_ptr<api::API> api, const infra::PanelNodeRuntimeConfig& source,
                      controller::NodeMutationGate& gate, net::any_io_executor executor);
 
         const std::unique_ptr<api::API> client;
-        const infra::PanelConfig config;
+        const infra::PanelNodeRuntimeConfig config;
         const int node_id;
         const infra::PanelLogContext log_context;
         const std::string accounting_key;
@@ -252,17 +282,16 @@ net::awaitable<std::invoke_result_t<Function&>> RunPreparation(
 
 [[nodiscard]] app::PreparedOutboundConfig BuildPanelAutoOutbound(
     const std::string& tag,
-    const infra::PanelConfig& panel_config) {
-    const auto strategy = panel_config.EnableDNS
-        ? panel_config.DNSType
+    const infra::PanelNodeRuntimeConfig& panel_config) {
+    const auto strategy = panel_config.enable_dns
+        ? panel_config.dns_type
         : proxy::DomainStrategy::AsIs;
     infra::OutboundSourceConfig source{
         .tag = tag,
         .protocol = std::string(common::kFreedom),
         .settings = infra::FreedomSettings{.domain_strategy = strategy},
         .stream_settings = {},
-        // The panel sendIP is the auto outbound Handler's sendThrough.
-        .send_through = panel_config.SendIP,
+        .send_through = panel_config.send_through,
         .passthrough = false,
     };
     auto prepared = app::PrepareOutboundConfig(source);
@@ -274,7 +303,7 @@ net::awaitable<std::invoke_result_t<Function&>> RunPreparation(
 
 // 索引在后台生成；只有和最新全局目录合并时才需要发布权。
 [[nodiscard]] NodeCandidate PrepareNodeCandidate(
-    const infra::PanelConfig& panel_config,
+    const infra::PanelNodeRuntimeConfig& panel_config,
     const std::shared_ptr<const controller::NodeSnapshot>& old_state,
     api::NodeInfoFetchResult config_result,
     api::UserListFetchResult users_result,
@@ -317,9 +346,9 @@ net::awaitable<std::invoke_result_t<Function&>> RunPreparation(
 }
 
 std::unique_ptr<api::API> ValidatePanelRuntimeArgs(
-    std::unique_ptr<api::API> api, const infra::PanelConfig& source) {
-    if (!api || source.Name.empty() || source.NodeIDs.Values().size() != 1) {
-        throw std::invalid_argument("panel runtime requires a client, a name and one node ID");
+    std::unique_ptr<api::API> api, const infra::PanelNodeRuntimeConfig& source) {
+    if (!api || source.panel_name.empty() || source.node_id <= 0) {
+        throw std::invalid_argument("panel runtime requires a client, a panel name and a positive node ID");
     }
     return api;
 }
@@ -378,7 +407,7 @@ public:
             users = app::UserStore::StageTagUsers(plan.tag, index, removal);
         }
         app::ThrowIfStopping(stopping_);
-        if (plan.inbound) probes_.ReserveRequired(plan.inbound->binding);
+        if (plan.inbound) co_await probes_.ReserveRequired(plan.inbound->binding);
         const std::shared_ptr<const app::Publication> gate = pending.gate;
         const auto prepared = co_await app::PreparePublicationOnWorkers(
             workers_, gate, plan, users, stopping_);
@@ -396,7 +425,8 @@ public:
         co_await app::FinishPublicationOnWorkers(
             io_context_.get_executor(), workers_, *pending.gate, stopping_);
         if (pending.InboundChanged()) {
-            probes_.Finish(pending.previous ? std::string_view(pending.previous->tag) : std::string_view{},
+            co_await probes_.Finish(
+                pending.previous ? std::string_view(pending.previous->tag) : std::string_view{},
                 pending.candidate->inbound->binding, pending.quic_families, committed);
         }
     }
@@ -421,8 +451,8 @@ Controller::Controller(net::io_context& io_context,
 Controller::~Controller() = default;
 
 void Controller::AddPanel(std::unique_ptr<api::API> panel,
-                          const infra::PanelConfig& panel_config) {
-    impl_->AddPanel(std::move(panel), panel_config);
+                          const infra::PanelNodeRuntimeConfig& node_config) {
+    impl_->AddPanel(std::move(panel), node_config);
 }
 
 void Controller::AddStaticEndpoint(const app::PortBinding& binding) {
@@ -457,22 +487,23 @@ Controller::Impl::Impl(net::io_context& io_context,
     , probes_(probes) {}
 
 Controller::Impl::PanelRuntime::PanelRuntime(
-    std::unique_ptr<api::API> api, const infra::PanelConfig& source,
+    std::unique_ptr<api::API> api, const infra::PanelNodeRuntimeConfig& source,
     controller::NodeMutationGate& gate, net::any_io_executor executor)
     : client(ValidatePanelRuntimeArgs(std::move(api), source))
     , config(source)
-    , node_id(config.NodeIDs.Front())
-    , log_context{config.Name, config.APIHost, node_id, config.NodeType}
-    , accounting_key(common::BuildPanelNodeAccountingKey(config.Name, node_id))
+    , node_id(config.node_id)
+    , log_context{config.panel_name, config.api_host, node_id, config.node_type}
+    , accounting_key(common::BuildPanelNodeAccountingKey(
+          config.panel_name, config.node_type, node_id))
     , mutation(gate, executor)
     , push_schedule(std::move(executor)) {}
 
 void Controller::Impl::AddPanel(std::unique_ptr<api::API> panel,
-                                const infra::PanelConfig& panel_config) {
+                                const infra::PanelNodeRuntimeConfig& node_config) {
     app::ThrowIfStopping(stopping_);
     // Construct the complete entity before publishing it to the owner.
     auto runtime = std::make_unique<PanelRuntime>(
-        std::move(panel), panel_config, node_mutations_, io_context_.get_executor());
+        std::move(panel), node_config, node_mutations_, io_context_.get_executor());
     panels_.push_back(std::move(runtime));
 }
 
@@ -504,8 +535,8 @@ void Controller::Impl::Start() {
             const std::string_view suffix = kind == LoopKind::Pull
                 ? "pull"
                 : (kind == LoopKind::Push ? "push" : "status");
-            const auto name = std::format("{}/{} {}",
-                panel->config.Name, panel->node_id, suffix);
+            const auto name = std::format("{}/{}/{} {}",
+                panel->config.panel_name, panel->config.node_type, panel->node_id, suffix);
             auto self = shared_from_this();
             auto loop = std::make_shared<common::MonitorLoop>(
                 io_context_.get_executor(), name,
@@ -569,9 +600,11 @@ std::vector<Controller::NodeStatsInfo> Controller::Impl::GetNodeStats() const {
         const auto& state = *panel->node.committed;
 
         NodeStatsInfo info;
-        info.panel_name  = panel->config.Name;
-        info.panel_host  = panel->config.APIHost;
-        info.node_type   = panel->config.NodeType;
+        info.panel_name  = panel->config.panel_name;
+        info.panel_host  = panel->config.api_host;
+        info.node_type   = state.config.NodeType.empty()
+            ? panel->config.node_type
+            : state.config.NodeType;
         info.node_id     = panel->node_id;
         info.network      = std::string(ResolvedNodeNetwork(state));
         info.port       = state.config.Port;
@@ -743,8 +776,8 @@ net::awaitable<void> Controller::Impl::NodeInfoMonitor(PanelRuntime& panel) {
         for (const auto& other : panels_) {
             if (other.get() != &panel && other->node.ConflictsWithEndpoint(candidate_claim)) {
                 throw std::runtime_error(std::format(
-                    "panel listener endpoint conflict owner={}/{} port={}",
-                    other->config.Name, other->node_id, candidate_claim.port));
+                    "panel listener endpoint conflict owner={}/{}/{} port={}",
+                    other->config.panel_name, other->config.node_type, other->node_id, candidate_claim.port));
             }
         }
     }
@@ -772,7 +805,7 @@ void Controller::Impl::LogPanelStatus(const PanelRuntime& panel) const {
 
     if (!panel.node.committed) {
         LOG_PANEL_INFO(log_context, "Panel status: state={} inbound={} protocol={}",
-            state_text, runtime_text, panel.config.NodeType);
+            state_text, runtime_text, panel.config.node_type);
         return;
     }
 
@@ -834,20 +867,23 @@ net::awaitable<void> Controller::Impl::FlushTraffic() {
         }
         std::vector<api::UserTraffic> traffic;
         try {
-            traffic = panel->traffic_ledger.TakeForReport();
+            traffic = panel->traffic_ledger.PrepareReport();
         } catch (const std::exception& error) {
             if (!failure) failure = std::current_exception();
             LOG_PANEL_ERROR(panel->log_context, "Final traffic aggregation failed: {}", error.what());
             continue;
         }
         if (traffic.empty()) continue;
-        bool accepted = false;
+        auto status = api::TrafficReportStatus::Unsent;
         try {
-            accepted = co_await panel->client->ReportUserTraffic(traffic);
+            status = co_await panel->client->ReportUserTraffic(traffic);
         } catch (const std::exception& error) {
             LOG_PANEL_WARN(panel->log_context, "Final traffic report failed: {}", error.what());
         }
-        if (!accepted) LogDroppedTraffic(panel->log_context, traffic);
+        panel->traffic_ledger.FinishReport(status);
+        if (status != api::TrafficReportStatus::Delivered) {
+            LogDroppedTraffic(panel->log_context, traffic);
+        }
     }
     if (failure) std::rethrow_exception(failure);
 }
@@ -890,33 +926,40 @@ net::awaitable<void> Controller::Impl::UserInfoMonitor(PanelRuntime& panel) {
         co_await net::co_spawn(io_context_, CollectTraffic(panel),
             net::bind_cancellation_slot(net::cancellation_slot{}, net::use_awaitable));
         app::ThrowIfStopping(stopping_);
-        traffic = panel.traffic_ledger.TakeForReport();
+        traffic = panel.traffic_ledger.PrepareReport();
         collected = true;
     } catch (const std::exception& e) {
         if (stopping_) throw;
         LOG_PANEL_WARN(log_context, "Traffic collection failed: operation=push reason={}", e.what());
     }
     app::ThrowIfStopping(stopping_);
-    bool traffic_ok = false;
+    auto report_status = api::TrafficReportStatus::Unsent;
     if (collected) {
         try {
             // An empty push still clears the panel's previous online-user count.
-            traffic_ok = co_await panel.client->ReportUserTraffic(traffic);
+            report_status = co_await panel.client->ReportUserTraffic(traffic);
         } catch (const std::exception& e) {
-            if (stopping_) {
-                LogDroppedTraffic(log_context, traffic);
-                throw;
-            }
+            if (stopping_) throw;
             LOG_PANEL_WARN(log_context, "Traffic report failed: operation=push reason={}", e.what());
         }
-        if (traffic_ok) {
-            for (const auto& user : traffic) {
-                ns.bytes_up += static_cast<uint64_t>(user.Upload);
-                ns.bytes_down += static_cast<uint64_t>(user.Download);
-            }
-            LOG_PANEL_DEBUG(log_context, "Traffic report accepted: users={}", traffic.size());
-        } else {
-            LogDroppedTraffic(log_context, traffic);
+        panel.traffic_ledger.FinishReport(report_status);
+        switch (report_status) {
+            case api::TrafficReportStatus::Delivered:
+                for (const auto& user : traffic) {
+                    ns.bytes_up += static_cast<uint64_t>(user.Upload);
+                    ns.bytes_down += static_cast<uint64_t>(user.Download);
+                }
+                LOG_PANEL_DEBUG(log_context, "Traffic report accepted: users={}", traffic.size());
+                break;
+            case api::TrafficReportStatus::Unsent:
+                if (!traffic.empty()) {
+                    LOG_PANEL_WARN(log_context,
+                        "Traffic report deferred (unsent before write): users={}", traffic.size());
+                }
+                break;
+            case api::TrafficReportStatus::IndeterminateAfterWrite:
+                LogDroppedTraffic(log_context, traffic);
+                break;
         }
     }
     app::ThrowIfStopping(stopping_);
@@ -936,6 +979,7 @@ net::awaitable<void> Controller::Impl::UserInfoMonitor(PanelRuntime& panel) {
         LOG_PANEL_WARN(log_context, "Online report failed: operation=push reason={}", e.what());
     }
 
+    const bool traffic_ok = report_status == api::TrafficReportStatus::Delivered;
     const bool report_ok = traffic_ok && online_ok;
     LOG_PANEL_INFO(log_context,
         "Panel report: state={} operation=push traffic={} traffic_users={} online={} online_users={} devices={}",

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "infra/config.hpp"
+#include "infra/json.hpp"
 #include "proxy/shadowsocks/ss_outbound.hpp"
 #include <array>
 #include <cstring>
@@ -35,6 +37,20 @@ TEST(SsOutboundCredentials, PasswordDerivationPreservesOrdinaryColons) {
     EXPECT_TRUE(Credentials::Prepare(kAes256, "a:b"));
 }
 
+TEST(SsOutboundCredentials, FlatSettingsPreserveBothKeysAcrossMethodNormalization) {
+    const infra::object source{{"address", "example.com"}, {"port", 8388},
+                               {"method", "2022-Blake3-AES-256-GCM"},
+                               {"password", std::string(kIdentity32) + ':' + std::string(kKey32)}};
+    const auto settings = std::get<infra::ShadowsocksSettings>(
+        infra::ParseOutboundSettings("shadowsocks", source));
+    EXPECT_EQ(settings.cipher.type, SsCipherType::AES_256_GCM_2022);
+    const auto credentials = Credentials::Prepare(settings.cipher, settings.password);
+    ASSERT_TRUE(credentials);
+    ASSERT_EQ(credentials->PskChain().size(), 2U);
+    EXPECT_EQ(std::memcmp(credentials->PskChain().front().data(), "fedcba9876543210fedcba9876543210", 32), 0);
+    for (size_t i = 0; i < 32; ++i) EXPECT_EQ(credentials->PskChain().back().bytes[i], i);
+}
+
 TEST(SsOutboundCredentials, PskBytesAndIdentityOrderArePreserved) {
     for (const auto cipher : {kAes128Psk, kAes256Psk, kChaChaPsk}) {
         const auto credentials = Credentials::Prepare(cipher, cipher.key_size == 16 ? kKey16 : kKey32);
@@ -43,12 +59,6 @@ TEST(SsOutboundCredentials, PskBytesAndIdentityOrderArePreserved) {
         ASSERT_EQ(credentials->MasterKey().size, cipher.key_size);
         for (size_t i = 0; i < cipher.key_size; ++i) EXPECT_EQ(credentials->MasterKey().bytes[i], i);
     }
-    const auto credentials = Credentials::Prepare(kAes256Psk,
-        std::string(kIdentity32) + ':' + std::string(kKey32));
-    ASSERT_TRUE(credentials);
-    ASSERT_EQ(credentials->PskChain().size(), 2u);
-    EXPECT_EQ(std::memcmp(credentials->PskChain().front().data(), "fedcba9876543210fedcba9876543210", 32), 0);
-    for (size_t i = 0; i < 32; ++i) EXPECT_EQ(credentials->PskChain().back().bytes[i], i);
     const auto longer = Credentials::Prepare(kAes128Psk,
         std::string(kKey16) + ':' + std::string(kKey16) + ':' + std::string(kKey16));
     ASSERT_TRUE(longer);

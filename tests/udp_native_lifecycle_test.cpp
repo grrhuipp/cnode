@@ -178,7 +178,7 @@ public:
         .protocol = "native-test",
         .stream_settings = {},
         .dispatch_policy = {{}, ::routing::ForceOutbound{"loopback"}}};
-    receiver.stream_settings.security_mode = ::transport::SecurityMode::Tls;
+    receiver.stream_settings.SetSecurityMode(::transport::SecurityMode::Tls);
     return receiver;
 }
 

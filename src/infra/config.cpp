@@ -1,26 +1,30 @@
 #include "infra/config.hpp"
 #include "common/ascii.hpp"
 #include "common/domain_name.hpp"
+#include "common/file_descriptor.hpp"
 #include "common/http_headers.hpp"
 #include "common/ip_address.hpp"
+#include "common/linear_regex.hpp"
 #include "common/target_address.hpp"
 #include "common/constants.hpp"
 #include "infra/json.hpp"
 #include "proxy/anytls_padding.hpp"
 #include "routing/dispatcher.hpp"
-#include "transport/tls_stream.hpp"
+#include "transport/transport_security.hpp"
 #include "infra/log.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
-#include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
 #include <format>
 #include <limits>
 #include <memory>
 #include <optional>
-#include "common/linear_regex.hpp"
+#include <set>
+#include <sys/stat.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -70,14 +74,13 @@ transport::ProxyProtocolMode ParseProxyProtocolMode(
 
 common::QuicBlockMode ParseQuicBlockMode(const infra::value& value) {
     using Mode = common::QuicBlockMode;
-    if (value.is_bool()) return value.as_bool() ? Mode::On : Mode::Off;
     if (value.is_string()) {
         const auto& mode = value.as_string();
         if (common::EqualsAsciiCI(mode, "auto")) return Mode::Auto;
         if (common::EqualsAsciiCI(mode, "on")) return Mode::On;
         if (common::EqualsAsciiCI(mode, "off")) return Mode::Off;
     }
-    throw std::invalid_argument("blockQuic must be auto, on, off or a boolean");
+    throw std::invalid_argument("blockQuic must be \"auto\", \"on\", or \"off\"");
 }
 
 transport::InboundListen ParseInboundListen(
@@ -91,6 +94,9 @@ transport::InboundListen ParseInboundListen(
     }
     if (!value->is_string()) {
         throw std::invalid_argument(std::format("{} must be a string", field_label));
+    }
+    if (value->as_string().empty()) {
+        throw std::invalid_argument(std::format("{} must not be empty", field_label));
     }
     auto parsed = transport::InboundListen::Parse(value->as_string());
     if (!parsed) {
@@ -152,6 +158,9 @@ transport::OutboundBind ParseOutboundBindConfig(
         if (strategy) {
             throw std::invalid_argument(
                 "sendThroughStrategy requires an array sendThrough");
+        }
+        if (value.as_string().empty()) {
+            throw std::invalid_argument("sendThrough must not be empty");
         }
         auto result = transport::OutboundBind::Parse(value.as_string());
         if (!result) {
@@ -215,6 +224,10 @@ std::optional<transport::OutboundBind> ParseOptionalOutboundBind(
 }  // namespace
 
 OutboundSourceConfig OutboundSourceConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 7> kKeys{
+        "tag", "protocol", "settings", "streamSettings",
+        "sendThrough", "sendThroughStrategy", "passthrough"};
+    RejectUnknownKeys(j, kKeys, "outbound");
     OutboundSourceConfig cfg;
 
     cfg.tag = JsonStringOr(j, "tag", "");
@@ -424,10 +437,8 @@ void parse_http_headers(const object& j,
             value = RequireJson(infra::NormalizeHttpAuthority(
                 value, "HTTP header 'host'"));
         }
-        const auto [existing, inserted] = headers.emplace(normalized, value);
-        if (!inserted && existing->second != value) {
-            throw std::invalid_argument(std::format(
-                "HTTP header '{}' has conflicting values", normalized));
+        if (!headers.emplace(normalized, std::move(value)).second) {
+            throw std::invalid_argument(std::format("duplicate HTTP header '{}'", normalized));
         }
     }
 }
@@ -533,28 +544,42 @@ void AppendRoutingPortField(const infra::object& object,
 }
 
 
-} // anonymous namespace
+void ValidatePath(std::string_view path, std::string_view field) {
+    if (path.empty()) {
+        throw std::invalid_argument(std::format("{} must not be empty", field));
+    }
+    if (path.find('\0') != std::string_view::npos) {
+        throw std::invalid_argument(std::format("{} must not contain NUL", field));
+    }
+}
+
+std::string OptionalPath(const object& source, std::string_view field) {
+    auto path = RequireJson(ParseJsonString(source, field));
+    if (!path) return {};
+    ValidatePath(*path, field);
+    return std::move(*path);
+}
+
+}  // namespace
 
 // ============================================================================
 // LogConfig
 // ============================================================================
 LogConfig LogConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 7> kKeys{
+        "logLevel", "logDir", "access", "error", "maxDays", "rotateDaily", "gzip"};
+    RejectUnknownKeys(j, kKeys, "log");
     LogConfig cfg;
-    const auto level_name = common::LowerAscii(JsonStringOr(j, "loglevel", common::kDefaultLevel));
+    const auto level_name = common::LowerAscii(JsonStringOr(j, "logLevel", common::kDefaultLevel));
     const auto level = ParseLogLevel(level_name);
     if (!level) {
         throw std::invalid_argument(std::format(
-            "loglevel '{}' must be none, trace, debug, info, warning, or error", level_name));
+            "logLevel '{}' must be none, trace, debug, info, warning, or error", level_name));
     }
     cfg.level = *level;
 
     const auto path_field = [&](std::string_view name, std::filesystem::path& target) {
-        if (!j.contains(name)) return;
-        auto value = JsonStringOr(j, name, "");
-        if (value.empty()) {
-            throw std::invalid_argument(std::format("{} must not be empty", name));
-        }
-        target = std::move(value);
+        if (auto path = OptionalPath(j, name); !path.empty()) target = std::move(path);
     };
     path_field("logDir", cfg.log_dir);
     path_field("access", cfg.access_path);
@@ -596,6 +621,9 @@ udp::endpoint ParseDnsServer(std::string_view text) {
 }  // namespace
 
 DnsConfig DnsConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 5> kKeys{
+        "servers", "timeout", "cacheSize", "minTtl", "maxTtl"};
+    RejectUnknownKeys(j, kKeys, "dns");
     DnsConfig cfg;
     if (const auto* servers = j.if_contains("servers")) {
         if (!servers->is_array()) {
@@ -615,8 +643,8 @@ DnsConfig DnsConfig::FromJson(const object& j) {
     }
     cfg.timeout    = JsonUint32Or(j, "timeout", cfg.timeout);
     cfg.cache_size = JsonUint32Or(j, "cacheSize", cfg.cache_size);
-    cfg.min_ttl    = JsonUint32Or(j, "minTTL", cfg.min_ttl);
-    cfg.max_ttl    = JsonUint32Or(j, "maxTTL", cfg.max_ttl);
+    cfg.min_ttl    = JsonUint32Or(j, "minTtl", cfg.min_ttl);
+    cfg.max_ttl    = JsonUint32Or(j, "maxTtl", cfg.max_ttl);
     return cfg;
 }
 
@@ -624,10 +652,16 @@ DnsConfig DnsConfig::FromJson(const object& j) {
 // LimitsConfig
 // ============================================================================
 LimitsConfig LimitsConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 3> kKeys{
+        "maxConnections", "maxConnectionsPerIp", "ipBan"};
+    RejectUnknownKeys(j, kKeys, "limits");
     LimitsConfig cfg;
     cfg.max_connections = JsonUint32Or(j, "maxConnections", cfg.max_connections);
-    cfg.max_connections_per_ip = JsonUint32Or(j, "maxConnectionsPerIP", cfg.max_connections_per_ip);
+    cfg.max_connections_per_ip = JsonUint32Or(j, "maxConnectionsPerIp", cfg.max_connections_per_ip);
     if (const auto* ip_ban = RequireJson(ParseJsonObject(j, "ipBan"))) {
+        static constexpr std::array<std::string_view, 4> kIpBanKeys{
+            "enabled", "failureLimit", "windowSeconds", "banSeconds"};
+        RejectUnknownKeys(*ip_ban, kIpBanKeys, "limits.ipBan");
         cfg.ip_ban.enabled = JsonBoolOr(*ip_ban, "enabled", cfg.ip_ban.enabled);
         cfg.ip_ban.failure_limit =
             JsonUint32Or(*ip_ban, "failureLimit", cfg.ip_ban.failure_limit);
@@ -649,6 +683,9 @@ LimitsConfig LimitsConfig::FromJson(const object& j) {
 // TimeoutsConfig
 // ============================================================================
 TimeoutsConfig TimeoutsConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 6> kKeys{
+        "handshake", "dial", "write", "connIdle", "uplinkOnly", "downlinkOnly"};
+    RejectUnknownKeys(j, kKeys, "timeouts");
     TimeoutsConfig cfg;
     cfg.handshake = JsonUint32Or(j, "handshake", cfg.handshake);
     cfg.dial = JsonUint32Or(j, "dial", cfg.dial);
@@ -663,9 +700,11 @@ TimeoutsConfig TimeoutsConfig::FromJson(const object& j) {
 // RouteRuleConfig
 // ============================================================================
 RouteRuleConfig RouteRuleConfig::FromJson(const object& j) {
-    if (common::LowerAscii(JsonStringOr(j, "type", "field")) != "field") {
-        throw std::invalid_argument("routing rule type must be field");
-    }
+    static constexpr std::array<std::string_view, 16> kKeys{
+        "domain", "domainSuffix", "domainKeyword", "domainFull", "domainRegex",
+        "geosite", "ip", "geoip", "port", "sourcePort",
+        "network", "inboundTag", "user", "source", "protocol", "outboundTag"};
+    RejectUnknownKeys(j, kKeys, "routing rule");
     RouteRuleConfig rule;
 
     // 域名匹配 - 处理 xray 格式 (domain 数组可能包含 geosite:xxx, full:xxx 等)
@@ -844,6 +883,8 @@ RouteRuleConfig RouteRuleConfig::FromJson(const object& j) {
 // RoutingConfig
 // ============================================================================
 RoutingConfig RoutingConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 2> kKeys{"domainStrategy", "rules"};
+    RejectUnknownKeys(j, kKeys, "routing");
     RoutingConfig cfg;
     cfg.domain_strategy = ParseRoutingDomainStrategy(j);
     if (const auto* rules = j.if_contains("rules")) {
@@ -867,6 +908,9 @@ RoutingConfig RoutingConfig::FromJson(const object& j) {
 namespace {
 
 transport::WsConfig ParseWsConfig(const object& j) {
+    static constexpr std::array<std::string_view, 3> kKeys{
+        "path", "headers", "realIpHeader"};
+    RejectUnknownKeys(j, kKeys, "wsSettings");
     transport::WsConfig cfg;
     cfg.path = RequireJson(infra::NormalizeTransportPath(
         JsonStringOr(j, "path", ""), "ws path"));
@@ -878,6 +922,9 @@ transport::WsConfig ParseWsConfig(const object& j) {
 }
 
 transport::HttpUpgradeConfig ParseHttpUpgradeConfig(const object& j) {
+    static constexpr std::array<std::string_view, 4> kKeys{
+        "path", "host", "headers", "realIpHeader"};
+    RejectUnknownKeys(j, kKeys, "httpupgradeSettings");
     transport::HttpUpgradeConfig cfg;
     cfg.path = RequireJson(infra::NormalizeTransportPath(
         JsonStringOr(j, "path", ""), "http upgrade path"));
@@ -891,6 +938,9 @@ transport::HttpUpgradeConfig ParseHttpUpgradeConfig(const object& j) {
 }
 
 transport::HttpConfig ParseHttpConfig(const object& j) {
+    static constexpr std::array<std::string_view, 7> kKeys{
+        "path", "host", "method", "headers", "realIpHeader", "forceHttp2", "initialWindowSize"};
+    RejectUnknownKeys(j, kKeys, "httpSettings");
     transport::HttpConfig cfg;
     cfg.path = RequireJson(infra::NormalizeTransportPath(
         JsonStringOr(j, "path", ""), "http path"));
@@ -910,6 +960,9 @@ transport::HttpConfig ParseHttpConfig(const object& j) {
 }
 
 transport::GrpcConfig ParseGrpcConfig(const object& j) {
+    static constexpr std::array<std::string_view, 5> kKeys{
+        "authority", "serviceName", "userAgent", "multiMode", "initialWindowSize"};
+    RejectUnknownKeys(j, kKeys, "grpcSettings");
     transport::GrpcConfig cfg;
     cfg.authority = RequireJson(infra::NormalizeHttpAuthority(
         JsonStringOr(j, "authority", ""), "grpc authority"));
@@ -926,8 +979,18 @@ transport::GrpcConfig ParseGrpcConfig(const object& j) {
     return cfg;
 }
 
+enum class XHttpEndpoint { Listener, Upload, Download };
+
+transport::XHttpConfig ParseXHttpConfig(const object& j, XHttpEndpoint endpoint);
+void ParseStreamSecurity(const object& j, transport::StreamEndpointRole role,
+                         transport::StreamSettings& cfg);
+
 std::shared_ptr<const transport::XHttpDownloadSettings> ParseXHttpDownloadSettings(
     const object& j) {
+    static constexpr std::array<std::string_view, 9> kKeys{
+        "address", "port", "sendThrough", "sendThroughStrategy",
+        "network", "security", "tlsSettings", "realitySettings", "xhttpSettings"};
+    RejectUnknownKeys(j, kKeys, "xhttpSettings.downloadSettings");
     auto settings = std::make_shared<transport::XHttpDownloadSettings>();
 
     const auto* address_val = j.if_contains("address");
@@ -955,80 +1018,85 @@ std::shared_ptr<const transport::XHttpDownloadSettings> ParseXHttpDownloadSettin
         settings->send_through = std::move(*bind);
     }
 
-    settings->stream_settings = ParseStreamSettings(
-        j, transport::StreamEndpointRole::Outbound);
-    if (settings->stream_settings.xhttp.download_settings) {
-        throw std::invalid_argument("nested xhttp downloadSettings is not supported");
-    }
-    if (!settings->stream_settings.IsXHttp()) {
+    if (!common::EqualsAsciiCI(JsonStringOr(j, "network", common::kXHttp), common::kXHttp)) {
         throw std::invalid_argument("xhttp download network must be xhttp");
     }
-    if (settings->stream_settings.xhttp.IsStreamOne()) {
-        throw std::invalid_argument(
-            "xhttp download mode stream-one is not supported");
+    transport::StreamSettings stream;
+    ParseStreamSecurity(j, transport::StreamEndpointRole::Outbound, stream);
+    auto& download = stream.EnsureXHttp();
+    if (const auto* child = RequireJson(ParseJsonObject(j, "xhttpSettings"))) {
+        download = ParseXHttpConfig(*child, XHttpEndpoint::Download);
     }
+    if (download.IsStreamOne()) {
+        throw std::invalid_argument("xhttp download mode stream-one is not supported");
+    }
+    settings->stream_settings = transport::NormalizeStreamSettings(std::move(stream));
     return settings;
 }
 
 // Xray-core SplitHTTPConfig.Build rejects any mode outside this set.
 transport::XHttpMode ParseXHttpMode(std::string_view value) {
-    if (value.empty() || common::EqualsAsciiCI(value, "auto")) return transport::XHttpMode::Auto;
+    if (common::EqualsAsciiCI(value, "auto")) return transport::XHttpMode::Auto;
     if (common::EqualsAsciiCI(value, "packet-up")) return transport::XHttpMode::PacketUp;
     if (common::EqualsAsciiCI(value, "stream-up")) return transport::XHttpMode::StreamUp;
     if (common::EqualsAsciiCI(value, "stream-one")) return transport::XHttpMode::StreamOne;
     throw std::invalid_argument(std::format("xhttp mode '{}' is not supported", common::LowerAscii(value)));
 }
 
-transport::XHttpConfig ParseXHttpConfig(const object& j) {
+transport::XHttpConfig ParseXHttpConfig(const object& j, XHttpEndpoint endpoint) {
+    static constexpr std::array<std::string_view, 7> kKeys{
+        "path", "host", "mode", "headers", "noGrpcHeader", "noSseHeader", "downloadSettings"};
+    RejectUnknownKeys(j, kKeys, "xhttpSettings");
     transport::XHttpConfig cfg;
     cfg.path = RequireJson(infra::NormalizeTransportPath(
         JsonStringOr(j, "path", ""), "xhttp path"));
     cfg.host = RequireJson(infra::NormalizeHttpAuthority(
         JsonStringOr(j, "host", ""), "xhttp host"));
-    cfg.mode = ParseXHttpMode(JsonStringOr(j, "mode", ""));
+    cfg.mode = ParseXHttpMode(JsonStringOr(j, "mode", "auto"));
     parse_http_headers(j, cfg.headers);
-    cfg.no_grpc_header = JsonBoolOr(j, "noGRPCHeader", false);
-    cfg.no_sse_header = JsonBoolOr(j, "noSSEHeader", false);
-    auto parse_download_settings = [&](const object& source) {
-        const auto* declaration = source.if_contains("downloadSettings");
-        if (!declaration) return;
-        if (!declaration->is_object()) {
-            throw std::invalid_argument("xhttp downloadSettings must be an object");
-        }
-        if (cfg.download_settings) {
-            throw std::invalid_argument(
-                "xhttp downloadSettings must be declared only once");
-        }
-        cfg.download_settings =
-            ParseXHttpDownloadSettings(declaration->as_object());
-    };
-    parse_download_settings(j);
-    if (const auto* extra = RequireJson(ParseJsonObject(j, "extra"))) {
-        parse_http_headers(*extra, cfg.headers);
-        cfg.no_grpc_header = JsonBoolOr(*extra, "noGRPCHeader", cfg.no_grpc_header);
-        cfg.no_sse_header = JsonBoolOr(*extra, "noSSEHeader", cfg.no_sse_header);
-        parse_download_settings(*extra);
-    }
-    if (cfg.download_settings && cfg.IsStreamOne()) {
-        throw std::invalid_argument(
-            "xhttp upload mode stream-one cannot use downloadSettings");
+    cfg.no_grpc_header = JsonBoolOr(j, "noGrpcHeader", false);
+    cfg.no_sse_header = JsonBoolOr(j, "noSseHeader", false);
+    if (const auto* declaration = RequireJson(ParseJsonObject(j, "downloadSettings"))) {
+        if (endpoint == XHttpEndpoint::Download)
+            throw std::invalid_argument("nested xhttp downloadSettings is not supported");
+        if (endpoint == XHttpEndpoint::Listener)
+            throw std::invalid_argument("inbound xhttp cannot use downloadSettings");
+        if (cfg.IsStreamOne())
+            throw std::invalid_argument("xhttp upload mode stream-one cannot use downloadSettings");
+        cfg.download_settings = ParseXHttpDownloadSettings(*declaration);
     }
     return cfg;
 }
 
-transport::RealityConfig ParseRealityConfig(const object& j) {
+transport::RealityConfig ParseRealityConfig(const object& j, transport::StreamEndpointRole role) {
     transport::RealityConfig cfg;
-    infra::RealityServerInput server;
-    server.dest = RequireJson(ParseJsonString(j, "dest"));
-    server.xver = RequireJson(ParseJsonUint64(j, "xver")).value_or(0);
-    server.server_names = JsonStringArrayOrEmpty(j, "serverNames");
-    server.private_key = RequireJson(ParseJsonString(j, "privateKey"));
-    server.short_ids = JsonStringArrayOrEmpty(j, "shortIds");
-    server.min_client_ver = JsonStringOr(j, "minClientVer", "");
-    server.max_client_ver = JsonStringOr(j, "maxClientVer", "");
-    server.max_time_diff = RequireJson(ParseJsonUint64(j, "maxTimeDiff")).value_or(0);
-    server.mldsa65_seed = RequireJson(ParseJsonString(j, "mldsa65Seed"));
-    RequireJson(infra::ApplyRealityServerInput(server, cfg));
+    cfg.alpn = JsonStringArrayOrEmpty(j, "alpn");
+    if (!transport::IsValidTlsAlpn(cfg.alpn)) {
+        throw std::invalid_argument(
+            "realitySettings alpn entries must contain between 1 and 255 bytes and must be unique");
+    }
+    if (role == transport::StreamEndpointRole::Inbound) {
+        static constexpr std::array<std::string_view, 10> kKeys{
+            "dest", "xver", "serverNames", "privateKey", "shortIds",
+            "minClientVer", "maxClientVer", "maxTimeDiff", "mldsa65Seed", "alpn"};
+        RejectUnknownKeys(j, kKeys, "inbound realitySettings");
+        infra::RealityServerInput server;
+        server.dest = RequireJson(ParseJsonString(j, "dest"));
+        server.xver = RequireJson(ParseJsonUint64(j, "xver")).value_or(0);
+        server.server_names = JsonStringArrayOrEmpty(j, "serverNames");
+        server.private_key = RequireJson(ParseJsonString(j, "privateKey"));
+        server.short_ids = JsonStringArrayOrEmpty(j, "shortIds");
+        server.min_client_ver = JsonStringOr(j, "minClientVer", "");
+        server.max_client_ver = JsonStringOr(j, "maxClientVer", "");
+        server.max_time_diff = RequireJson(ParseJsonUint64(j, "maxTimeDiff")).value_or(0);
+        server.mldsa65_seed = RequireJson(ParseJsonString(j, "mldsa65Seed"));
+        RequireJson(infra::ApplyRealityServerInput(server, cfg));
+        RequireJson(infra::ValidateInboundReality(cfg));
+        return cfg;
+    }
+    static constexpr std::array<std::string_view, 7> kKeys{
+        "serverName", "publicKey", "shortId", "fingerprint", "spiderX", "mldsa65Verify", "alpn"};
+    RejectUnknownKeys(j, kKeys, "outbound realitySettings");
     if (const auto mldsa65_verify = RequireJson(ParseJsonString(j, "mldsa65Verify"))) {
         auto parsed = transport::ParseRealityMldsa65PublicKey(*mldsa65_verify);
         if (!parsed) {
@@ -1076,164 +1144,142 @@ transport::RealityConfig ParseRealityConfig(const object& j) {
         throw std::invalid_argument(
             "REALITY spiderX must be a valid HTTP path starting with '/'");
     }
+    if (!cfg.public_key) throw std::invalid_argument("outbound REALITY requires publicKey");
     return cfg;
+}
+
+void ParseStreamSecurity(const object& j, transport::StreamEndpointRole role,
+                         transport::StreamSettings& cfg) {
+    const auto security_mode =
+        transport::ParseSecurityMode(JsonStringOr(j, "security", common::kNone));
+    if (security_mode == transport::SecurityMode::Unsupported) {
+        throw std::invalid_argument("streamSettings.security is unsupported");
+    }
+
+    const auto* tls_obj = RequireJson(ParseJsonObject(j, "tlsSettings"));
+    const auto* reality_obj = RequireJson(ParseJsonObject(j, "realitySettings"));
+    if (tls_obj && security_mode != transport::SecurityMode::Tls) {
+        throw std::invalid_argument("tlsSettings requires security \"tls\"");
+    }
+    if (reality_obj && security_mode != transport::SecurityMode::Reality) {
+        throw std::invalid_argument("realitySettings requires security \"reality\"");
+    }
+
+    if (security_mode == transport::SecurityMode::Tls) {
+        static constexpr std::array<std::string_view, 9> kTlsKeys{
+            "minVersion", "maxVersion", "serverName", "allowInsecure",
+            "caFile", "alpn", "certFile", "keyFile", "selfSigned"};
+        if (tls_obj) {
+            RejectUnknownKeys(*tls_obj, kTlsKeys, "tlsSettings");
+        }
+        auto& tls_cfg = cfg.EnsureTls();
+        if (tls_obj) {
+            tls_cfg.min_version = ParseTlsVersion(
+                JsonStringOr(*tls_obj, "minVersion", "1.2"), "minVersion");
+            tls_cfg.max_version = ParseTlsVersion(
+                JsonStringOr(*tls_obj, "maxVersion", "1.3"), "maxVersion");
+            if (tls_cfg.min_version > tls_cfg.max_version) {
+                throw std::invalid_argument("tls minVersion must not exceed maxVersion");
+            }
+            tls_cfg.server_name = RequireJson(infra::NormalizeTlsServerName(
+                JsonStringOr(*tls_obj, "serverName", ""), "tls serverName"));
+            tls_cfg.allow_insecure = JsonBoolOr(*tls_obj, "allowInsecure", false);
+            tls_cfg.ca_file = OptionalPath(*tls_obj, "caFile");
+            tls_cfg.self_signed = JsonBoolOr(*tls_obj, "selfSigned", false);
+            if (role == transport::StreamEndpointRole::Inbound && tls_obj->contains("allowInsecure")) {
+                throw std::invalid_argument("inbound tls allowInsecure is not supported");
+            }
+            if (role == transport::StreamEndpointRole::Inbound && tls_obj->contains("caFile")) {
+                throw std::invalid_argument("inbound tls caFile is not supported");
+            }
+            if (role == transport::StreamEndpointRole::Outbound && tls_obj->contains("selfSigned")) {
+                throw std::invalid_argument("outbound tls selfSigned is not supported");
+            }
+            if (tls_cfg.allow_insecure && !tls_cfg.ca_file.empty()) {
+                throw std::invalid_argument("tls caFile cannot be used with allowInsecure");
+            }
+            tls_cfg.alpn = JsonStringArrayOrEmpty(*tls_obj, "alpn");
+            if (!transport::IsValidTlsAlpn(tls_cfg.alpn)) {
+                throw std::invalid_argument(
+                    "tls alpn entries must contain between 1 and 255 bytes and must be unique");
+            }
+            tls_cfg.cert_file = OptionalPath(*tls_obj, "certFile");
+            tls_cfg.key_file = OptionalPath(*tls_obj, "keyFile");
+            if (tls_cfg.cert_file.empty() != tls_cfg.key_file.empty()) {
+                throw std::invalid_argument("tls certFile and keyFile must be configured together");
+            }
+        }
+        if (role == transport::StreamEndpointRole::Inbound) {
+            if (tls_cfg.self_signed && tls_cfg.HasCertificatePair()) {
+                throw std::invalid_argument(
+                    "inbound tls cannot combine selfSigned with certFile/keyFile");
+            }
+            if (!tls_cfg.self_signed && !tls_cfg.HasCertificatePair()) {
+                throw std::invalid_argument(
+                    "inbound tls requires certFile and keyFile, or explicit selfSigned: true");
+            }
+        }
+    } else if (security_mode == transport::SecurityMode::Reality) {
+        if (!reality_obj) {
+            throw std::invalid_argument("security \"reality\" requires realitySettings");
+        }
+        cfg.security = ParseRealityConfig(*reality_obj, role);
+    }
 }
 
 }  // namespace
 
 transport::StreamSettings ParseStreamSettings(
     const object& j, transport::StreamEndpointRole role) {
-    transport::StreamSettings cfg;
-    bool min_version_declared = false;
-    bool max_version_declared = false;
+    static constexpr std::array<std::string_view, 9> kKeys{
+        "network", "security", "tlsSettings", "realitySettings",
+        "wsSettings", "httpupgradeSettings", "httpSettings", "grpcSettings", "xhttpSettings"};
+    RejectUnknownKeys(j, kKeys, "streamSettings");
 
+    transport::StreamSettings cfg;
     const auto network = JsonStringOr(j, "network", common::kTcp);
-    cfg.network_mode = transport::ParseNetworkMode(network);
-    cfg.security_mode = transport::ParseSecurityMode(JsonStringOr(j, "security", common::kNone));
-    if (cfg.network_mode == transport::NetworkMode::Unsupported) {
+    const auto network_mode = transport::ParseNetworkMode(network);
+    if (network_mode == transport::NetworkMode::Unsupported) {
         throw std::invalid_argument("streamSettings.network is unsupported");
     }
-    if (cfg.security_mode == transport::SecurityMode::Unsupported) {
-        throw std::invalid_argument("streamSettings.security is unsupported");
+    cfg.SetNetworkMode(network_mode);
+    ParseStreamSecurity(j, role, cfg);
+
+    const auto* ws = RequireJson(ParseJsonObject(j, "wsSettings"));
+    const auto* http_upgrade = RequireJson(ParseJsonObject(j, "httpupgradeSettings"));
+    const auto* http = RequireJson(ParseJsonObject(j, "httpSettings"));
+    const auto* grpc = RequireJson(ParseJsonObject(j, "grpcSettings"));
+    const auto* xhttp = RequireJson(ParseJsonObject(j, "xhttpSettings"));
+
+    if (ws && network_mode != transport::NetworkMode::Ws) {
+        throw std::invalid_argument("wsSettings requires network \"ws\"");
+    }
+    if (http_upgrade && network_mode != transport::NetworkMode::HttpUpgrade) {
+        throw std::invalid_argument("httpupgradeSettings requires network \"httpupgrade\"");
+    }
+    if (http && network_mode != transport::NetworkMode::Http) {
+        throw std::invalid_argument("httpSettings requires network \"http\" or \"h2\"");
+    }
+    if (grpc && network_mode != transport::NetworkMode::Grpc) {
+        throw std::invalid_argument("grpcSettings requires network \"grpc\"");
+    }
+    if (xhttp && network_mode != transport::NetworkMode::XHttp) {
+        throw std::invalid_argument("xhttpSettings requires network \"xhttp\"");
     }
 
-    // TLS 配置
-    if (const auto* tls = RequireJson(ParseJsonObject(j, "tlsSettings"))) {
-        min_version_declared =
-            tls->contains("minVersion");
-        max_version_declared =
-            tls->contains("maxVersion");
-        cfg.tls.min_version = ParseTlsVersion(
-            JsonStringOr(*tls, "minVersion", "1.2"),
-            "minVersion");
-        cfg.tls.max_version = ParseTlsVersion(
-            JsonStringOr(*tls, "maxVersion", "1.3"),
-            "maxVersion");
-        if (cfg.tls.min_version > cfg.tls.max_version) {
-            throw std::invalid_argument(
-                "tls minVersion must not exceed maxVersion");
-        }
-        cfg.tls.server_name = RequireJson(infra::NormalizeTlsServerName(
-            JsonStringOr(*tls, "serverName", ""), "tls serverName"));
-        cfg.tls.allow_insecure = JsonBoolOr(*tls, "allowInsecure", false);
-        cfg.tls.ca_file = JsonStringOr(*tls, "caFile", "");
-        if (role == transport::StreamEndpointRole::Inbound &&
-            cfg.tls.allow_insecure) {
-            throw std::invalid_argument(
-                "inbound tls allowInsecure is not supported");
-        }
-        if (role == transport::StreamEndpointRole::Inbound &&
-            !cfg.tls.ca_file.empty()) {
-            throw std::invalid_argument(
-                "inbound tls caFile is not supported");
-        }
-        if (cfg.tls.allow_insecure && !cfg.tls.ca_file.empty()) {
-            throw std::invalid_argument(
-                "tls caFile cannot be used with allowInsecure");
-        }
-        // ALPN
-        cfg.tls.alpn = JsonStringArrayOrEmpty(*tls, "alpn");
-        if (!transport::IsValidTlsAlpn(cfg.tls.alpn)) {
-            throw std::invalid_argument(
-                "tls alpn entries must contain between 1 and 255 bytes "
-                "and must be unique");
-        }
-        std::optional<std::pair<std::string, std::string>> certificate_entry;
-        if (const auto* certificates = tls->if_contains("certificates")) {
-            if (!certificates->is_array()) {
-                throw std::invalid_argument(
-                    "tls certificates must be an array");
-            }
-            if (certificates->as_array().empty()) {
-                throw std::invalid_argument(
-                    "tls certificates must not be empty");
-            }
-            if (certificates->as_array().size() > 1) {
-                throw std::invalid_argument(
-                    "multiple TLS certificates are not supported");
-            }
-            {
-                const auto& entry = certificates->as_array()[0];
-                if (!entry.is_object()) {
-                    throw std::invalid_argument(
-                        "tls certificates entries must be objects");
-                }
-                std::string cert_file = JsonStringOr(entry.as_object(), "certificateFile", "");
-                std::string key_file = JsonStringOr(entry.as_object(), "keyFile", "");
-                if (cert_file.empty() || key_file.empty()) {
-                    throw std::invalid_argument(
-                        "tls certificates entry must provide certificateFile "
-                        "and keyFile");
-                }
-                certificate_entry.emplace(
-                    std::move(cert_file), std::move(key_file));
-            }
-        }
-
-        std::string direct_cert_file = JsonStringOr(*tls, "certFile", "");
-        std::string direct_key_file = JsonStringOr(*tls, "keyFile", "");
-        if (direct_cert_file.empty() != direct_key_file.empty()) {
-            throw std::invalid_argument(
-                "tls certFile and keyFile must be configured together");
-        }
-        if (certificate_entry && !direct_cert_file.empty() &&
-            (certificate_entry->first != direct_cert_file ||
-             certificate_entry->second != direct_key_file)) {
-            throw std::invalid_argument(
-                "tls certificates and certFile/keyFile must match");
-        }
-        if (certificate_entry) {
-            cfg.tls.cert_file = std::move(certificate_entry->first);
-            cfg.tls.key_file = std::move(certificate_entry->second);
-        } else {
-            cfg.tls.cert_file = std::move(direct_cert_file);
-            cfg.tls.key_file = std::move(direct_key_file);
-        }
+    if (ws) cfg.EnsureWs() = infra::ParseWsConfig(*ws);
+    if (http_upgrade) cfg.EnsureHttpUpgrade() = infra::ParseHttpUpgradeConfig(*http_upgrade);
+    if (http) cfg.EnsureHttp() = infra::ParseHttpConfig(*http);
+    if (grpc) cfg.EnsureGrpc() = infra::ParseGrpcConfig(*grpc);
+    if (xhttp) {
+        cfg.EnsureXHttp() = ParseXHttpConfig(*xhttp, role == transport::StreamEndpointRole::Inbound
+            ? XHttpEndpoint::Listener : XHttpEndpoint::Upload);
+    }
+    if (common::EqualsAsciiCI(network, "h2")) {
+        cfg.EnsureHttp().force_http2 = true;
     }
 
-    if (const auto* reality = RequireJson(ParseJsonObject(j, "realitySettings"))) {
-        cfg.reality = infra::ParseRealityConfig(*reality);
-    }
-    if (cfg.IsReality()) {
-        if ((min_version_declared &&
-             cfg.tls.min_version != transport::TlsVersion::V1_3) ||
-            (max_version_declared &&
-             cfg.tls.max_version != transport::TlsVersion::V1_3)) {
-            throw std::invalid_argument(
-                "reality requires TLS minVersion and maxVersion 1.3");
-        }
-        if (role == transport::StreamEndpointRole::Outbound) {
-            if (!cfg.reality.public_key) {
-                throw std::invalid_argument(
-                    "outbound REALITY requires publicKey");
-            }
-        } else {
-            RequireJson(infra::ValidateInboundReality(cfg.reality));
-        }
-    }
-
-    if (const auto* ws = RequireJson(ParseJsonObject(j, "wsSettings"))) {
-        cfg.ws = infra::ParseWsConfig(*ws);
-    }
-
-    if (const auto* http_upgrade = RequireJson(ParseJsonObject(j, "httpupgradeSettings"))) {
-        cfg.http_upgrade = infra::ParseHttpUpgradeConfig(*http_upgrade);
-    }
-
-    if (const auto* http = RequireJson(ParseJsonObject(j, "httpSettings"))) {
-        cfg.http = infra::ParseHttpConfig(*http);
-    }
-
-    if (const auto* grpc = RequireJson(ParseJsonObject(j, "grpcSettings"))) {
-        cfg.grpc = infra::ParseGrpcConfig(*grpc);
-    }
-
-    if (const auto* xhttp = RequireJson(ParseJsonObject(j, "xhttpSettings"))) {
-        cfg.xhttp = infra::ParseXHttpConfig(*xhttp);
-    }
-
-    cfg.http.force_http2 = cfg.http.force_http2 || common::EqualsAsciiCI(network, "h2");
-    return transport::NormalizeStreamSettings(cfg);
+    return transport::NormalizeStreamSettings(std::move(cfg));
 }
 
 // ============================================================================
@@ -1241,109 +1287,148 @@ transport::StreamSettings ParseStreamSettings(
 // ============================================================================
 namespace {
 
+void ParseStaticClients(
+    const object& settings,
+    std::string_view credential_field,
+    bool allow_flow,
+    std::vector<InboundUserSpec>& out) {
+    const auto* client_values = settings.if_contains("clients");
+    if (!client_values || !client_values->is_array()) {
+        throw std::invalid_argument("inbound settings.clients must be an array");
+    }
+    out.reserve(out.size() + client_values->as_array().size());
+    for (const auto& client : client_values->as_array()) {
+        if (!client.is_object()) {
+            throw std::invalid_argument("clients entries must be objects");
+        }
+        const auto& client_obj = client.as_object();
+        if (allow_flow) {
+            const std::array<std::string_view, 3> keys{credential_field, "flow", "email"};
+            RejectUnknownKeys(client_obj, keys, "inbound settings.clients[]");
+        } else {
+            const std::array<std::string_view, 2> keys{credential_field, "email"};
+            RejectUnknownKeys(client_obj, keys, "inbound settings.clients[]");
+        }
+        auto credential = JsonStringOr(client_obj, credential_field, "");
+        if (credential.empty()) {
+            throw std::invalid_argument(std::format(
+                "inbound settings.clients[{}].{} is required", out.size(), credential_field));
+        }
+        out.push_back(InboundUserSpec{
+            .user_id = 0,
+            .email = JsonStringOr(client_obj, "email", ""),
+            .credential = std::move(credential),
+            .flow = allow_flow
+                ? common::LowerAscii(JsonStringOr(client_obj, "flow", ""))
+                : std::string{},
+            .speed_limit = 0,
+            .device_limit = 0,
+        });
+    }
+}
 
 void ParseStaticSettings(
     std::string_view protocol,
     const object& settings,
     StaticInboundConfig& cfg) {
-    const bool vless = protocol == common::kVless;
-    const std::string_view credential_field =
-        vless || protocol == common::kVmess ? "id" : "password";
-    auto& config = cfg.settings;
-    config.method = common::LowerAscii(JsonStringOr(settings, "method", config.method));
-    if (protocol == common::kVless) {
-        config.vless_decryption = JsonStringOr(settings, "decryption", std::string(common::kNone));
-        if (common::EqualsAsciiCI(config.vless_decryption, common::kNone)) {
-            config.vless_decryption = std::string(common::kNone);
-        }
+    if (protocol == common::kVmess) {
+        static constexpr std::array<std::string_view, 1> kKeys{"clients"};
+        RejectUnknownKeys(settings, kKeys, "vmess inbound settings");
+        cfg.settings = std::monostate{};
+        ParseStaticClients(settings, "id", false, cfg.users);
+        return;
     }
-    if (protocol == common::kHysteria ||
-        protocol == common::kHysteria2) {
-        config.hysteria_up_mbps =
-            JsonUint32Or(settings, "upMbps", config.hysteria_up_mbps);
-        config.hysteria_down_mbps =
-            JsonUint32Or(settings, "downMbps", config.hysteria_down_mbps);
+    if (protocol == common::kVless) {
+        static constexpr std::array<std::string_view, 2> kKeys{"decryption", "clients"};
+        RejectUnknownKeys(settings, kKeys, "vless inbound settings");
+        VlessInboundSpec spec;
+        spec.decryption = JsonStringOr(settings, "decryption", common::kNone);
+        if (spec.decryption.empty()) throw std::invalid_argument("VLESS decryption must not be empty");
+        if (common::EqualsAsciiCI(spec.decryption, common::kNone)) {
+            spec.decryption = std::string(common::kNone);
+        }
+        cfg.settings = std::move(spec);
+        ParseStaticClients(settings, "id", true, cfg.users);
+        return;
+    }
+    if (protocol == common::kTrojan) {
+        static constexpr std::array<std::string_view, 1> kKeys{"clients"};
+        RejectUnknownKeys(settings, kKeys, "trojan inbound settings");
+        cfg.settings = std::monostate{};
+        ParseStaticClients(settings, "password", false, cfg.users);
+        return;
     }
     if (protocol == common::kAnyTLS) {
+        static constexpr std::array<std::string_view, 2> kKeys{"paddingScheme", "clients"};
+        RejectUnknownKeys(settings, kKeys, "anytls inbound settings");
+        AnyTlsInboundSpec spec;
         if (const auto* padding = settings.if_contains("paddingScheme")) {
-            config.padding_scheme = RequireJson(infra::ParseAnyTlsPaddingScheme(*padding, "paddingScheme"));
+            if (padding->is_null()) throw std::invalid_argument("paddingScheme must not be null");
+            spec.padding_scheme = RequireJson(
+                infra::ParseAnyTlsPaddingScheme(*padding, "paddingScheme"));
         }
+        cfg.settings = std::move(spec);
+        ParseStaticClients(settings, "password", false, cfg.users);
+        return;
     }
+    if (protocol == common::kHysteria || protocol == common::kHysteria2) {
+        static constexpr std::array<std::string_view, 3> kKeys{"upMbps", "downMbps", "clients"};
+        RejectUnknownKeys(settings, kKeys, "hysteria inbound settings");
+        HysteriaInboundSpec spec;
+        spec.up_mbps = JsonUint32Or(settings, "upMbps", spec.up_mbps);
+        spec.down_mbps = JsonUint32Or(settings, "downMbps", spec.down_mbps);
+        cfg.settings = spec;
+        ParseStaticClients(settings, "password", false, cfg.users);
+        return;
+    }
+    if (protocol == common::kShadowsocks) {
+        static constexpr std::array<std::string_view, 3> kKeys{"method", "serverKey", "clients"};
+        RejectUnknownKeys(settings, kKeys, "shadowsocks inbound settings");
+        ShadowsocksInboundSpec spec;
+        spec.method = common::LowerAscii(JsonStringOr(settings, "method", spec.method));
+        if (spec.method.empty()) throw std::invalid_argument("Shadowsocks method must not be empty");
+        spec.server_key = JsonStringOr(settings, "serverKey", "");
+        if (settings.contains("serverKey") && spec.server_key.empty())
+            throw std::invalid_argument("Shadowsocks serverKey must not be empty");
+        cfg.settings = std::move(spec);
+        ParseStaticClients(settings, "password", false, cfg.users);
+        return;
+    }
+    throw std::invalid_argument(std::format("static inbound has unsupported protocol '{}'", protocol));
+}
 
-    const bool ss2022_method = config.method.starts_with("2022-");
-    std::string top_level_password;
-    std::string top_level_email;
-    if (protocol == common::kShadowsocks ||
-        protocol == common::kTrojan ||
-        protocol == common::kAnyTLS ||
-        protocol == common::kHysteria ||
-        protocol == common::kHysteria2) {
-        top_level_password = JsonStringOr(settings, "password", "");
-        if (protocol == common::kShadowsocks) {
-            config.identity_password = top_level_password;
+[[nodiscard]] std::optional<routing::OutboundSelectionPolicy>
+ParseStaticInboundOutboundPolicy(const object& j) {
+    const auto* raw = j.if_contains("outbound");
+    if (!raw) return std::nullopt;
+    if (raw->is_string()) {
+        if (raw->as_string().empty()) {
+            throw std::invalid_argument("static inbound outbound tag must not be empty");
         }
-        top_level_email = JsonStringOr(settings, "email", "");
+        return routing::OutboundSelectionPolicy{routing::ForceOutbound(raw->as_string())};
     }
-
-
-    const auto* client_values = settings.if_contains("clients");
-    if (client_values && !client_values->is_array()) {
-        throw std::invalid_argument("clients must be an array");
-    }
-    const bool saw_user_array =
-        client_values && !client_values->as_array().empty();
-
-    if (!top_level_password.empty() &&
-        ((protocol == common::kShadowsocks &&
-          (!ss2022_method || !saw_user_array)) ||
-         ((protocol == common::kTrojan ||
-           protocol == common::kAnyTLS ||
-           protocol == common::kHysteria ||
-           protocol == common::kHysteria2) &&
-          !saw_user_array))) {
-        cfg.users.push_back(InboundUserSpec{
-            .user_id = 0,
-            .email = std::move(top_level_email),
-            .credential = std::move(top_level_password),
-            .flow = {},
-            .speed_limit = 0,
-            .device_limit = 0,
-        });
-    }
-
-    if (client_values) {
-        cfg.users.reserve(cfg.users.size() + client_values->as_array().size());
-        for (const auto& client : client_values->as_array()) {
-            if (!client.is_object()) {
-                throw std::invalid_argument("clients entries must be objects");
-            }
-            const auto& client_obj = client.as_object();
-            cfg.users.push_back(InboundUserSpec{
-                .user_id = 0,
-                .email = JsonStringOr(client_obj, "email", ""),
-                .credential = JsonStringOr(client_obj, credential_field, ""),
-                .flow = vless ? common::LowerAscii(JsonStringOr(client_obj, "flow", "")) : std::string{},
-                .speed_limit = 0,
-                .device_limit = 0,
-            });
+    if (raw->is_object()) {
+        static constexpr std::array<std::string_view, 1> kOutboundKeys{"fallback"};
+        RejectUnknownKeys(raw->as_object(), kOutboundKeys, "static inbound outbound");
+        std::string fallback = JsonStringOr(raw->as_object(), "fallback", common::kDirect);
+        if (fallback.empty()) {
+            throw std::invalid_argument("static inbound outbound.fallback must not be empty");
         }
+        return routing::OutboundSelectionPolicy{routing::RouteWithFallback(std::move(fallback))};
     }
-
-    // A single static SS2022 user whose PSK is the server PSK is the
-    // single-user form without an identity header.
-    if (protocol == common::kShadowsocks &&
-        cfg.users.size() == 1 &&
-        cfg.users.front().credential == config.identity_password) {
-        config.identity_password.clear();
-    }
+    throw std::invalid_argument(
+        "static inbound outbound must be a string tag or {\"fallback\": \"<tag>\"}");
 }
 
 }  // namespace
 
 StaticInboundConfig StaticInboundConfig::FromJson(const object& j) {
-    StaticInboundConfig cfg;
+    static constexpr std::array<std::string_view, 9> kKeys{
+        "tag", "protocol", "listen", "port", "proxyProtocol",
+        "settings", "streamSettings", "sniffing", "outbound"};
+    RejectUnknownKeys(j, kKeys, "inbound");
 
-    // tag 支持字符串或数组（多标签匹配任一）
+    StaticInboundConfig cfg;
     if (const auto* p = j.if_contains("tag")) {
         if (p->is_string()) {
             cfg.tags.push_back(std::string(p->as_string()));
@@ -1370,21 +1455,26 @@ StaticInboundConfig StaticInboundConfig::FromJson(const object& j) {
     }
 
     cfg.listen = ParseInboundListen(j, "listen", "static inbound listen", cfg.listen);
-
     cfg.port = RequiredJsonPort(j, "port");
     cfg.proxy_protocol = ParseProxyProtocolMode(j, "proxyProtocol");
 
-    if (const auto* settings = RequireJson(ParseJsonObject(j, "settings"))) {
-        ParseStaticSettings(cfg.protocol, *settings, cfg);
-    }
+    const auto* settings = RequireJson(ParseJsonObject(j, "settings"));
+    if (!settings) throw std::invalid_argument("inbound settings.clients is required");
+    ParseStaticSettings(cfg.protocol, *settings, cfg);
 
     if (const auto* stream_settings = RequireJson(ParseJsonObject(j, "streamSettings"))) {
         cfg.stream_settings = infra::ParseStreamSettings(
             *stream_settings, transport::StreamEndpointRole::Inbound);
     }
+    if ((cfg.protocol == common::kHysteria || cfg.protocol == common::kHysteria2) &&
+        !cfg.stream_settings.IsTls()) {
+        throw std::invalid_argument("Hysteria static inbound requires streamSettings.security \"tls\"");
+    }
 
-    // Xray sniffing 配置
     if (const auto* sniffing = RequireJson(ParseJsonObject(j, "sniffing"))) {
+        static constexpr std::array<std::string_view, 5> kSniffKeys{
+            "enabled", "metadataOnly", "routeOnly", "domainsExcluded", "destOverride"};
+        RejectUnknownKeys(*sniffing, kSniffKeys, "sniffing");
         cfg.sniffing.enabled = JsonBoolOr(*sniffing, "enabled", true);
         cfg.sniffing.metadata_only = JsonBoolOr(*sniffing, "metadataOnly", false);
         cfg.sniffing.route_only = JsonBoolOr(*sniffing, "routeOnly", true);
@@ -1403,15 +1493,7 @@ StaticInboundConfig StaticInboundConfig::FromJson(const object& j) {
             JsonStringArrayOrEmpty(*sniffing, "destOverride")));
     }
 
-    cfg.routing_enabled = JsonBoolOr(j, "routingEnabled", false);
-    if (auto outbound_tag = RequireJson(ParseJsonString(j, "outboundTag"))) {
-        if (outbound_tag->empty()) {
-            throw std::invalid_argument(
-                "static inbound outboundTag must not be empty");
-        }
-        cfg.outbound_tag = std::move(*outbound_tag);
-    }
-
+    cfg.outbound_policy = ParseStaticInboundOutboundPolicy(j);
     return cfg;
 }
 
@@ -1419,10 +1501,61 @@ StaticInboundConfig StaticInboundConfig::FromJson(const object& j) {
 // Config
 // ============================================================================
 
+namespace {
+
+template <typename Item>
+void LoadConfigItems(const infra::value& value, std::vector<Item>& destination);
+
+void ApplyConfigFragment(const object& j, Config& cfg, bool& has_routing, bool is_root) {
+    if (is_root) {
+        static constexpr std::array<std::string_view, 11> kRootKeys{
+            "log", "workers", "blockQuic", "dns", "limits", "timeouts",
+            "includes", "panels", "inbounds", "outbounds", "routing"};
+        RejectUnknownKeys(j, kRootKeys, "config");
+    } else {
+        static constexpr std::array<std::string_view, 4> kIncludeKeys{
+            "panels", "inbounds", "outbounds", "routing"};
+        RejectUnknownKeys(j, kIncludeKeys, "included config");
+    }
+
+    if (const auto* panels = j.if_contains("panels")) {
+        if (!panels->is_array()) {
+            throw std::invalid_argument("panels must be an array");
+        }
+        for (const auto& panel : panels->as_array()) {
+            if (!panel.is_object()) {
+                throw std::invalid_argument("panel entry must be an object");
+            }
+            cfg.panels.push_back(PanelConfig::FromJson(panel.as_object()));
+        }
+    }
+    if (const auto* inbounds = j.if_contains("inbounds")) {
+        LoadConfigItems(*inbounds, cfg.static_inbounds);
+    }
+    if (const auto* outbounds = j.if_contains("outbounds")) {
+        LoadConfigItems(*outbounds, cfg.outbounds);
+    }
+    if (const auto* routing = j.if_contains("routing")) {
+        if (!routing->is_object()) {
+            throw std::invalid_argument("routing must be an object");
+        }
+        if (has_routing) {
+            throw std::invalid_argument("routing must be declared at most once across config and includes");
+        }
+        has_routing = true;
+        cfg.routing = RoutingConfig::FromJson(routing->as_object());
+    }
+}
+
+}  // namespace
+
 std::optional<Config> ParseConfig(const object& j) {
     Config cfg;
 
     try {
+        bool has_routing = false;
+        ApplyConfigFragment(j, cfg, has_routing, true);
+
         if (const auto* log = RequireJson(ParseJsonObject(j, "log"))) {
             cfg.log = LogConfig::FromJson(*log);
         }
@@ -1448,29 +1581,18 @@ std::optional<Config> ParseConfig(const object& j) {
             cfg.timeouts = TimeoutsConfig::FromJson(*timeouts);
         }
 
-        if (const auto* panels = j.if_contains("panels")) {
-            if (!panels->is_array()) {
-                throw std::invalid_argument("panels must be an array");
-            }
-            for (const auto& panel : panels->as_array()) {
-                if (!panel.is_object()) {
-                    throw std::invalid_argument("panel entry must be an object");
-                }
-                cfg.panels.push_back(PanelConfig::FromJson(panel.as_object()));
-            }
-        }
+        cfg.includes = JsonStringArrayOrEmpty(j, "includes");
+        for (const auto& entry : cfg.includes) ValidatePath(entry, "includes entry");
 
-        // Workers 默认值
         if (cfg.workers == 0) {
             cfg.workers = std::thread::hardware_concurrency();
             if (cfg.workers == 0) {
-                cfg.workers = 1;  // 至少 1 个
+                cfg.workers = 1;
             }
         }
 
         return cfg;
-
-    } catch (const std::exception& e) {
+    } catch (const std::invalid_argument& e) {
         Log::WriteConsole(LogLevel::ERROR, std::format("Failed to parse config: {}", e.what()));
         return std::nullopt;
     }
@@ -1478,22 +1600,19 @@ std::optional<Config> ParseConfig(const object& j) {
 
 namespace {
 
-// 文件不存在表示“未配置”，是否允许缺省由调用方决定；打开、读取失败与 JSON
-// 损坏都属于配置损坏，在此分别记录原因后阻断加载。以 fopen 的 errno 判定缺失，
-// 不做 exists() 预检，避免检查与打开之间的竞态；ferror 区分读取故障与文件结束。
+// 只有 ENOENT 表示缺失；在同一已打开的描述符上判重与读取。
 struct ConfigFileAbsent {};
 struct ConfigFileInvalid {};
 using ConfigFileLoad = std::variant<value, ConfigFileAbsent, ConfigFileInvalid>;
 using ConfigFileRead = std::variant<std::string, ConfigFileAbsent, ConfigFileInvalid>;
 
-struct FileCloser {
-    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
-};
+using ConfigFileIdentities = std::set<std::pair<dev_t, ino_t>>;
 
-ConfigFileRead ReadConfigFile(const std::filesystem::path& path) {
+ConfigFileRead ReadConfigFile(const std::filesystem::path& path,
+                              ConfigFileIdentities* visited = nullptr) {
     const auto file_name = path.filename().string();
-    const std::unique_ptr<std::FILE, FileCloser> file(std::fopen(path.c_str(), "rb"));
-    if (!file) {
+    const common::FileDescriptor file(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (file.fd < 0) {
         const int error = errno;
         if (error == ENOENT) {
             return ConfigFileAbsent{};
@@ -1504,35 +1623,54 @@ ConfigFileRead ReadConfigFile(const std::filesystem::path& path) {
         return ConfigFileInvalid{};
     }
 
+    struct stat info{};
+    if (::fstat(file.fd, &info) != 0) {
+        const int error = errno;
+        Log::WriteConsole(LogLevel::ERROR, std::format(
+            "Configuration stat failed: file={} reason={}",
+            file_name, std::generic_category().message(error)));
+        return ConfigFileInvalid{};
+    }
+    if (!S_ISREG(info.st_mode)) {
+        Log::WriteConsole(LogLevel::ERROR, std::format(
+            "--config expects a file, got {}: {}",
+            S_ISDIR(info.st_mode) ? "directory" : "non-regular file", path.string()));
+        return ConfigFileInvalid{};
+    }
+    if (visited && !visited->emplace(info.st_dev, info.st_ino).second) {
+        Log::WriteConsole(LogLevel::ERROR, std::format(
+            "Duplicate or self-referencing config include: file={}", path.string()));
+        return ConfigFileInvalid{};
+    }
+
     std::string content;
     std::array<char, 16 * 1024> chunk;
     for (;;) {
-        const size_t read = std::fread(chunk.data(), 1, chunk.size(), file.get());
-        if (read < chunk.size() && std::ferror(file.get())) {
+        const ssize_t count = ::read(file.fd, chunk.data(), chunk.size());
+        if (count == 0) break;
+        if (count < 0) {
             const int error = errno;
+            if (error == EINTR) continue;
             Log::WriteConsole(LogLevel::ERROR, std::format(
                 "Configuration read failed: file={} reason={}",
                 file_name, std::generic_category().message(error)));
             return ConfigFileInvalid{};
         }
-        content.append(chunk.data(), read);
-        if (read < chunk.size()) {
-            break;
-        }
+        content.append(chunk.data(), static_cast<size_t>(count));
     }
     return content;
 }
 
-ConfigFileLoad LoadJsonFile(const std::filesystem::path& path) {
-    auto read = ReadConfigFile(path);
+ConfigFileLoad LoadJsonFile(const std::filesystem::path& path, ConfigFileIdentities& visited) {
+    auto read = ReadConfigFile(path, &visited);
     auto* content = std::get_if<std::string>(&read);
     if (!content) {
         return std::holds_alternative<ConfigFileAbsent>(read)
             ? ConfigFileLoad{ConfigFileAbsent{}} : ConfigFileLoad{ConfigFileInvalid{}};
     }
     try {
-        return parse(*content, KeyComparison::AsciiCaseInsensitive);
-    } catch (const std::exception& e) {
+        return parse(*content);
+    } catch (const parse_error& e) {
         Log::WriteConsole(LogLevel::ERROR, std::format(
             "Configuration parsing failed: file={} reason={}",
             path.filename().string(), e.what()));
@@ -1590,31 +1728,6 @@ std::optional<std::vector<udp::endpoint>> LoadSystemDnsServers() {
     return servers;
 }
 
-// 侧车文件缺失即未配置；存在但读取、解析或校验失败都阻断加载。
-template <typename ApplyFn>
-bool LoadSidecarFile(const std::filesystem::path& config_dir,
-                     std::string_view file_name,
-                     ApplyFn&& apply) {
-    auto loaded = LoadJsonFile(config_dir / file_name);
-    if (std::holds_alternative<ConfigFileAbsent>(loaded)) {
-        return true;
-    }
-    auto* value = std::get_if<infra::value>(&loaded);
-    if (!value) {
-        Log::WriteConsole(LogLevel::ERROR, std::format(
-            "Configuration sidecar load failed: file={}", file_name));
-        return false;
-    }
-    try {
-        apply(*value);
-    } catch (const std::exception& e) {
-        Log::WriteConsole(LogLevel::ERROR, std::format(
-            "Configuration sidecar parsing failed: file={} reason={}", file_name, e.what()));
-        return false;
-    }
-    return true;
-}
-
 template <typename Item>
 void LoadConfigItems(const infra::value& value, std::vector<Item>& destination) {
     if (!value.is_array()) {
@@ -1646,59 +1759,32 @@ std::vector<std::string> GetUsedRouteRuleTags(
 }  // namespace
 
 std::optional<Config> LoadConfig(const std::filesystem::path& path) {
-    std::filesystem::path config_dir;
-    value main_config;
+    if (path.empty() || path.native().find('\0') != std::string::npos) {
+        Log::WriteConsole(LogLevel::ERROR, "Configuration path must be non-empty and contain no NUL");
+        return std::nullopt;
+    }
+    std::filesystem::path config_dir = path.parent_path();
+    if (config_dir.empty()) {
+        config_dir = ".";
+    }
 
-    std::error_code ec;
-    const bool is_dir = std::filesystem::is_directory(path, ec);
-    if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) {
+    ConfigFileIdentities visited;
+    auto loaded = LoadJsonFile(path, visited);
+    auto* main_config = std::get_if<value>(&loaded);
+    if (!main_config) {
         Log::WriteConsole(LogLevel::ERROR, std::format(
-            "Configuration path stat failed: path={} reason={}",
-            path.string(), ec.message()));
+            "Main configuration load failed: file={} missing={}",
+            path.filename().string(),
+            std::holds_alternative<ConfigFileAbsent>(loaded)));
         return std::nullopt;
     }
 
-    if (is_dir) {
-        config_dir = path;
-
-        auto loaded = LoadJsonFile(path / common::kDefaultConfigFile);
-        if (std::holds_alternative<ConfigFileInvalid>(loaded)) {
-            Log::WriteConsole(LogLevel::ERROR, std::format(
-                "Main configuration load failed: file={}",
-                common::kDefaultConfigFile));
-            return std::nullopt;
-        }
-        if (auto* loaded_config = std::get_if<value>(&loaded)) {
-            main_config = std::move(*loaded_config);
-        } else {
-            main_config = object{};
-        }
-    } else {
-        auto file_path = path;
-
-        config_dir = file_path.parent_path();
-        if (config_dir.empty()) {
-            config_dir = ".";
-        }
-
-        auto loaded = LoadJsonFile(file_path);
-        auto* loaded_config = std::get_if<value>(&loaded);
-        if (!loaded_config) {
-            // 显式指定的配置文件不存在同样是错误，不回落到默认配置。
-            Log::WriteConsole(LogLevel::ERROR, std::format(
-                "Main configuration load failed: file={} missing={}",
-                file_path.filename().string(),
-                std::holds_alternative<ConfigFileAbsent>(loaded)));
-            return std::nullopt;
-        }
-        main_config = std::move(*loaded_config);
-    }
-
-    if (!main_config.is_object()) {
+    if (!main_config->is_object()) {
         Log::WriteConsole(LogLevel::ERROR, "Main configuration must be an object");
         return std::nullopt;
     }
-    auto cfg_opt = ParseConfig(main_config.as_object());
+    const auto& main_obj = main_config->as_object();
+    auto cfg_opt = ParseConfig(main_obj);
     if (!cfg_opt) {
         return std::nullopt;
     }
@@ -1706,33 +1792,44 @@ std::optional<Config> LoadConfig(const std::filesystem::path& path) {
     Config& cfg = *cfg_opt;
     cfg.config_dir = config_dir;
 
+    bool has_routing = main_obj.contains("routing");
+    if (!cfg.includes.empty()) {
+        for (const auto& include_entry : cfg.includes) {
+            std::filesystem::path include_path(include_entry);
+            if (include_path.is_relative()) {
+                include_path = config_dir / include_path;
+            }
+            auto fragment_loaded = LoadJsonFile(include_path, visited);
+            auto* fragment_val = std::get_if<value>(&fragment_loaded);
+            if (!fragment_val) {
+                Log::WriteConsole(LogLevel::ERROR, std::format(
+                    "Included configuration load failed: file={} missing={}",
+                    include_entry,
+                    std::holds_alternative<ConfigFileAbsent>(fragment_loaded)));
+                return std::nullopt;
+            }
+            if (!fragment_val->is_object()) {
+                Log::WriteConsole(LogLevel::ERROR, std::format(
+                    "Included configuration must be an object: file={}", include_entry));
+                return std::nullopt;
+            }
+            try {
+                ApplyConfigFragment(fragment_val->as_object(), cfg, has_routing, false);
+            } catch (const std::invalid_argument& e) {
+                Log::WriteConsole(LogLevel::ERROR, std::format(
+                    "Included configuration parsing failed: file={} reason={}",
+                    include_entry, e.what()));
+                return std::nullopt;
+            }
+        }
+    }
+
     if (cfg.dns.servers.empty()) {
         auto system_servers = LoadSystemDnsServers();
         if (!system_servers) {
             return std::nullopt;
         }
         cfg.dns.servers = std::move(*system_servers);
-    }
-
-    const bool sidecars_loaded =
-        LoadSidecarFile(config_dir, common::kInboundFile,
-            [&](const infra::value& value) {
-                LoadConfigItems(value, cfg.static_inbounds);
-            }) &&
-        LoadSidecarFile(config_dir, common::kOutboundFile,
-            [&](const infra::value& value) {
-                LoadConfigItems(value, cfg.outbounds);
-            }) &&
-        LoadSidecarFile(config_dir, common::kRouteFile,
-            [&](const infra::value& value) {
-                if (!value.is_object() || value.as_object().contains("routing")) {
-                    throw std::invalid_argument(
-                        "routing sidecar must be a direct routing object");
-                }
-                cfg.routing = RoutingConfig::FromJson(value.as_object());
-            });
-    if (!sidecars_loaded) {
-        return std::nullopt;
     }
 
     bool has_direct = false;
@@ -1758,7 +1855,7 @@ std::optional<Config> LoadConfig(const std::filesystem::path& path) {
         cfg.outbounds.push_back(std::move(blackhole));
     }
 
-    return cfg;
+    return cfg_opt;
 }
 
 ConfigSemanticValidation ValidateOutboundSelectionSemantics(
@@ -1811,8 +1908,10 @@ ConfigSemanticValidation ValidateOutboundSelectionSemantics(
     }
 
     for (size_t i = 0; i < inbounds.size(); ++i) {
-        if (!inbounds[i].outbound_tag) continue;
-        const std::string_view tag = *inbounds[i].outbound_tag;
+        if (!inbounds[i].outbound_policy) continue;
+        const std::string_view tag = std::visit(
+            [](const auto& policy) -> std::string_view { return policy.outbound_tag; },
+            *inbounds[i].outbound_policy);
         if (tag.empty()) {
             return {
                 .error = ConfigSemanticError::EmptyStaticInboundOutboundTag,
@@ -1928,7 +2027,7 @@ StaticInboundSemanticValidation ValidateStaticInboundSemantics(
     return {};
 }
 
-bool ValidateConfig(const Config& config, ListenerLookup& lookup) {
+bool ValidateGlobalConfig(const Config& config) {
     if (config.workers == 0 || config.workers > common::kMaxWorkers) {
         LOG_CONSOLE_ERROR("Worker count must be between 1 and {}", common::kMaxWorkers);
         return false;
@@ -1946,29 +2045,37 @@ bool ValidateConfig(const Config& config, ListenerLookup& lookup) {
     }
 
     if (config.dns.min_ttl > config.dns.max_ttl) {
-        LOG_CONSOLE_ERROR("DNS minTTL must be less than or equal to maxTTL");
+        LOG_CONSOLE_ERROR("DNS minTtl must be less than or equal to maxTtl");
         return false;
     }
 
-    std::unordered_set<std::string> panel_nodes;
+    std::unordered_set<std::string> panel_names;
+    std::unordered_set<std::string> remote_panel_nodes;
     for (const auto& panel : config.panels) {
-        if (!panel.Validate()) {
+        const auto parts = panel.Validate();
+        if (!parts) return false;
+        if (!panel_names.insert(panel.name).second) {
+            const PanelLogContext log_context{panel.name, panel.api_host, 0, ""};
+            LOG_PANEL_ERROR(log_context, "Duplicate panel name '{}'", panel.name);
             return false;
         }
-        for (const int node_id : panel.NodeIDs.Values()) {
-            auto key = common::BuildPanelNodeAccountingKey(panel.Name, node_id);
-            if (!panel_nodes.insert(std::move(key)).second) {
-                const PanelLogContext log_context{panel.Name, panel.APIHost, node_id, panel.NodeType};
-                LOG_PANEL_ERROR(log_context, "Duplicate panel node identity");
-                return false;
+        const std::string origin_key = std::format(
+            "{}://{}:{}{}",
+            parts->use_ssl ? "https" : "http",
+            parts->host,
+            parts->port,
+            parts->path_prefix);
+        for (const auto& group : panel.nodes) {
+            const auto family = common::CanonicalPanelNodeFamily(group.node_type);
+            for (const int node_id : group.node_ids.Values()) {
+                auto remote_key = std::format("{}|{}|{}", origin_key, family, node_id);
+                if (!remote_panel_nodes.insert(std::move(remote_key)).second) {
+                    const PanelLogContext log_context{panel.name, panel.api_host, node_id, group.node_type};
+                    LOG_PANEL_ERROR(log_context, "Duplicate panel node identity");
+                    return false;
+                }
             }
         }
-    }
-
-    const auto inbound_semantic = ValidateStaticInboundSemantics(config.static_inbounds, lookup);
-    if (!inbound_semantic.Ok()) {
-        LOG_CONSOLE_ERROR("Static inbound {}", inbound_semantic.Message());
-        return false;
     }
 
     const auto semantic = ValidateOutboundSelectionSemantics(
@@ -2026,48 +2133,45 @@ std::shared_ptr<const transport::TlsPemMaterial> LoadValidatedPanelTlsPem(
     tls.cert_file = std::move(cert_file);
     tls.key_file = std::move(key_file);
     transport::LoadTlsPemMaterial(tls);
-    if (!transport::SslContext::CreateServer(tls)) {
+    if (!transport::ValidateServerTlsConfig(tls)) {
         throw std::invalid_argument(
             "Panel TLS certificate or private key is invalid");
     }
     return std::move(tls.pem);
 }
 
-void PrepareStreamTlsMaterials(transport::StreamSettings& settings) {
-    if (settings.IsTls() && !settings.tls.pem &&
-        (settings.tls.HasCertificatePair() || !settings.tls.ca_file.empty())) {
-        transport::LoadTlsPemMaterial(settings.tls);
-    }
-    if (settings.IsXHttp() && settings.xhttp.download_settings) {
-        auto download = *settings.xhttp.download_settings;
-        PrepareStreamTlsMaterials(download.stream_settings);
-        settings.xhttp.download_settings =
-            std::make_shared<const transport::XHttpDownloadSettings>(std::move(download));
+void PreparePanelTlsConfigMaterial(PanelTlsConfig& tls) {
+    if (tls.enabled && !tls.self_signed &&
+        !tls.cert_file.empty() && !tls.key_file.empty() && !tls.pem) {
+        tls.pem = LoadValidatedPanelTlsPem(tls.cert_file, tls.key_file);
     }
 }
 
 }  // namespace
 
-void PreparePanelTlsMaterials(Config& config) {
+void PrepareTlsMaterials(Config& config) {
     for (auto& inbound : config.static_inbounds) {
-        PrepareStreamTlsMaterials(inbound.stream_settings);
+        transport::LoadStreamTlsMaterials(inbound.stream_settings);
     }
     for (auto& outbound : config.outbounds) {
-        PrepareStreamTlsMaterials(outbound.stream_settings);
+        transport::LoadStreamTlsMaterials(outbound.stream_settings);
     }
     for (auto& panel : config.panels) {
-        if (panel.TLSEnable && !panel.TLSCert.empty() && !panel.TLSKey.empty() && !panel.TLSPem) {
-            panel.TLSPem = LoadValidatedPanelTlsPem(panel.TLSCert, panel.TLSKey);
+        PreparePanelTlsConfigMaterial(panel.tls);
+        for (auto& group : panel.nodes) {
+            if (group.tls) {
+                PreparePanelTlsConfigMaterial(*group.tls);
+            }
         }
     }
 }
 
 PanelNodeIds PanelNodeIds::Parse(const infra::value& value) {
     if (!value.is_array()) {
-        throw std::invalid_argument("Panel NodeIDs must be an array");
+        throw std::invalid_argument("Panel nodeIds must be an array");
     }
     if (value.as_array().empty()) {
-        throw std::invalid_argument("Panel NodeIDs must not be empty");
+        throw std::invalid_argument("Panel nodeIds must not be empty");
     }
 
     PanelNodeIds result;
@@ -2079,35 +2183,26 @@ PanelNodeIds PanelNodeIds::Parse(const infra::value& value) {
         if (item.is_int64()) {
             const int64_t signed_value = item.as_int64();
             if (signed_value <= 0) {
-                throw std::invalid_argument("Panel NodeID must be positive");
+                throw std::invalid_argument("Panel nodeIds entry must be positive");
             }
             raw = static_cast<uint64_t>(signed_value);
         } else if (item.is_uint64()) {
             raw = item.as_uint64();
         } else {
-            throw std::invalid_argument("Panel NodeID must be an integer");
+            throw std::invalid_argument("Panel nodeIds entry must be an integer");
         }
         if (raw == 0 || raw > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument(std::format(
-                "Panel NodeID {} must be between 1 and {}",
+                "Panel nodeIds entry {} must be between 1 and {}",
                 raw, std::numeric_limits<int>::max()));
         }
         const int node_id = static_cast<int>(raw);
         if (!unique.insert(node_id).second) {
             throw std::invalid_argument(std::format(
-                "Panel NodeID {} is duplicated", node_id));
+                "Panel nodeIds entry {} is duplicated", node_id));
         }
         result.values_.push_back(node_id);
     }
-    return result;
-}
-
-PanelNodeIds PanelNodeIds::Single(int node_id) {
-    if (node_id <= 0) {
-        throw std::invalid_argument("Panel NodeID must be positive");
-    }
-    PanelNodeIds result;
-    result.values_.push_back(node_id);
     return result;
 }
 
@@ -2186,8 +2281,11 @@ std::optional<PanelApiUrlParts> ParsePanelApiUrl(std::string_view url) {
                 !common::IsValidDnsHostname(split->host, common::TrailingDotPolicy::Allow))) {
         return std::nullopt;
     }
-    std::string normalized_host(split->host);
-    if (!literal_address) {
+    std::string normalized_host;
+    if (literal_address) {
+        normalized_host = common::AddressText(*literal_address).View();
+    } else {
+        normalized_host = split->host;
         common::NormalizeDnsHostnameInPlace(normalized_host);
         if (common::ParseLiteral(normalized_host).has_value()) {
             return std::nullopt;
@@ -2206,126 +2304,229 @@ std::optional<PanelApiUrlParts> ParsePanelApiUrl(std::string_view url) {
     };
 }
 
+PanelTlsConfig PanelTlsConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 4> kKeys{
+        "enabled", "selfSigned", "certFile", "keyFile"};
+    RejectUnknownKeys(j, kKeys, "panel tls");
+    PanelTlsConfig cfg;
+    cfg.enabled = JsonBoolOr(j, "enabled", false);
+    cfg.self_signed = JsonBoolOr(j, "selfSigned", false);
+    cfg.cert_file = OptionalPath(j, "certFile");
+    cfg.key_file = OptionalPath(j, "keyFile");
+    return cfg;
+}
+
+bool PanelTlsConfig::Validate(const PanelLogContext& log_context) const {
+    if (!enabled) {
+        if (self_signed || !cert_file.empty() || !key_file.empty()) {
+            LOG_PANEL_ERROR(log_context,
+                "Panel TLS is disabled; remove selfSigned, certFile, and keyFile or set enabled: true");
+            return false;
+        }
+        return true;
+    }
+    if (cert_file.empty() != key_file.empty()) {
+        LOG_PANEL_ERROR(log_context, "Panel TLS certFile and keyFile must be configured together");
+        return false;
+    }
+    if (self_signed && !cert_file.empty()) {
+        LOG_PANEL_ERROR(log_context, "Panel TLS cannot combine selfSigned with certFile/keyFile");
+        return false;
+    }
+    if (!self_signed && cert_file.empty()) {
+        LOG_PANEL_ERROR(log_context,
+            "Panel TLS requires certFile and keyFile, or explicit selfSigned: true");
+        return false;
+    }
+    return true;
+}
+
+PanelNodeGroupConfig PanelNodeGroupConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 9> kKeys{
+        "nodeIds", "nodeType", "listenIp", "sendThrough", "sendThroughStrategy",
+        "enableDns", "dnsType", "proxyProtocol", "tls"};
+    RejectUnknownKeys(j, kKeys, "panel node group");
+
+    PanelNodeGroupConfig cfg;
+    if (const auto* ids = j.if_contains("nodeIds")) {
+        cfg.node_ids = PanelNodeIds::Parse(*ids);
+    }
+    cfg.node_type = common::LowerAscii(JsonStringOr(j, "nodeType", ""));
+    if (j.contains("listenIp")) {
+        cfg.listen_ip = ParseInboundListen(j, "listenIp", "Panel node listenIp", transport::InboundListen{});
+    }
+    cfg.send_through = ParseOptionalOutboundBind(j, "panel node");
+    if (const auto enable_dns = RequireJson(ParseJsonBool(j, "enableDns"))) {
+        cfg.enable_dns = *enable_dns;
+    }
+    if (const auto* value = j.if_contains("dnsType")) {
+        if (!value->is_string()) {
+            throw std::invalid_argument("Panel node dnsType must be a domain strategy string");
+        }
+        const auto strategy = proxy::ParseDomainStrategy(value->as_string());
+        if (!strategy) {
+            throw std::invalid_argument("Panel node dnsType is not a supported domain strategy");
+        }
+        cfg.dns_type = *strategy;
+    }
+    if (j.contains("proxyProtocol")) {
+        cfg.proxy_protocol = ParseProxyProtocolMode(j, "proxyProtocol");
+    }
+    if (const auto* tls_obj = RequireJson(ParseJsonObject(j, "tls"))) {
+        cfg.tls = PanelTlsConfig::FromJson(*tls_obj);
+    }
+    return cfg;
+}
+
 PanelConfig PanelConfig::FromJson(const object& j) {
+    static constexpr std::array<std::string_view, 13> kKeys{
+        "name", "type", "apiHost", "key", "requestTimeout",
+        "listenIp", "sendThrough", "sendThroughStrategy",
+        "enableDns", "dnsType", "proxyProtocol", "tls", "nodes"};
+    RejectUnknownKeys(j, kKeys, "panel");
 
     PanelConfig cfg;
-    cfg.Name = JsonStringOr(j, "name", "");
-    cfg.Type = JsonStringOr(j, "type", common::kV2Board);
-    if (common::EqualsAsciiCI(cfg.Type, common::kV2Board)) {
-        cfg.Type = std::string(common::kV2Board);
+    cfg.name = JsonStringOr(j, "name", "");
+    cfg.type = JsonStringOr(j, "type", common::kV2Board);
+    if (common::EqualsAsciiCI(cfg.type, common::kV2Board)) {
+        cfg.type = std::string(common::kV2Board);
     }
-    cfg.APIHost   = JsonStringOr(j, "apiHost", "");
-    cfg.Key       = JsonStringOr(j, "key", "");
-
-    cfg.RequestTimeout = std::chrono::seconds(
-        JsonUint32Or(j, "requestTimeout", static_cast<uint32_t>(cfg.RequestTimeout.count())));
-
-    cfg.NodeType = common::LowerAscii(
-        JsonStringOr(j, "nodeType", common::kDefaultNodeProtocol));
-
-    if (const auto* node_ids = j.if_contains("nodeIDs")) {
-        cfg.NodeIDs = PanelNodeIds::Parse(*node_ids);
+    cfg.api_host = JsonStringOr(j, "apiHost", "");
+    cfg.key = JsonStringOr(j, "key", "");
+    cfg.request_timeout = std::chrono::seconds(
+        JsonUint32Or(j, "requestTimeout", static_cast<uint32_t>(cfg.request_timeout.count())));
+    cfg.listen_ip = ParseInboundListen(j, "listenIp", "Panel listenIp", cfg.listen_ip);
+    if (auto bind = ParseOptionalOutboundBind(j, "panel")) {
+        cfg.send_through = std::move(*bind);
     }
-    if (!j.contains("name") && !cfg.NodeIDs.Empty()) {
-        cfg.Name = std::format("{}-{}", cfg.NodeType, cfg.NodeIDs.Front());
-    }
-    cfg.ListenIP = ParseInboundListen(j, "listenIP", "Panel listenIP", cfg.ListenIP);
-    if (const auto* send_ip = j.if_contains("sendIP")) {
-        if (!send_ip->is_string()) {
-            throw std::invalid_argument("Panel sendIP must be a string");
-        }
-        auto parsed = transport::OutboundBind::Parse(send_ip->as_string());
-        if (!parsed) {
-            throw std::invalid_argument(std::format(
-                "Panel sendIP '{}' must be auto, wildcard, or an IP address",
-                send_ip->as_string()));
-        }
-        cfg.SendIP = std::move(*parsed);
-    }
-    cfg.EnableDNS = JsonBoolOr(j, "enableDNS", cfg.EnableDNS);
+    cfg.enable_dns = JsonBoolOr(j, "enableDns", cfg.enable_dns);
     if (const auto* value = j.if_contains("dnsType")) {
         if (!value->is_string()) {
             throw std::invalid_argument("Panel dnsType must be a domain strategy string");
         }
-        const auto strategy =
-            proxy::ParseDomainStrategy(value->as_string());
+        const auto strategy = proxy::ParseDomainStrategy(value->as_string());
         if (!strategy) {
             throw std::invalid_argument("Panel dnsType is not a supported domain strategy");
         }
-        cfg.DNSType = *strategy;
+        cfg.dns_type = *strategy;
     }
-    cfg.ProxyProtocol = ParseProxyProtocolMode(j, "proxyProtocol", cfg.ProxyProtocol);
-    cfg.TLSEnable = JsonBoolOr(j, "tlsEnable", cfg.TLSEnable);
-    cfg.TLSCert   = JsonStringOr(j, "tlsCert", cfg.TLSCert);
-    cfg.TLSKey    = JsonStringOr(j, "tlsKey", cfg.TLSKey);
+    cfg.proxy_protocol = ParseProxyProtocolMode(j, "proxyProtocol", cfg.proxy_protocol);
+    if (const auto* tls_obj = RequireJson(ParseJsonObject(j, "tls"))) {
+        cfg.tls = PanelTlsConfig::FromJson(*tls_obj);
+    }
+    if (const auto* nodes_val = j.if_contains("nodes")) {
+        if (!nodes_val->is_array()) {
+            throw std::invalid_argument("Panel nodes must be an array");
+        }
+        cfg.nodes.reserve(nodes_val->as_array().size());
+        for (const auto& item : nodes_val->as_array()) {
+            if (!item.is_object()) {
+                throw std::invalid_argument("Panel nodes entries must be objects");
+            }
+            cfg.nodes.push_back(PanelNodeGroupConfig::FromJson(item.as_object()));
+        }
+    }
     return cfg;
 }
 
-bool PanelConfig::Validate() const {
-    const PanelLogContext log_context{Name, APIHost, NodeIDs.Empty() ? 0 : NodeIDs.Front(), NodeType};
-    if (RequestTimeout <= std::chrono::seconds::zero() ||
-        RequestTimeout > std::chrono::seconds(common::kMaxPanelRequestTimeout)) {
-        LOG_PANEL_ERROR(log_context, "Panel RequestTimeout must be between 1 and {} seconds",
+std::optional<PanelApiUrlParts> PanelConfig::Validate() const {
+    const PanelLogContext panel_log{name, api_host, 0, ""};
+    if (request_timeout <= std::chrono::seconds::zero() ||
+        request_timeout > std::chrono::seconds(common::kMaxPanelRequestTimeout)) {
+        LOG_PANEL_ERROR(panel_log, "Panel requestTimeout must be between 1 and {} seconds",
                         common::kMaxPanelRequestTimeout);
-        return false;
+        return std::nullopt;
     }
-    if (Name.empty()) {
-        LOG_PANEL_ERROR(log_context, "Panel name is required");
-        return false;
+    if (name.empty()) {
+        LOG_PANEL_ERROR(panel_log, "Panel name is required");
+        return std::nullopt;
     }
-    if (!IsValidPanelName(Name)) {
-        LOG_PANEL_ERROR(log_context, "Panel name must not contain control characters");
-        return false;
+    if (!IsValidPanelName(name)) {
+        LOG_PANEL_ERROR(panel_log, "Panel name must not contain control characters or slashes");
+        return std::nullopt;
     }
-    if (APIHost.empty()) {
-        LOG_PANEL_ERROR(log_context, "Panel ApiHost is required");
-        return false;
+    if (api_host.empty()) {
+        LOG_PANEL_ERROR(panel_log, "Panel apiHost is required");
+        return std::nullopt;
     }
-    if (!ParsePanelApiUrl(APIHost)) {
-        LOG_PANEL_ERROR(log_context, "Panel ApiHost is invalid");
-        return false;
+    auto parts = ParsePanelApiUrl(api_host);
+    if (!parts) {
+        LOG_PANEL_ERROR(panel_log, "Panel apiHost is invalid");
+        return std::nullopt;
     }
-    if (Key.empty()) {
-        LOG_PANEL_ERROR(log_context, "Panel ApiKey is required");
-        return false;
+    if (key.empty()) {
+        LOG_PANEL_ERROR(panel_log, "Panel key is required");
+        return std::nullopt;
     }
-    if (!IsValidPanelKey(Key)) {
-        LOG_PANEL_ERROR(log_context, "Panel ApiKey contains invalid characters");
-        return false;
+    if (!IsValidPanelKey(key)) {
+        LOG_PANEL_ERROR(panel_log, "Panel key contains invalid characters");
+        return std::nullopt;
     }
-    if (NodeIDs.Empty()) {
-        LOG_PANEL_ERROR(log_context, "Panel NodeIDs is required");
-        return false;
+    if (type != common::kV2Board) {
+        LOG_PANEL_ERROR(panel_log, "Panel type must be {}", common::kV2Board);
+        return std::nullopt;
     }
-    if (Type != common::kV2Board) {
-        LOG_PANEL_ERROR(log_context, "Panel Type must be {}", common::kV2Board);
-        return false;
+    if (!tls.Validate(panel_log)) return std::nullopt;
+    if (nodes.empty()) {
+        LOG_PANEL_ERROR(panel_log, "Panel nodes must not be empty");
+        return std::nullopt;
     }
-    if (NodeType != common::kVmess &&
-        NodeType != common::kVless &&
-        NodeType != common::kTrojan &&
-        NodeType != common::kShadowsocks &&
-        NodeType != common::kAnyTLS &&
-        NodeType != common::kHysteria &&
-        NodeType != common::kHysteria2) {
-        LOG_PANEL_ERROR(log_context,
-                  "Panel NodeType must be {}, {}, {}, {}, {}, {} or {}",
-                  common::kVmess,
-                  common::kVless,
-                  common::kTrojan,
-                  common::kShadowsocks,
-                  common::kAnyTLS,
-                  common::kHysteria,
-                  common::kHysteria2);
-        return false;
-    }
-    if (TLSEnable) {
-        if (TLSCert.empty() != TLSKey.empty()) {
-            LOG_PANEL_ERROR(log_context, "Panel TLSCert and TLSKey must be configured together");
-            return false;
+    for (const auto& group : nodes) {
+        const PanelLogContext group_log{
+            name, api_host, group.node_ids.Empty() ? 0 : group.node_ids.Front(), group.node_type};
+        if (group.node_ids.Empty()) {
+            LOG_PANEL_ERROR(group_log, "Panel nodeIds is required");
+            return std::nullopt;
+        }
+        if (group.node_type != common::kVmess &&
+            group.node_type != common::kVless &&
+            group.node_type != common::kTrojan &&
+            group.node_type != common::kShadowsocks &&
+            group.node_type != common::kAnyTLS &&
+            group.node_type != common::kHysteria &&
+            group.node_type != common::kHysteria2) {
+            LOG_PANEL_ERROR(group_log,
+                "Panel nodeType must be {}, {}, {}, {}, {}, {} or {}",
+                common::kVmess, common::kVless, common::kTrojan,
+                common::kShadowsocks, common::kAnyTLS, common::kHysteria, common::kHysteria2);
+            return std::nullopt;
+        }
+        if (group.tls && !group.tls->Validate(group_log)) return std::nullopt;
+        const auto& effective_tls = group.tls ? *group.tls : tls;
+        if (common::CanonicalPanelNodeFamily(group.node_type) == common::kHysteria &&
+            !effective_tls.enabled) {
+            LOG_PANEL_ERROR(group_log, "Hysteria requires tls.enabled: true");
+            return std::nullopt;
         }
     }
-    return true;
+    return parts;
+}
+
+std::vector<PanelNodeRuntimeConfig> ExpandPanelNodes(
+    std::span<const PanelConfig> panels) {
+    std::vector<PanelNodeRuntimeConfig> expanded;
+    for (const auto& panel : panels) {
+        for (const auto& group : panel.nodes) {
+            for (const int node_id : group.node_ids.Values()) {
+                expanded.push_back(PanelNodeRuntimeConfig{
+                    .panel_name = panel.name,
+                    .panel_type = panel.type,
+                    .api_host = panel.api_host,
+                    .key = panel.key,
+                    .request_timeout = panel.request_timeout,
+                    .node_id = node_id,
+                    .node_type = group.node_type,
+                    .listen_ip = group.listen_ip.value_or(panel.listen_ip),
+                    .send_through = group.send_through.value_or(panel.send_through),
+                    .enable_dns = group.enable_dns.value_or(panel.enable_dns),
+                    .dns_type = group.dns_type.value_or(panel.dns_type),
+                    .proxy_protocol = group.proxy_protocol.value_or(panel.proxy_protocol),
+                    .tls = group.tls.value_or(panel.tls),
+                });
+            }
+        }
+    }
+    return expanded;
 }
 
 
@@ -2494,14 +2695,13 @@ tl::expected<void, std::string> ValidateGrpcServiceName(
     return {};
 }
 
-tl::expected<std::string, std::string> ParseAnyTlsPaddingScheme(
-    const infra::value& value, std::string_view field) {
-    std::string scheme;
-    if (value.is_null()) {
-        return scheme;
-    }
+tl::expected<std::shared_ptr<const proxy::AnyTlsPaddingScheme>, std::string>
+ParseAnyTlsPaddingScheme(const infra::value& value, std::string_view field) {
+    if (value.is_null()) return nullptr;
+    std::string joined;
+    std::string_view scheme;
     if (value.is_string()) {
-        scheme = std::string(value.as_string());
+        scheme = value.as_string();
     } else if (value.is_array()) {
         bool first = true;
         for (const auto& item : value.as_array()) {
@@ -2510,27 +2710,25 @@ tl::expected<std::string, std::string> ParseAnyTlsPaddingScheme(
                     "{} must contain only strings", field));
             }
             if (!first) {
-                scheme.push_back('\n');
+                joined.push_back('\n');
             }
-            scheme.append(item.as_string());
+            joined.append(item.as_string());
             first = false;
         }
+        scheme = joined;
     } else {
         return tl::unexpected(std::format(
             "{} must be a string, array of strings, or null", field));
     }
-    if (scheme.empty()) {
-        return scheme;
-    }
+    if (scheme.empty()) return nullptr;
     // The advertised raw scheme must fit in one UpdatePaddingScheme frame.
     if (scheme.size() > proxy::kMaxFramePayload) {
         return tl::unexpected(std::format(
             "{} exceeds {} bytes", field, proxy::kMaxFramePayload));
     }
-    if (!proxy::ParseAnyTlsPaddingScheme(scheme)) {
-        return tl::unexpected(std::format("{} is invalid", field));
-    }
-    return scheme;
+    auto parsed = proxy::ParseAnyTlsPaddingScheme(scheme);
+    if (!parsed) return tl::unexpected(std::format("{} is invalid", field));
+    return std::make_shared<const proxy::AnyTlsPaddingScheme>(std::move(*parsed));
 }
 
 }  // namespace infra

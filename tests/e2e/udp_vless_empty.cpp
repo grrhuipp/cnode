@@ -29,10 +29,10 @@ TEST_P(VlessEmptyDatagrams, TwoRealNodesPreserveEmptyMessagesTargetsAndAssociati
         {{"protocol", "vless"},
          {"settings", {{"address", "127.0.0.1"}, {"port", exit_port.port},
                        {"id", UserId}, {"encryption", "none"}, {"packetEncoding", encoding}}}});
-    Child exit({Binary().string(), "--config-dir", exit_root.Path().string()},
+    Child exit({Binary().string(), "-c", (exit_root.Path() / "config.json").string()},
                exit_root.Path() / "child.log");
     exit.WaitForServerStart();
-    Child entry({Binary().string(), "--config-dir", entry_root.Path().string()},
+    Child entry({Binary().string(), "-c", (entry_root.Path() / "config.json").string()},
                 entry_root.Path() / "child.log");
     entry.WaitForServerStart();
 

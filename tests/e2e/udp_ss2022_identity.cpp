@@ -40,16 +40,15 @@ TEST_P(Ss2022UdpIdentity, AuthenticatesUsersAndPreservesReplayNamespaces) {
         auto key = BigEndian(i, 8) + std::string(key_size - 8, '\x7b');
         clients.push_back({{"password", Base64(key)}});
     }
-    WriteJson(root.Path(), "config.json", {{"workers", 1},
-        {"log", {{"logDir", (root.Path() / "logs").string()}}}});
-    WriteJson(root.Path(), "inbounds.json", Json::array({{
+    Json config = {{"workers", 1}, {"log", {{"logDir", (root.Path() / "logs").string()}}}};
+    config["inbounds"] = Json::array({{
         {"tag", "identity-udp"}, {"protocol", "shadowsocks"}, {"listen", "127.0.0.1"},
-        {"port", reservation.port}, {"outboundTag", "direct"},
-        {"settings", {{"method", method}, {"password", Base64(identity_key)}, {"clients", clients}}}}}));
-    WriteJson(root.Path(), "outbounds.json", Json::array({{
-        {"tag", "direct"}, {"protocol", "freedom"}, {"settings", Json::object()}}}));
+        {"port", reservation.port}, {"outbound", "direct"},
+        {"settings", {{"method", method}, {"serverKey", Base64(identity_key)}, {"clients", std::move(clients)}}}}});
+    config["outbounds"] = Json::array({{{"tag", "direct"}, {"protocol", "freedom"}}});
+    WriteJson(root.Path(), "config.json", config);
     const auto port = reservation.port;
-    Child child({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForServerStart();
     Client first(port, peer.Port(), true, false, "127.0.0.1", cipher);
     Client second(port, peer.Port(), true, true, "127.0.0.1", cipher);

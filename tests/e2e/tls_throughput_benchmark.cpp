@@ -180,7 +180,7 @@ TEST_P(TlsThroughputBenchmark, VerifiedTransfer) {
     const auto port = reservation.Port();
     tls::Config(root.Path(), Json::array({tls::Inbound(port, TlsSettings(true))}),
                 Json::array({tls::Direct()}),
-                {{"log", {{"loglevel", "info"}}},
+                {{"workers", Workers}, {"log", {{"logLevel", "info"}}},
                  {"timeouts", {{"handshake", 10}, {"connIdle", 120}, {"write", 120},
                                {"uplinkOnly", 10}, {"downlinkOnly", 10}}}});
     // Child deliberately exposes no pid. No other child is spawned in this
@@ -190,7 +190,7 @@ TEST_P(TlsThroughputBenchmark, VerifiedTransfer) {
     // a cumulative maximum across children, so do not mislabel it as per-run RSS.
     const auto usage_before = ChildrenUsage();
     const auto lifetime_started = Clock::now();
-    Child child({binary.string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child child({binary.string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     child.WaitForLog("server started", Remaining(deadline));
     Require(child.Running(), "cnode exited at startup");
     const auto startup_memory = child.ReadMemorySnapshot();

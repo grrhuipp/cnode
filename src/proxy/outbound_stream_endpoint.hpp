@@ -21,7 +21,7 @@ struct PreparedNextHop {
 };
 
 // The one application of a protocol's stream defaults (TLS requirement,
-// fallback SNI, ALPN) to the source streamSettings. Without an explicit
+// fallback SNI) to the source streamSettings. Without an explicit
 // fallback server name the next hop's address is used.
 [[nodiscard]] inline PreparedNextHop PrepareNextHop(
     const infra::OutboundSourceConfig& source,

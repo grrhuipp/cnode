@@ -4,6 +4,7 @@
 #include "app/user_online_tracker.hpp"
 #include "app/worker_mailbox.hpp"
 #include "common/asio_types.hpp"
+#include "common/coordinator_channel.hpp"
 #include "infra/runtime_config_types.hpp"
 #include "proxy/register_builtins.hpp"
 #include "transport/xhttp_coordinator.hpp"
@@ -46,7 +47,7 @@ public:
     void RegisterWorker() noexcept;
     [[nodiscard]] uint32_t WorkerCount() const noexcept;
 
-    using ReservedOperation = transport::XHttpSessionCoordinator::ReservedCleanup;
+    using ReservedOperation = common::CoordinatorChannel::ReservedCleanup;
     template <typename Op>
         requires std::derived_from<Op, ReservedOperation>
     void PostReserved(std::unique_ptr<Op> operation) noexcept {
@@ -67,7 +68,7 @@ public:
     [[nodiscard]] bool AdmissionClosed() const noexcept { return mailbox_.IsClosed(); }
 
     // Workers borrow the limiter facade until they join. All mutable state,
-    // including the remaining service accessors, belongs to the control executor.
+    // including the remaining service accessors, belongs to the admission executor.
     [[nodiscard]] ConnectionLimiter& Limiter() noexcept;
     [[nodiscard]] bool HasServices() const noexcept { return services_ != nullptr; }
     [[nodiscard]] OnlineDeviceCounts& DeviceCounts() noexcept;
@@ -80,7 +81,7 @@ public:
     void CloseAdmission() noexcept { mailbox_.CloseAdmission(); }
     net::awaitable<void> AsyncJoin();
     // After admission closes and Workers join, drain all remaining reserved
-    // returns before releasing the entire service set on the control executor.
+    // returns before releasing the entire service set on the admission executor.
     net::awaitable<void> Finalize();
 private:
     struct ReservedState;

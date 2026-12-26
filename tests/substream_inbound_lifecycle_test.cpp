@@ -566,7 +566,7 @@ void RunCase(int mode, bool blocked_writes, bool mux) {
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
         .stream_settings = {}, .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
     const proxy::InboundSettings settings{
-        receiver.dispatch_policy, receiver.stream_settings.network_mode == transport::NetworkMode::Tcp,
+        receiver.dispatch_policy, receiver.stream_settings.IsTcp(),
         receiver.stream_settings.IsTlsLike()};
     common::Context context;
     context.inbound.tag = "lifecycle";
@@ -807,7 +807,7 @@ void RunHandshakeCase(int mode) {
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
         .stream_settings = {}, .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
     const proxy::InboundSettings settings{
-        receiver.dispatch_policy, receiver.stream_settings.network_mode == transport::NetworkMode::Tcp,
+        receiver.dispatch_policy, receiver.stream_settings.IsTcp(),
         receiver.stream_settings.IsTlsLike()};
     common::Context context;
     context.inbound.tag = "handshake";
@@ -970,7 +970,7 @@ void RunIdentityCase(int mode) {
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
         .stream_settings = {}, .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
     const proxy::InboundSettings settings{
-        receiver.dispatch_policy, receiver.stream_settings.network_mode == transport::NetworkMode::Tcp,
+        receiver.dispatch_policy, receiver.stream_settings.IsTcp(),
         receiver.stream_settings.IsTlsLike()};
     common::Context context;
     context.inbound.tag = "identity";
@@ -1137,7 +1137,7 @@ void RunParsingCase(int mode) {
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
         .stream_settings = {}, .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
     const proxy::InboundSettings settings{
-        receiver.dispatch_policy, receiver.stream_settings.network_mode == transport::NetworkMode::Tcp,
+        receiver.dispatch_policy, receiver.stream_settings.IsTcp(),
         receiver.stream_settings.IsTlsLike()};
     common::Context context;
     context.inbound.tag = "parsing";
@@ -1253,7 +1253,7 @@ void RunQueueCase(int mode, uint32_t seed = 0) {
     ReceiverSettings receiver{.inbound_tag = {}, .inbound_tags = {}, .protocol = {},
         .stream_settings = {}, .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
     const proxy::InboundSettings settings{
-        receiver.dispatch_policy, receiver.stream_settings.network_mode == transport::NetworkMode::Tcp,
+        receiver.dispatch_policy, receiver.stream_settings.IsTcp(),
         receiver.stream_settings.IsTlsLike()};
     common::Context context;
     context.inbound.tag = "queue";
@@ -1419,7 +1419,7 @@ void RunMuxUdpCase(int mode) {
         .inbound_tag = {}, .inbound_tags = {}, .protocol = {}, .stream_settings = {},
         .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
     const proxy::InboundSettings settings{
-        receiver.dispatch_policy, receiver.stream_settings.network_mode == transport::NetworkMode::Tcp,
+        receiver.dispatch_policy, receiver.stream_settings.IsTcp(),
         receiver.stream_settings.IsTlsLike()};
     common::Context context;
     context.inbound.tag = "mux-udp";
@@ -1640,7 +1640,7 @@ TEST(MuxUdpLifecycle, LateUdpKeepWithTargetOnClosedSubSessionDoesNotBreakMuxConn
         .inbound_tag = {}, .inbound_tags = {}, .protocol = {}, .stream_settings = {},
         .dispatch_policy = {{}, routing::ForceOutbound{"direct"}}};
     const proxy::InboundSettings settings{
-        receiver.dispatch_policy, receiver.stream_settings.network_mode == transport::NetworkMode::Tcp,
+        receiver.dispatch_policy, receiver.stream_settings.IsTcp(),
         receiver.stream_settings.IsTlsLike()};
     common::Context context;
     context.inbound.tag = "mux-udp-late-keep";

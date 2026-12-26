@@ -116,11 +116,7 @@ TEST(Http2UploadBudget, DataQueuedBeforeSessionLookupIsChargedExactly) {
     acceptor.accept(accepted);
     auto raw = std::make_unique<::transport::TcpStream>(std::move(accepted));
     auto sink = std::make_shared<DeferredReadSink>(io);
-    ::transport::StreamSettings raw_settings;
-    raw_settings.network_mode = ::transport::ParseNetworkMode("xhttp");
-    raw_settings.xhttp.path = "/fixture";
-    raw_settings.xhttp.mode = ::transport::XHttpMode::StreamUp;
-    const auto settings = ::transport::NormalizeStreamSettings(raw_settings);
+    const auto settings = Http2FixtureSettings("xhttp", ::transport::XHttpMode::StreamUp);
     bool returned = false;
     std::exception_ptr failure;
     auto build = [&]() -> net::awaitable<void> {
@@ -163,7 +159,7 @@ TEST(Http2UploadBudget, DataQueuedBeforeSessionLookupIsChargedExactly) {
              "session did not read the whole upload");
 
     const auto target = ::transport::FindLocalXHttpUploadTarget(
-        io, settings.xhttp.session_namespace, "budget", ::transport::XHttpSessionAccess::Upload);
+        io, settings.XHttp().session_namespace, "budget", ::transport::XHttpSessionAccess::Upload);
     ASSERT_TRUE(target.session);
     // Everything was consumed: the whole budget, and no more, is free.
     EXPECT_TRUE(target.session->Reserve(::transport::XHttpPacketQueue::kMaxQueuedBytes));

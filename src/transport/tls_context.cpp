@@ -1,9 +1,10 @@
 #include "tls_context.hpp"
-#include "transport/tls_stream.hpp"
+#include "tls_stream.hpp"
 #include "transport/stream_settings.hpp"
 #include "transport/transport_security.hpp"
 #include "common/awaitable_task_group.hpp"
 #include "common/domain_name.hpp"
+#include "common/file_descriptor.hpp"
 #include "common/ip_address.hpp"
 #include "infra/log.hpp"
 #include <openssl/asn1.h>
@@ -169,7 +170,11 @@ std::unique_ptr<SslContext> SslContext::CreateQuicServer(
 std::unique_ptr<SslContext> SslContext::CreateServer(
     const TlsConfig& config, TlsServerTransport transport,
     std::span<const std::string> alpn) {
-    if (config.cert_file.empty() && config.key_file.empty()) {
+    if (config.self_signed) {
+        if (!config.cert_file.empty() || !config.key_file.empty() || config.pem) {
+            LOG_ERROR("self-signed TLS cannot use a configured certificate or key");
+            return nullptr;
+        }
         auto renewal_config = config;
         if (transport == TlsServerTransport::Quic)
             renewal_config.alpn.assign(alpn.begin(), alpn.end());
@@ -223,14 +228,15 @@ namespace {
 [[nodiscard]] std::unique_ptr<SslContext> CreateSecurityContext(
     const StreamSettings& settings, StreamEndpointRole role) {
     if (role == StreamEndpointRole::Inbound) {
-        if (settings.IsReality()) {
-            return SslContext::CreateServerReality(settings.reality, settings.tls);
+        if (const auto* reality = settings.FindReality()) {
+            return SslContext::CreateServerReality(*reality, reality->alpn);
         }
-        return SslContext::CreateServer(settings.tls);
+        return SslContext::CreateServer(settings.Tls());
     }
-    return settings.IsReality()
-        ? SslContext::CreateClientReality(settings.reality, settings.tls)
-        : SslContext::CreateClient(settings.tls);
+    if (const auto* reality = settings.FindReality()) {
+        return SslContext::CreateClientReality(*reality, reality->alpn);
+    }
+    return SslContext::CreateClient(settings.Tls());
 }
 
 }  // namespace
@@ -251,15 +257,29 @@ TransportSecurity::TransportSecurity(
                 role == StreamEndpointRole::Inbound ? "server" : "client"));
         }
     }
-    if (role == StreamEndpointRole::Outbound && settings.IsXHttp() &&
-        settings.xhttp.download_settings) {
-        xhttp_download_ = std::make_shared<TransportSecurity>(
-            settings.xhttp.download_settings->stream_settings,
-            StreamEndpointRole::Outbound);
+    if (role == StreamEndpointRole::Outbound) {
+        if (const auto* xhttp = settings.FindXHttp(); xhttp && xhttp->download_settings) {
+            xhttp_download_ = std::make_shared<TransportSecurity>(
+                xhttp->download_settings->stream_settings,
+                StreamEndpointRole::Outbound);
+        }
     }
 }
 
 TransportSecurity::~TransportSecurity() = default;
+
+void LoadStreamTlsMaterials(StreamSettings& settings) {
+    const auto needs_pem = [](const TlsConfig* tls) {
+        return tls && !tls->pem && (tls->HasCertificatePair() || !tls->ca_file.empty());
+    };
+    if (auto* tls = settings.MutableTls(); needs_pem(tls)) LoadTlsPemMaterial(*tls);
+    if (auto* xhttp = settings.MutableXHttp(); xhttp && xhttp->download_settings &&
+        needs_pem(xhttp->download_settings->stream_settings.FindTls())) {
+        auto download = std::make_shared<XHttpDownloadSettings>(*xhttp->download_settings);
+        LoadTlsPemMaterial(download->stream_settings.EnsureTls());
+        xhttp->download_settings = std::move(download);
+    }
+}
 
 void TransportSecurity::Prepare(StreamSettings& settings, StreamEndpointRole role) {
     // Build independently first; a failed replacement leaves the published
@@ -267,26 +287,19 @@ void TransportSecurity::Prepare(StreamSettings& settings, StreamEndpointRole rol
     // caller updates TLS/REALITY fields in a copied settings object.
     auto source = settings;
     source.prepared_security.reset();
-    if (source.IsTls() && !source.tls.pem &&
-        (source.tls.HasCertificatePair() || !source.tls.ca_file.empty())) {
-        LoadTlsPemMaterial(source.tls);
-    }
-    if (role == StreamEndpointRole::Outbound && source.IsXHttp() &&
-        source.xhttp.download_settings) {
-        const auto& download_tls = source.xhttp.download_settings->stream_settings.tls;
-        if (source.xhttp.download_settings->stream_settings.IsTls() &&
-            !download_tls.pem &&
-            (download_tls.HasCertificatePair() || !download_tls.ca_file.empty())) {
-            auto download = *source.xhttp.download_settings;
-            LoadTlsPemMaterial(download.stream_settings.tls);
-            source.xhttp.download_settings =
-                std::make_shared<const XHttpDownloadSettings>(std::move(download));
-        }
-    }
+    LoadStreamTlsMaterials(source);
     auto prepared = std::make_shared<TransportSecurity>(source, role);
-    settings.tls.pem = std::move(source.tls.pem);
-    settings.xhttp.download_settings = std::move(source.xhttp.download_settings);
+    if (auto* source_tls = source.MutableTls()) {
+        settings.EnsureTls().pem = std::move(source_tls->pem);
+    }
+    if (auto* source_xhttp = source.MutableXHttp()) {
+        settings.EnsureXHttp().download_settings = std::move(source_xhttp->download_settings);
+    }
     settings.prepared_security = std::move(prepared);
+}
+
+bool ValidateServerTlsConfig(const TlsConfig& config) {
+    return static_cast<bool>(SslContext::CreateServer(config));
 }
 
 TransportSecurity::TransportSecurity(std::unique_ptr<SslContext> context)
@@ -296,14 +309,14 @@ void TransportSecurity::PrepareQuicServer(
     StreamSettings& settings, std::span<const std::string> alpn) {
     if (!settings.IsTls())
         throw std::invalid_argument("QUIC requires TLS");
-    auto tls = settings.tls;
+    auto tls = settings.Tls();
     if (!tls.pem && (tls.HasCertificatePair() || !tls.ca_file.empty())) {
         LoadTlsPemMaterial(tls);
     }
     auto context = SslContext::CreateQuicServer(tls, alpn);
     if (!context)
         throw std::invalid_argument("invalid QUIC TLS settings");
-    settings.tls.pem = std::move(tls.pem);
+    settings.EnsureTls().pem = std::move(tls.pem);
     settings.prepared_security = std::shared_ptr<const TransportSecurity>(
         new TransportSecurity(std::move(context)));
 }
@@ -735,17 +748,6 @@ namespace {
 // to a device or an unrelated large file from stalling configuration load.
 constexpr std::size_t kMaxTlsPemFileBytes = 1024 * 1024;
 
-struct FileDescriptor {
-    int fd = -1;
-    FileDescriptor() = default;
-    explicit FileDescriptor(int value) noexcept : fd(value) {}
-    FileDescriptor(const FileDescriptor&) = delete;
-    FileDescriptor& operator=(const FileDescriptor&) = delete;
-    ~FileDescriptor() {
-        if (fd >= 0) ::close(fd);
-    }
-};
-
 // The private key passes through here, so the file is read unbuffered into one
 // allocation sized up front: no stdio/stream buffer and no growth copy keeps
 // key bytes outside the returned string, and every error path wipes it.
@@ -758,7 +760,7 @@ std::string ReadTlsPemFile(const std::string& path, std::string_view kind) {
         throw std::invalid_argument(
             std::format("cannot open TLS {} file '{}'", kind, path));
     }
-    FileDescriptor file(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    const common::FileDescriptor file(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
     if (file.fd < 0) {
         throw std::invalid_argument(
             std::format("cannot open TLS {} file '{}'", kind, path));

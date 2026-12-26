@@ -2,11 +2,14 @@
 
 #include "transport/tls_context.hpp"
 #include "transport/tls_stream.hpp"
+#include "transport/transport_security.hpp"
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <ngtcp2/ngtcp2_crypto_boringssl.h>
+#include <array>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -30,6 +33,7 @@ bssl::UniquePtr<SSL_CTX> Context(long validity_seconds) {
 
 ::transport::TlsConfig RenewalConfig(std::string server_name) {
     ::transport::TlsConfig config;
+    config.self_signed = true;
     config.server_name = std::move(server_name);
     return config;
 }
@@ -61,6 +65,26 @@ struct RenewalHarness {
 }  // namespace
 
 class RenewedTlsServer : public testing::TestWithParam<bool> {};
+TEST_P(RenewedTlsServer, RequiresExplicitSelfSigningWithoutCertificateFiles) {
+    const std::array<std::string, 1> alpn{"h3"};
+    const auto create = [&](const transport::TlsConfig& config) {
+        return GetParam() ? transport::SslContext::CreateQuicServer(config, alpn)
+                          : transport::SslContext::CreateServer(config);
+    };
+    transport::TlsConfig config;
+    config.server_name = "renewal.example";
+    EXPECT_EQ(create(config), nullptr);
+    config.self_signed = true;
+    const auto context = create(config);
+    ASSERT_NE(context, nullptr);
+    auto* native = context->AcquireNative();
+    ASSERT_NE(native, nullptr);
+    auto* cert = SSL_CTX_get0_certificate(native);
+    ASSERT_NE(cert, nullptr);
+    EXPECT_EQ(X509_check_host(cert, config.server_name.c_str(), config.server_name.size(),
+                              X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, nullptr), 1);
+}
+
 TEST_P(RenewedTlsServer, PublishesNewSnapshotWithoutMutatingEstablishedConnection) {
     RenewalHarness harness;
     constexpr long kTenDays = 10L * 24 * 60 * 60;

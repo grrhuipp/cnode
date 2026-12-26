@@ -171,8 +171,8 @@ net::awaitable<DialResult> DialAndBuildTransport(
     }
     // A raw TCP stream gets no transport layer: nothing below would suspend
     // between arming and clearing the handshake deadlines.
-    if (target.stream_settings->network_mode == NetworkMode::Tcp &&
-        target.stream_settings->security_mode == SecurityMode::None) {
+    if (target.stream_settings->IsTcp() &&
+        target.stream_settings->IsSecurityNone()) {
         co_return tcp_result;
     }
 
@@ -308,9 +308,10 @@ void AppendPreferredFamilyCandidates(OutboundTransportTarget& target,
     if (settings.IsGrpc() && settings.IsReality()) {
         return std::string{};
     }
+    const auto* reality = settings.FindReality();
     const std::string_view effective_host =
-        (settings.IsReality() && !settings.reality.server_name.empty())
-            ? std::string_view(settings.reality.server_name)
+        (reality && !reality->server_name.empty())
+            ? std::string_view(reality->server_name)
             : fallback_host;
     std::string out;
     common::FormatHttpHostHeaderInto(
@@ -324,27 +325,21 @@ AttachXHttpDownloadTarget(
     const OutboundTargetOptions& options,
     const tcp::endpoint* inbound_local_addr,
     const std::optional<OutboundDialer::OrderedBind>& download_ordered) {
-    if (!options.stream_settings ||
-        !options.stream_settings->IsXHttp() ||
-        !options.stream_settings->xhttp.download_settings) {
-        co_return target;
-    }
-
-    const auto& upload_xhttp = options.stream_settings->xhttp;
-    if (upload_xhttp.IsStreamOne()) {
+    const auto& upload = options.stream_settings->XHttp();
+    if (upload.IsStreamOne()) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
 
-    const auto& download = *upload_xhttp.download_settings;
+    const auto& download = *upload.download_settings;
     if (download.address.empty() || download.port == 0) {
         co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
     }
     // A download target never carries its own downloadSettings; reject rather
     // than silently ignore a nested one.
-    if (!download.stream_settings.IsXHttp() ||
-        download.stream_settings.IsUnsupported() ||
-        download.stream_settings.xhttp.IsStreamOne() ||
-        download.stream_settings.xhttp.download_settings) {
+    const auto* download_xhttp = download.stream_settings.FindXHttp();
+    if (!download_xhttp ||
+        download_xhttp->IsStreamOne() ||
+        download_xhttp->download_settings) {
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
 
@@ -383,8 +378,8 @@ TryBuildLiteralOutboundTarget(const OutboundTargetOptions& options) {
     if (!options.literal_address && options.address.empty()) {
         return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
     }
-    if (options.stream_settings->IsXHttp() &&
-        options.stream_settings->xhttp.download_settings) {
+    if (const auto* xhttp = options.stream_settings->FindXHttp();
+        xhttp && xhttp->download_settings) {
         return std::nullopt;
     }
     const auto literal = options.literal_address
@@ -500,11 +495,9 @@ __attribute__((weak)) net::awaitable<DialResult> DialOutboundTransport(
 std::string_view ResolveOutboundTlsServerName(
     const StreamSettings& settings,
     std::string_view fallback_server_name) {
-    if (settings.IsReality() && !settings.reality.server_name.empty()) {
-        return settings.reality.server_name;
-    }
-    if (!settings.tls.server_name.empty()) {
-        return settings.tls.server_name;
+    const auto configured = settings.ConfiguredServerName();
+    if (!configured.empty()) {
+        return configured;
     }
     return fallback_server_name;
 }
@@ -542,11 +535,11 @@ BuildOutboundTransportTarget(OutboundTargetOptions options) {
     const OutboundDialer::OrderedBind* const ordered_ptr =
         bind.GetMode() == OutboundBind::Mode::Ordered ? &resolved_ordered : nullptr;
     std::optional<OutboundDialer::OrderedBind> download_ordered;
-    const bool has_download = options.stream_settings->IsXHttp() &&
-        options.stream_settings->xhttp.download_settings;
+    const auto* xhttp = options.stream_settings->FindXHttp();
+    const bool has_download = xhttp && xhttp->download_settings;
     if (has_download) {
         download_ordered = SelectOrderedBind(
-            options.stream_settings->xhttp.download_settings->send_through,
+            xhttp->download_settings->send_through,
             options.inbound_source_ip,
             options.inbound_user_id,
             options.inbound_user_email,

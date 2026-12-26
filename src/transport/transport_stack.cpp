@@ -10,7 +10,7 @@
 #include "common/http_headers.hpp"
 #include "transport/outbound_target_builder.hpp"
 #include "transport/tcp_stream.hpp"
-#include "transport/tls_stream.hpp"
+#include "tls_stream.hpp"
 #include "transport/ws_stream.hpp"
 #include <algorithm>
 #include <array>
@@ -41,7 +41,7 @@ namespace {
 
 [[nodiscard]] bool ReceivesSupportedReality(const StreamSettings& s) {
     return !s.IsReality() ||
-           s.network_mode == NetworkMode::Tcp ||
+           s.IsTcp() ||
            s.IsGrpc() ||
            s.IsXHttp();
 }
@@ -60,18 +60,20 @@ std::unique_ptr<TcpStream> TakeOwnedTcpStream(std::unique_ptr<AsyncStream>& stre
 constexpr std::string_view kDefaultHttpAuthority = "www.example.com";
 
 [[nodiscard]] bool OffersHttp2(const StreamSettings& s) {
-    return !(s.tls.alpn.size() == 1 && common::EqualsAsciiCI(s.tls.alpn.front(), "http/1.1"));
+    const auto alpn = s.ConfiguredAlpn();
+    return !(alpn.size() == 1 && common::EqualsAsciiCI(alpn.front(), "http/1.1"));
 }
 
 [[nodiscard]] bool ShouldUseHttp2ForXHttp(const StreamSettings& s) {
-    if (s.IsReality()) {
-        return std::ranges::find(s.tls.alpn, "h2") != s.tls.alpn.end();
+    if (const auto* reality = s.FindReality()) {
+        return std::ranges::find(reality->alpn, "h2") != reality->alpn.end();
     }
     return s.IsTlsLike() && OffersHttp2(s);
 }
 
 [[nodiscard]] bool ShouldUseHttp2ForHttp(const StreamSettings& s) {
-    return s.http.force_http2 || (s.IsTlsLike() && OffersHttp2(s));
+    const auto* http = s.FindHttp();
+    return (http && http->force_http2) || (s.IsTlsLike() && OffersHttp2(s));
 }
 
 // Xray keeps REALITY dest fallback in the transport layer. It dials dest through
@@ -186,7 +188,8 @@ net::awaitable<InboundTransportBuildResult> AcceptInboundSecurity(
         co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
     }
     std::unique_ptr<RealityServerConnState> reality_conn_state;
-    if (s.IsReality() && s.reality.HasDest()) {
+    const auto* reality = s.FindReality();
+    if (reality && reality->HasDest()) {
         if (!fallback) {
             LOG_CONN_ERROR(conn_id, "REALITY dest fallback requires an inbound fallback context");
             co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
@@ -226,13 +229,13 @@ net::awaitable<InboundTransportBuildResult> AcceptInboundSecurity(
         if (!reality_conn_state) {
             LOG_CONN_DEBUG(conn_id,
                 "REALITY server handshake unauthenticated; falling back to {}:{}",
-                s.reality.dest_host,
-                s.reality.dest_port);
+                reality->dest_host,
+                reality->dest_port);
             co_await RunRealityFallbackProxy(
                 io_context,
                 *fallback,
                 std::move(tcp),
-                s.reality,
+                *reality,
                 std::move(fallback_wire));
             co_return InboundTransportFallbackCompleted{};
         }
@@ -278,7 +281,7 @@ net::awaitable<TransportBuildResult> ConnectOutboundSecurity(
         co_return tl::unexpected(common::ErrorCode::INVALID_ARGUMENT);
     }
     auto tls = s.IsReality()
-        ? co_await WrapRealityClient(std::move(tcp), *ctx, s.reality, sni, s.allow_raw_read)
+        ? co_await WrapRealityClient(std::move(tcp), *ctx, s.Reality(), sni, s.allow_raw_read)
         : co_await WrapTlsClient(std::move(tcp), *ctx, sni, s.allow_raw_read);
     if (!tls) {
         LOG_CONN_DEBUG(conn_id, "{} client handshake failed (sni={})",
@@ -371,10 +374,11 @@ net::awaitable<TransportBuildResult> BuildOutboundXHttpStreamOne(
                   XHttpModeName(mode));
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
+    const auto& xhttp = s.XHttp();
     XHttpRefererScratch referer_scratch;
     const HttpClientRequestView req = MakeXHttpClientRequestView(
-        s.xhttp,
-        s.xhttp.normalized_path,
+        xhttp,
+        xhttp.normalized_path,
         "POST",
         true,
         XHttpClientRequestKind::StreamUp,
@@ -402,10 +406,10 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
     std::unique_ptr<AsyncStream> stream = std::move(raw);
     const uint64_t conn_id = trace_conn_id;
 
-    if (s.IsUnsupported() || !ReceivesSupportedReality(s)) {
+    if (!ReceivesSupportedReality(s)) {
         LOG_CONN_ERROR(conn_id, "unsupported inbound transport combination network={} security={}",
                   s.NetworkName(),
-                  SecurityModeName(s.security_mode));
+                  SecurityModeName(s.security_mode()));
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
 
@@ -424,10 +428,10 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
     }
 
     // 2. gRPC 层（服务端）
-    if (s.IsGrpc()) {
+    if (const auto* grpc = s.FindGrpc()) {
         auto grpc_result = co_await DoGrpcServerHandshake(
             std::move(stream),
-            s.grpc,
+            *grpc,
             io_context,
             std::move(stream_handler),
             conn_id);
@@ -443,10 +447,10 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
     }
 
     // 3. HTTP / h2 层（服务端）
-    if (s.IsHttp()) {
+    if (const auto* http = s.FindHttp()) {
         auto http_result = co_await DoHttpServerHandshake(coordinator,
             std::move(stream),
-            &s.http,
+            http,
             io_context,
             std::move(stream_handler),
             conn_id,
@@ -465,13 +469,13 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
     }
 
     // 4. XHTTP 层（服务端：H2 stream-one 或 H1 packet-up）
-    if (s.IsXHttp()) {
+    if (const auto* xhttp = s.FindXHttp()) {
         // HTTP/2 上传沿用入站连接的握手期限（README：先于下行到达的上传在请求握手期限内等待下行）。
         const auto request_handshake_timeout = fallback
             ? fallback->timeouts.HandshakeTimeout() : std::chrono::seconds{0};
         auto xhttp_result = co_await DoHttpServerHandshake(
             coordinator, std::move(stream), nullptr, io_context,
-            std::move(stream_handler), conn_id, metadata, &s.xhttp,
+            std::move(stream_handler), conn_id, metadata, xhttp,
             request_handshake_timeout);
         if (!xhttp_result) {
             LogLayerFailure(conn_id, "XHTTP server handshake", xhttp_result.error());
@@ -485,9 +489,9 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
     }
 
     // 5. WebSocket 层（服务端）
-    if (s.IsWs()) {
+    if (const auto* ws = s.FindWs()) {
         auto ws_result = co_await DoWsServerHandshake(
-            std::move(stream), s.ws, conn_id, metadata);
+            std::move(stream), *ws, conn_id, metadata);
         if (!ws_result) {
             LogLayerFailure(conn_id, "WebSocket server handshake", ws_result.error());
             co_return tl::unexpected(ws_result.error());
@@ -496,9 +500,9 @@ net::awaitable<InboundTransportBuildResult> BuildInboundTransport(
     }
 
     // 6. HTTPUpgrade 层（服务端）
-    if (s.IsHttpUpgrade()) {
+    if (const auto* http_upgrade = s.FindHttpUpgrade()) {
         auto http_upgrade_result = co_await DoHttpUpgradeServerHandshake(
-            std::move(stream), s.http_upgrade, conn_id, metadata);
+            std::move(stream), *http_upgrade, conn_id, metadata);
         if (!http_upgrade_result) {
             LogLayerFailure(conn_id, "HTTPUpgrade server handshake",
                             http_upgrade_result.error());
@@ -521,10 +525,10 @@ net::awaitable<TransportBuildResult> BuildOutboundTransport(
     std::unique_ptr<AsyncStream> stream = std::move(raw);
     const uint64_t conn_id = trace_conn_id;
 
-    if (s.IsUnsupported() || !ReceivesSupportedReality(s)) {
+    if (!ReceivesSupportedReality(s)) {
         LOG_CONN_ERROR(conn_id, "unsupported outbound transport combination network={} security={}",
                   s.NetworkName(),
-                  SecurityModeName(s.security_mode));
+                  SecurityModeName(s.security_mode()));
         co_return tl::unexpected(common::ErrorCode::PROTOCOL_UNSUPPORTED);
     }
 
@@ -548,15 +552,15 @@ net::awaitable<TransportBuildResult> BuildOutboundTransport(
     }
 
     // 2. gRPC 层（客户端）
-    if (s.IsGrpc()) {
+    if (const auto* grpc = s.FindGrpc()) {
         std::string_view authority;
-        if (!s.grpc.authority.empty()) {
-            authority = s.grpc.authority;
+        if (!grpc->authority.empty()) {
+            authority = grpc->authority;
         } else if (!s.IsReality()) {
             authority = dial_host;
         }
         auto grpc_result = co_await DoGrpcClientHandshake(
-            std::move(stream), s.grpc, authority, s.IsTlsLike(), conn_id);
+            std::move(stream), *grpc, authority, s.IsTlsLike(), conn_id);
         if (!grpc_result) {
             LogLayerFailure(conn_id, "gRPC client handshake", grpc_result.error());
             co_return tl::unexpected(grpc_result.error());
@@ -565,14 +569,14 @@ net::awaitable<TransportBuildResult> BuildOutboundTransport(
     }
 
     // 3. HTTP / h2 层（客户端）
-    if (s.IsHttp()) {
+    if (const auto* http = s.FindHttp()) {
         const std::string_view host = common::ResolveConfiguredHttpHost(
-            s.http.host, &s.http.headers, authority_fallback);
+            http->host, &http->headers, authority_fallback);
         auto http_result = ShouldUseHttp2ForHttp(s)
             ? co_await DoHttp2ClientHandshake(
-                  std::move(stream), HttpClientRequestView::FromConfig(s.http), host, s.IsTlsLike(), conn_id)
+                  std::move(stream), HttpClientRequestView::FromConfig(*http), host, s.IsTlsLike(), conn_id)
             : co_await DoHttp1ClientHandshake(
-                  std::move(stream), s.http, host, conn_id);
+                  std::move(stream), *http, host, conn_id);
         if (!http_result) {
             LogLayerFailure(conn_id, "HTTP client handshake", http_result.error());
             co_return tl::unexpected(http_result.error());
@@ -592,12 +596,12 @@ net::awaitable<TransportBuildResult> BuildOutboundTransport(
     }
 
     // 5. WebSocket 层（客户端）
-    if (s.IsWs()) {
+    if (const auto* ws_cfg = s.FindWs()) {
         auto ws = std::make_unique<BaseWsStream>(std::move(stream), true);
         auto ws_result = co_await ws->Handshake(
             dial_host,
-            s.ws.path.empty() ? "/" : s.ws.path,
-            &s.ws.headers,
+            ws_cfg->path.empty() ? "/" : ws_cfg->path,
+            &ws_cfg->headers,
             conn_id);
         if (!ws_result) {
             LogLayerFailure(conn_id, "WebSocket client handshake", ws_result.error());
@@ -607,9 +611,9 @@ net::awaitable<TransportBuildResult> BuildOutboundTransport(
     }
 
     // 6. HTTPUpgrade 层（客户端）
-    if (s.IsHttpUpgrade()) {
+    if (const auto* http_upgrade = s.FindHttpUpgrade()) {
         auto http_upgrade_result = co_await DoHttpUpgradeClientHandshake(
-            std::move(stream), s.http_upgrade, dial_host, conn_id);
+            std::move(stream), *http_upgrade, dial_host, conn_id);
         if (!http_upgrade_result) {
             LogLayerFailure(conn_id, "HTTPUpgrade client handshake",
                             http_upgrade_result.error());
@@ -623,12 +627,14 @@ net::awaitable<TransportBuildResult> BuildOutboundTransport(
 
 XHttpOutboundRequestSpec XHttpOutboundRequestSpec::FromStreamSettings(const StreamSettings& s) {
     XHttpOutboundRequestSpec spec;
-    spec.security_mode = s.security_mode;
+    spec.security_mode = s.security_mode();
     spec.use_http2 = ShouldUseHttp2ForXHttp(s);
-    spec.valid = s.IsXHttp() && !s.IsUnsupported();
-    spec.xhttp = s.xhttp;
-    if (s.IsReality()) {
-        spec.reality = s.reality;
+    spec.valid = s.IsXHttp();
+    if (const auto* xhttp = s.FindXHttp()) {
+        spec.xhttp = *xhttp;
+    }
+    if (const auto* reality = s.FindReality()) {
+        spec.reality = *reality;
     }
     return spec;
 }

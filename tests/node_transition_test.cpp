@@ -26,6 +26,22 @@ TEST(NodeConfigChanged, DetectsTransportPathAndProtocolChanges) {
     EXPECT_TRUE(::controller::NodeConfigChanged(current, changed));
 }
 
+TEST(NodeConfigChanged, ComparesTheAdvertisedPaddingNotSnapshotAddresses) {
+    auto current = MakeNode();
+    current.NodeType = "anytls";
+    auto changed = current;
+    const auto parse = [](std::string_view text) {
+        return std::make_shared<const proxy::AnyTlsPaddingScheme>(
+            proxy::ParseAnyTlsPaddingScheme(text).value());
+    };
+    current.PaddingScheme = parse("stop=2\n1=64-65");
+    EXPECT_TRUE(controller::NodeConfigChanged(current, changed));
+    changed.PaddingScheme = parse("stop=2\n1=64-65");
+    EXPECT_FALSE(controller::NodeConfigChanged(current, changed));
+    changed.PaddingScheme = parse("stop=2\n1=65-66");
+    EXPECT_TRUE(controller::NodeConfigChanged(current, changed));
+}
+
 TEST(NodeConfigChanged, ScheduleOnlyChangesDoNotReplaceInbound) {
     const auto current = MakeNode();
     auto changed = current;

@@ -262,7 +262,7 @@ inline std::string QuicServerConnectionId() {
     return std::string("\x11\x12\x13\x14\x15\x16\x17\x18", 8);
 }
 
-inline std::array<std::string, 2> QuicInitials() {
+inline std::array<std::string, 2> QuicInitials(uint64_t destination_id = 0x8394c8f03e515708ULL) {
     auto extension = [](unsigned kind, std::string_view data) { return BigEndian(kind, 2) + BigEndian(data.size(), 2) + std::string(data); };
     using namespace std::string_literals;
     std::string name = "fragmented-quic.test";
@@ -273,7 +273,7 @@ inline std::array<std::string, 2> QuicInitials() {
         extension(0, BigEndian(server_name.size(), 2) + server_name);
     auto hello = "\3\3"s + Sequence(32) + "\0\0\2\x13\1\1\0"s + BigEndian(extensions.size(), 2) + extensions;
     hello = "\1"s + BigEndian(hello.size(), 3) + hello;
-    auto dcid = "\x83\x94\xc8\xf0\x3e\x51\x57\x08"s;
+    const auto dcid = BigEndian(destination_id, 8);
     auto secret = Hmac("\x38\x76\x2c\xf7\xf5\x59\x34\xb3\x4d\x17\x9a\xe6\xa4\xc8\x0c\xad\xcc\xbb\x7f\x0a"s, dcid);
     auto expand = [](std::string_view value, std::string label, size_t size) {
         label = "tls13 " + label;

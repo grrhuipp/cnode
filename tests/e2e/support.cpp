@@ -225,22 +225,25 @@ void WriteJson(const std::filesystem::path& root, std::string_view name, const J
 void Configure(const std::filesystem::path& root, Json inbound, Json outbound, unsigned workers) {
     std::filesystem::create_directories(root);
     inbound["tag"] = "fin-in";
-    inbound["routingEnabled"] = true;
+    inbound["outbound"] = Json::object();
     outbound["tag"] = "fin-out";
-    WriteJson(root, "config.json", {{"workers", workers},
+    Json config{{"workers", workers},
         {"timeouts", {{"handshake", 5}, {"connIdle", 15}, {"write", 5}, {"uplinkOnly", 10}, {"downlinkOnly", 10}}},
-        {"log", {{"logDir", (root / "logs").string()}}}});
-    WriteJson(root, "inbounds.json", Json::array({inbound}));
-    WriteJson(root, "outbounds.json", Json::array({outbound}));
-    WriteJson(root, "routing.json", {{"rules", Json::array({{{"type", "field"},
-        {"inboundTag", Json::array({"fin-in"})}, {"outboundTag", "fin-out"}}})}});
+        {"log", {{"logDir", (root / "logs").string()}}}};
+    config["inbounds"].push_back(std::move(inbound));
+    config["outbounds"].push_back(std::move(outbound));
+    config["routing"]["rules"].push_back({{"inboundTag", Json::array({"fin-in"})}, {"outboundTag", "fin-out"}});
+    WriteJson(root, "config.json", config);
 }
 
 Json TlsSettings(bool server) {
-    const auto fixture = SourceRoot() / "tests/fixtures/anytls-pool";
-    Json settings = server ? Json{{"certificates", Json::array({{
-        {"certificateFile", (fixture / "cert.pem").string()}, {"keyFile", (fixture / "key.pem").string()}}})}}
-        : Json{{"serverName", "localhost"}, {"allowInsecure", true}};
+    Json settings;
+    if (server) {
+        const auto fixture = SourceRoot() / "tests/fixtures/anytls-pool";
+        settings = {{"certFile", (fixture / "cert.pem").string()}, {"keyFile", (fixture / "key.pem").string()}};
+    } else {
+        settings = {{"serverName", "localhost"}, {"allowInsecure", true}};
+    }
     return {{"network", "tcp"}, {"security", "tls"}, {"tlsSettings", std::move(settings)}};
 }
 

@@ -34,7 +34,7 @@ TEST_P(TlsReadCancellation, LogicalFinJoinsPendingReadAndEmitsCloseNotify) {
     auto reservation = Socket::ReserveTcp();
     const auto port = reservation.Port();
     Json outbound{{"tag", "direct"}, {"protocol", "trojan"},
-        {"settings", {{"servers", {{{"address", "127.0.0.1"}, {"port", listener.Port()}, {"password", "secret"}}}}}},
+        {"settings", {{"address", "127.0.0.1"}, {"port", listener.Port()}, {"password", "secret"}}},
         {"streamSettings", TlsSettings(false)}};
     Config(root.Path(), Json::array({AnyInbound(port)}), Json::array({outbound}));
     std::atomic<bool> partial_sent{false}, resume{false}, peer_eof{false}, close_notify{false};

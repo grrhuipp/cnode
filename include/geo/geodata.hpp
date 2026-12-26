@@ -95,8 +95,8 @@ private:
 class GeoDatabase {
 public:
     // 只加载 tags 列出的分类（大小写不敏感）。文件不可读、protobuf 损坏、
-    // 请求的 tag 缺失或重复时抛出 std::runtime_error，不发布部分数据。
-    // GeoSite 的 regexp 条目不加载。
+    // 请求的 tag 缺失或重复、或包含非法/不支持回溯特性的 regexp 条目时抛出
+    // std::runtime_error，不发布部分数据。
     GeoDatabase(const std::filesystem::path& geoip_path,
                 std::span<const std::string> geoip_tags,
                 const std::filesystem::path& geosite_path,

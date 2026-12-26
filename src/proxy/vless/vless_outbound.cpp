@@ -582,7 +582,7 @@ void RegisterVlessOutbound() {
         auto& stream_settings = next_hop.sender.stream_settings;
         if (!vless_config.flow.empty()) {
             if (!(stream_settings.IsTlsLike() || vless_config.encryption != nullptr) ||
-                stream_settings.network_mode != ::transport::NetworkMode::Tcp) {
+                !stream_settings.IsTcp()) {
                 LOG_ERROR("VLESS outbound '{}': Vision requires TCP with TLS, Reality, or VLESS Encryption", cfg.tag);
                 return std::nullopt;
             }

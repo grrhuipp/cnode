@@ -60,11 +60,8 @@ inline Json Protocol(std::string_view name = "vless", uint16_t port = 0) {
         if (port) settings = {{"address", "127.0.0.1"}, {"port", port}, {"id", UserId}};
         else settings = {{"clients", Json::array({{{"id", UserId}}})}};
     } else {
-        settings = {{"password", "fixture-secret"}};
-        if (port) {
-            settings["address"] = "127.0.0.1";
-            settings["port"] = port;
-        }
+        if (port) settings = {{"address", "127.0.0.1"}, {"port", port}, {"password", "fixture-secret"}};
+        else settings = {{"clients", Json::array({{{"password", "fixture-secret"}}})}};
         if (name == "shadowsocks") settings["method"] = "aes-128-gcm";
     }
     return settings;
@@ -105,10 +102,10 @@ public:
     }
     void Start() {
         PatchConfig(root.Path(), [](Json& config) {
-            if (!config["log"].contains("loglevel")) config["log"]["loglevel"] = "debug";
+            if (!config["log"].contains("logLevel")) config["log"]["logLevel"] = "debug";
         });
         child =
-            std::make_unique<Child>(std::vector<std::string>{Binary().string(), "--config-dir", root.Path().string()},
+            std::make_unique<Child>(std::vector<std::string>{Binary().string(), "-c", (root.Path() / "config.json").string()},
                                     root.Path() / "child.log");
         child->WaitForServerStart();
     }

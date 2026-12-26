@@ -29,7 +29,7 @@ struct UnauthenticatedServer {
         Configure(root.Path(), HysteriaInbound(reservation.Port()),
             {{"protocol", "freedom"}, {"settings", Json::object()}});
         server = std::make_unique<Child>(
-            std::vector<std::string>{Binary().string(), "--config-dir", root.Path().string()},
+            std::vector<std::string>{Binary().string(), "-c", (root.Path() / "config.json").string()},
             root.Path() / "child.log");
         server->WaitForServerStart();
     }

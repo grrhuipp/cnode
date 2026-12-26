@@ -87,9 +87,10 @@ void CountEscapedInboundFailure(const common::Context& ctx, app::StatsShard& sta
 // 只有配置了真实 IP 头的 WS/HTTPUpgrade/HTTP 传输会在握手后替换客户端地址
 // （ApplyHttpRealIp）；gRPC、XHTTP 与 raw 的握手前地址即最终客户端地址。
 [[nodiscard]] bool TransportForwardsClientIp(const transport::StreamSettings& settings) noexcept {
-    return (settings.IsWs() && !settings.ws.real_ip_header.empty()) ||
-           (settings.IsHttpUpgrade() && !settings.http_upgrade.real_ip_header.empty()) ||
-           (settings.IsHttp() && !settings.http.real_ip_header.empty());
+    if (const auto* ws = settings.FindWs()) return !ws->real_ip_header.empty();
+    if (const auto* upgrade = settings.FindHttpUpgrade()) return !upgrade->real_ip_header.empty();
+    if (const auto* http = settings.FindHttp()) return !http->real_ip_header.empty();
+    return false;
 }
 
 }  // namespace
@@ -155,7 +156,7 @@ InboundHandler::InboundHandler(app::ReceiverSettings receiver, std::unique_ptr<p
     : receiver_(std::move(receiver))
     , protocol_settings_{
           receiver_.dispatch_policy,
-          receiver_.stream_settings.network_mode == transport::NetworkMode::Tcp,
+          receiver_.stream_settings.IsTcp(),
           receiver_.stream_settings.IsTlsLike(), this}
     , security_(receiver_.stream_settings, transport::StreamEndpointRole::Inbound)
     , proxy_(std::move(proxy))
@@ -296,7 +297,7 @@ InboundHandler::PrepareAcceptedTCP(
     (void)raw_conn->StartPhaseDeadline(timeouts.HandshakeTimeout());
 
     LOG_CONN_DEBUG(ctx, "building transport security={} network={}",
-                   transport::SecurityModeName(listener.stream_settings.security_mode),
+                   transport::SecurityModeName(listener.stream_settings.security_mode()),
                    listener.stream_settings.NetworkName());
 
     transport::InboundTransportMetadata local_metadata;
@@ -357,7 +358,7 @@ InboundHandler::PrepareAcceptedTCP(
         &fallback);
     if (!build_result) {
         LOG_CONN_DEBUG(ctx, "transport handshake failed security={} network={}",
-                       transport::SecurityModeName(listener.stream_settings.security_mode),
+                       transport::SecurityModeName(listener.stream_settings.security_mode()),
                        listener.stream_settings.NetworkName());
         stats.OnError();
         co_return std::nullopt;
@@ -365,7 +366,7 @@ InboundHandler::PrepareAcceptedTCP(
     auto* ready_stream = std::get_if<std::unique_ptr<transport::AsyncStream>>(&*build_result);
     if (!ready_stream || !*ready_stream) {
         LOG_CONN_DEBUG(ctx, "transport consumed connection security={} network={}",
-                       transport::SecurityModeName(listener.stream_settings.security_mode),
+                       transport::SecurityModeName(listener.stream_settings.security_mode()),
                        listener.stream_settings.NetworkName());
         co_return std::nullopt;
     }
@@ -387,7 +388,7 @@ InboundHandler::PrepareAcceptedTCP(
     local_metadata = {};
 
     LOG_CONN_DEBUG(ctx, "transport ready security={} network={}",
-                   transport::SecurityModeName(listener.stream_settings.security_mode),
+                   transport::SecurityModeName(listener.stream_settings.security_mode()),
                    listener.stream_settings.NetworkName());
     co_return AcceptedTcpTransport{
         .stream = std::move(stream),
@@ -588,7 +589,7 @@ net::awaitable<void> InboundHandler::ProcessLogicalStream(
         }
         (void)stream->StartPhaseDeadline(timeouts.HandshakeTimeout());
         LOG_CONN_DEBUG(ctx, "logical transport stream ready security={} network={}",
-                       transport::SecurityModeName(receiver_.stream_settings.security_mode),
+                       transport::SecurityModeName(receiver_.stream_settings.security_mode()),
                        receiver_.stream_settings.NetworkName());
         (void)co_await proxy_->Process(
             std::move(stream), dispatcher, protocol_settings_, io_context, ctx, timeouts,
@@ -723,15 +724,13 @@ public:
         : environment_(std::move(value)) {
         if (!environment_.admission || !environment_.prepared || !environment_.handler ||
             !environment_.dispatcher || !environment_.request_load) {
-            throw std::invalid_argument("incomplete Hysteria listener environment");
+            throw std::invalid_argument("incomplete QUIC listener environment");
         }
-        settings_ = environment_.prepared->settings
-            ? std::get_if<transport::HysteriaSettings>(environment_.prepared->settings.get())
-            : nullptr;
-        if (!settings_) throw std::invalid_argument("missing Hysteria settings");
+        settings_ = std::get_if<transport::HysteriaSettings>(environment_.prepared->settings.get());
+        if (!settings_) throw std::invalid_argument("missing prepared QUIC protocol settings");
         const auto& security = environment_.handler->ReceiverSettings().stream_settings.prepared_security;
         ssl_context_ = security ? security->Context() : nullptr;
-        if (!ssl_context_) throw std::invalid_argument("missing prepared Hysteria TLS context");
+        if (!ssl_context_) throw std::invalid_argument("missing prepared QUIC TLS context");
     }
 
     const transport::HysteriaSettings& Settings() const noexcept override { return *settings_; }

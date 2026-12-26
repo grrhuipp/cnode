@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include "infra/config.hpp"
+#include "infra/json.hpp"
 #include "transport/connection_timeouts.hpp"
 #include <chrono>
 #include <memory>
@@ -11,6 +13,34 @@ struct Owner {
     void OnTimeout(::common::ErrorCode error) noexcept { ++calls; reason = error; }
 };
 using Timeouts = ::transport::ConnectionTimeouts<Owner>;
+
+TEST(ConnectionTimeouts, ConfigurationRequiresPositiveIntegralBudgetsForEveryPhase) {
+    auto root = infra::parse(R"({
+        "workers":1,"outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "timeouts":{"handshake":1,"dial":2,"write":3,"connIdle":4,"uplinkOnly":5,"downlinkOnly":6}
+    })");
+    const auto parsed = infra::ParseConfig(root.as_object());
+    ASSERT_TRUE(parsed);
+    ASSERT_TRUE(infra::ValidateGlobalConfig(*parsed));
+    EXPECT_EQ(parsed->timeouts.HandshakeTimeout(), 1s);
+    EXPECT_EQ(parsed->timeouts.DialTimeout(), 2s);
+    EXPECT_EQ(parsed->timeouts.WriteTimeout(), 3s);
+    EXPECT_EQ(parsed->timeouts.IdleTimeout(), 4s);
+    EXPECT_EQ(parsed->timeouts.UplinkOnlyTimeout(), 5s);
+    EXPECT_EQ(parsed->timeouts.DownlinkOnlyTimeout(), 6s);
+    auto& fields = root.as_object().at("timeouts").as_object();
+    for (auto& [key, value] : fields) {
+        SCOPED_TRACE(key);
+        value = 0;
+        const auto zero = infra::ParseConfig(root.as_object());
+        EXPECT_FALSE(zero && infra::ValidateGlobalConfig(*zero));
+        value = 4294967296ULL;
+        EXPECT_FALSE(infra::ParseConfig(root.as_object()));
+        value = 1.5;
+        EXPECT_FALSE(infra::ParseConfig(root.as_object()));
+        value = 1;
+    }
+}
 
 TEST(ConnectionTimeouts, ActivityArmsIdleTimeoutAfterCompletedWrite) {
     ::net::io_context io;

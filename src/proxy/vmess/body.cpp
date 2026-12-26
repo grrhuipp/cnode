@@ -4,12 +4,10 @@
 #include "common/scoped_cleanse.hpp"
 
 #include "app/user_store.hpp"
-#include "app/group_coordinator.hpp"
 #include "common/address_codec.hpp"
 #include "common/asio_types.hpp"
 #include "common/byte_reader.hpp"
 #include "common/error.hpp"
-#include "common/hash.hpp"
 #include "infra/log.hpp"
 #include "transport/link.hpp"
 
@@ -1590,20 +1588,18 @@ FindByAuthIDForTag(
 }
 
 net::awaitable<bool> RegisterSessionIfNew(
-    app::GroupCoordinator& coordinator,
     const app::UserStore::VmessCredential& user,
     const std::array<uint8_t, 16>& body_key,
     const std::array<uint8_t, 16>& body_iv) {
-    std::array<uint8_t, 48> material{};
+    std::array<uint8_t, 48> material;
+    common::ScopedCleanse cleanse{material};
     std::memcpy(material.data(), user.uuid_bytes.data(), 16);
     std::memcpy(material.data() + 16, body_key.data(), 16);
     std::memcpy(material.data() + 32, body_iv.data(), 16);
-    const auto key = SHA256Hash(material.data(), material.size());
-    OPENSSL_cleanse(material.data(), material.size());
-    return coordinator.PostCall([&coordinator, key] {
-        return coordinator.Protocols().sessions.AddIfNew(
-            key, VmessSessionHistory::Clock::now());
-    });
+    return ReplayWorkerShard::Admit(SHA256Hash(material.data(), material.size()),
+        [](ReplayWorkerShard::Histories& histories, const VmessSessionHistory::SessionKey& key) {
+            return histories.sessions.AddIfNew(key, VmessSessionHistory::Clock::now());
+        });
 }
 
 }  // namespace proxy

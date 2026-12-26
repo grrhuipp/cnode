@@ -1,6 +1,6 @@
 {
   "log": {
-    "loglevel": "info",
+    "logLevel": "info",
     "access": "/opt/cnode/log/access.log",
     "error": "/opt/cnode/log/error.log",
     "logDir": "/opt/cnode/log"
@@ -19,8 +19,8 @@
     "servers": ["8.8.8.8", "1.1.1.1:53"],
     "timeout": 5,
     "cacheSize": 10240,
-    "minTTL": 60,
-    "maxTTL": 3600
+    "minTtl": 60,
+    "maxTtl": 3600
   },
   "timeouts": {
     "handshake": 60,
@@ -28,90 +28,54 @@
     "write": 30,
     "connIdle": 300
   },
+  "includes": [
+    "inbounds.json",
+    "outbounds.json",
+    "routing.json"
+  ],
   "panels": [
     {
-      "name": "vmess-panel",
+      "name": "main-panel",
       "type": "V2board",
       "apiHost": "https://your-panel.com",
       "key": "your-api-key-here",
-      "nodeIDs": [1, 2, 3],
-      "nodeType": "vmess",
-      "listenIP": "auto",
-      "sendIP": "auto",
-      "enableDNS": true,
-      "tlsEnable": false,
-      "tlsCert": "",
-      "tlsKey": ""
-    },
-    {
-      "name": "vmess-tls-panel",
-      "type": "V2board",
-      "apiHost": "https://your-panel.com",
-      "key": "your-api-key-here",
-      "nodeIDs": [4, 5],
-      "nodeType": "vmess",
-      "listenIP": "auto",
-      "sendIP": "auto",
-      "enableDNS": true,
-      "tlsEnable": true,
-      "tlsCert": "/opt/cnode/certs/fullchain.pem",
-      "tlsKey": "/opt/cnode/certs/privkey.pem"
-    },
-    {
-      "name": "trojan-panel-with-tls",
-      "type": "V2board",
-      "apiHost": "https://your-panel.com",
-      "key": "your-api-key-here",
-      "nodeIDs": [10],
-      "nodeType": "trojan",
-      "listenIP": "auto",
-      "sendIP": "auto",
-      "enableDNS": true,
-      "tlsEnable": true,
-      "tlsCert": "/opt/cnode/certs/fullchain.pem",
-      "tlsKey": "/opt/cnode/certs/privkey.pem"
-    },
-    {
-      "name": "trojan-panel-self-signed",
-      "type": "V2board",
-      "apiHost": "https://your-panel.com",
-      "key": "your-api-key-here",
-      "nodeIDs": [11],
-      "nodeType": "trojan",
-      "listenIP": "auto",
-      "sendIP": "auto",
-      "enableDNS": true,
-      "tlsEnable": true,
-      "tlsCert": "",
-      "tlsKey": ""
-    },
-    {
-      "name": "trojan-panel-no-tls",
-      "type": "V2board",
-      "apiHost": "https://your-panel.com",
-      "key": "your-api-key-here",
-      "nodeIDs": [12],
-      "nodeType": "trojan",
-      "listenIP": "auto",
-      "sendIP": "auto",
-      "enableDNS": true,
-      "tlsEnable": false,
-      "tlsCert": "",
-      "tlsKey": ""
-    },
-    {
-      "name": "anytls-panel-with-tls",
-      "type": "V2board",
-      "apiHost": "https://your-panel.com",
-      "key": "your-api-key-here",
-      "nodeIDs": [30],
-      "nodeType": "anytls",
-      "listenIP": "auto",
-      "sendIP": "auto",
-      "enableDNS": true,
-      "tlsEnable": true,
-      "tlsCert": "/opt/cnode/certs/fullchain.pem",
-      "tlsKey": "/opt/cnode/certs/privkey.pem"
+      "listenIp": "auto",
+      "sendThrough": "auto",
+      "enableDns": true,
+      "nodes": [
+        {
+          "nodeIds": [1, 2, 3],
+          "nodeType": "vmess"
+        },
+        {
+          "nodeIds": [10],
+          "nodeType": "trojan",
+          "tls": {
+            "enabled": true,
+            "certFile": "/opt/cnode/certs/fullchain.pem",
+            "keyFile": "/opt/cnode/certs/privkey.pem"
+          }
+        },
+        {
+          "nodeIds": [11],
+          "nodeType": "hysteria2",
+          "sendThrough": ["2001:db8:1234::/64"],
+          "sendThroughStrategy": "ip_hash",
+          "tls": {
+            "enabled": true,
+            "selfSigned": true
+          }
+        },
+        {
+          "nodeIds": [30],
+          "nodeType": "anytls",
+          "tls": {
+            "enabled": true,
+            "certFile": "/opt/cnode/certs/fullchain.pem",
+            "keyFile": "/opt/cnode/certs/privkey.pem"
+          }
+        }
+      ]
     }
   ]
 }

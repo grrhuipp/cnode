@@ -10,7 +10,7 @@
 #include "request_task.hpp"
 #include "transport/http1_handshake.hpp"
 #include "transport/tcp_stream.hpp"
-#include "transport/tls_stream.hpp"
+#include "transport/transport_security.hpp"
 
 #include <asio/co_spawn.hpp>
 #include <asio/ip/tcp.hpp>
@@ -458,20 +458,26 @@ private:
 };
 
 net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
-    std::unique_ptr<transport::AsyncStream> conn, std::string request, PanelOriginPool* pool) {
+    std::unique_ptr<transport::AsyncStream> conn, std::string request,
+    PanelOriginPool* pool, bool* write_attempted) {
     constexpr size_t kMaxBodySize = 64 * 1024 * 1024;
     constexpr size_t kMaxLineSize = 64 * 1024;
     constexpr size_t kMaxHeaderSize = 256 * 1024;
-    if (!request.empty()) {
-        const net::const_buffer request_buf(request.data(), request.size());
-        try {
-            co_await conn->WriteBuffers(
-                std::span<const net::const_buffer>{&request_buf, 1});
-        } catch (...) {
-            std::string{}.swap(request);
-            conn->Close();
-            co_return PanelHttpResponse{.status = -1, .body = "HTTP request write failed"};
-        }
+    const auto cancellation = co_await net::this_coro::cancellation_state;
+    if (cancellation.cancelled() != net::cancellation_type::none) {
+        std::string{}.swap(request);
+        conn->Close();
+        throw IoSystemError(net::error::operation_aborted);
+    }
+    const net::const_buffer request_buf(request.data(), request.size());
+    // A failed write may have transferred a prefix. Only the caller that
+    // owns an additive push needs this fact after timeout or cancellation.
+    if (write_attempted) *write_attempted = true;
+    try {
+        co_await conn->WriteBuffers(std::span<const net::const_buffer>{&request_buf, 1});
+    } catch (const std::exception&) {
+        conn->Close();
+        co_return PanelHttpResponse{.status = -1, .body = "HTTP request write failed"};
     }
     std::string{}.swap(request);
     transport::Http1ResponseHead response;
@@ -504,7 +510,8 @@ net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
     const auto coding = ParsePanelContentEncoding(head);
     if (coding == PanelContentCoding::Unsupported) {
         conn->Close();
-        co_return PanelHttpResponse{.status = -1, .body = "unsupported HTTP Content-Encoding"};
+        co_return PanelHttpResponse{
+            .status = -1, .body = "unsupported HTTP Content-Encoding"};
     }
 
     if (const auto* length = std::get_if<transport::Http1BodyContentLength>(&response.framing);
@@ -552,16 +559,16 @@ net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
             }
         } else {
             if (bytes.size() > kMaxBodySize - result.body.size())
-                co_return PanelHttpResponse{.status = -1, .body = "HTTP body too large"};
+                co_return PanelHttpResponse{
+                    .status = -1, .body = "HTTP body too large"};
             // Grow for bytes actually received, never for a declared length.
             result.body.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         }
     }
     if (gzip_decoder && !gzip_decoder->Finish()) {
-        co_return PanelHttpResponse{.status = -1, .body = "invalid gzip HTTP body"};
+        co_return PanelHttpResponse{
+            .status = -1, .body = "invalid gzip HTTP body"};
     }
-
-    const auto cancellation = co_await net::this_coro::cancellation_state;
     if (response_allows_keep_alive &&
         cancellation.cancelled() == net::cancellation_type::none) {
         if (auto reusable = lease_ptr->ReleaseIfHealthy()) {
@@ -579,18 +586,6 @@ net::awaitable<PanelHttpResponse> WriteRequestAndReadResponse(
 // 同进程的 HTTPS 面板客户端共享一份只读客户端 SslContext（一份系统 CA store）。
 // SNI、主机名/IP 校验都设置在逐连接的 SSL 对象上；客户端会话不缓存在 ctx 中。
 // 仅在控制线程构造 APIClient 时调用；全部客户端释放后由下一次构造重建。
-std::shared_ptr<transport::SslContext> AcquireHttpsClientContext() {
-    static std::weak_ptr<transport::SslContext> shared;
-    if (auto context = shared.lock()) return context;
-    transport::TlsStream::InitializeIo();
-    auto created = transport::SslContext::CreateClient(transport::TlsConfig{});
-    if (!created) {
-        throw std::runtime_error("V2Board: failed to initialize HTTPS client TLS context");
-    }
-    std::shared_ptr<transport::SslContext> context(std::move(created));
-    shared = context;
-    return context;
-}
 
 }  // namespace
 
@@ -614,7 +609,7 @@ public:
     net::awaitable<bool>
     ReportNodeOnlineUsers(const std::vector<OnlineUser>& online_users) override;
 
-    net::awaitable<bool>
+    net::awaitable<TrafficReportStatus>
     ReportUserTraffic(const std::vector<UserTraffic>& data) override;
 
 private:
@@ -628,19 +623,22 @@ private:
     HttpRequest(HttpMethod method,
                 std::string path,
                 std::string body_text,
-                std::string if_none_match);
+                std::string if_none_match,
+                bool* write_attempted = nullptr);
 
     net::awaitable<PanelHttpResponse>
     HttpExchange(HttpMethod method,
                  std::string path,
                  std::string body_text,
-                 std::string if_none_match);
+                 std::string if_none_match,
+                 bool* write_attempted);
 
     // 依次尝试候选地址。回退只发生在连接与 TLS 握手阶段：一旦开始发送，
     // 失败也无法证明面板未处理请求（流量上报是累加的），因此不换地址重发。
     net::awaitable<PanelHttpResponse>
     ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
-                       std::string request);
+                       std::string request,
+                       bool* write_attempted);
 
     template <typename FetchResult>
     net::awaitable<tl::expected<PanelHttpResponse, FetchResult>>
@@ -694,7 +692,7 @@ APIClient::APIClient(net::io_context& io_context,
     common::FormatHttpHostHeaderInto(
         host_header_, url_parts_.host, url_parts_.port, url_parts_.use_ssl);
 
-    if (url_parts_.use_ssl) https_context_ = AcquireHttpsClientContext();
+    if (url_parts_.use_ssl) https_context_ = transport::AcquireHttpsClientContext();
     origin_pool_ = net::use_service<PanelConnectionPoolService>(io_context_).Acquire(
         PanelOriginKey{
             .lower_host = common::LowerAscii(url_parts_.host),
@@ -708,10 +706,11 @@ net::awaitable<PanelHttpResponse>
 APIClient::HttpRequest(HttpMethod method,
                        std::string path,
                        std::string body_text,
-                       std::string if_none_match) {
+                       std::string if_none_match,
+                       bool* write_attempted) {
     return ExecutePanelHttpRequest(
         HttpExchange(method, std::move(path), std::move(body_text),
-                     std::move(if_none_match)),
+                     std::move(if_none_match), write_attempted),
         config_.RequestTimeout);
 }
 
@@ -719,7 +718,8 @@ net::awaitable<PanelHttpResponse>
 APIClient::HttpExchange(HttpMethod method,
                         std::string path,
                         std::string body_text,
-                        std::string if_none_match) {
+                        std::string if_none_match,
+                        bool* write_attempted) {
     const bool has_query = url_parts_.path_prefix.find('?') != std::string::npos ||
                            path.find('?') != std::string::npos;
     std::string request;
@@ -766,7 +766,7 @@ APIClient::HttpExchange(HttpMethod method,
     if (origin_pool_) {
         if (auto pooled = origin_pool_->TakeIdle()) {
             co_return co_await WriteRequestAndReadResponse(
-                std::move(pooled), std::move(request), origin_pool_.get());
+                std::move(pooled), std::move(request), origin_pool_.get(), write_attempted);
         }
     }
 
@@ -792,12 +792,13 @@ APIClient::HttpExchange(HttpMethod method,
     }
 
     co_return co_await ConnectAndExchange(
-        std::move(endpoints), std::move(request));
+        std::move(endpoints), std::move(request), write_attempted);
 }
 
 net::awaitable<PanelHttpResponse>
 APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
-                              std::string request) {
+                              std::string request,
+                              bool* write_attempted) {
     const std::string_view scheme = url_parts_.use_ssl ? "HTTPS" : "HTTP";
     const auto cancellation = co_await net::this_coro::cancellation_state;
     const auto per_candidate_timeout = endpoints.size() <= 1
@@ -825,10 +826,9 @@ APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
             if (url_parts_.use_ssl) {
                 auto tcp_inner = std::unique_ptr<transport::TcpStream>(
                     dial.stream.release()->AsDirectTcpStream());
-                auto tls = std::make_unique<transport::TlsStream>(
-                    std::move(tcp_inner), *https_context_, false);
-                if (!tls->SetServerIdentity(url_parts_.host)) {
-                    tls->Close();
+                auto shook = co_await transport::HandshakeClientTlsStream(
+                    std::move(tcp_inner), *https_context_, url_parts_.host, per_candidate_timeout);
+                if (shook.status == transport::ClientTlsHandshakeStatus::InvalidServerIdentity) {
                     co_return PanelHttpResponse{
                         .status = -1,
                         .body = literal_address_ ? "SSL IP verify param error" : "SSL SNI error",
@@ -836,17 +836,7 @@ APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
                         .not_modified = false,
                     };
                 }
-                (void)tls->StartPhaseDeadline(per_candidate_timeout);
-                bool shook = false;
-                try {
-                    shook = co_await tls->Handshake();
-                } catch (...) {
-                    tls->ClearPhaseDeadline();
-                    throw;
-                }
-                tls->ClearPhaseDeadline();
-                if (!shook) {
-                    tls->Close();
+                if (shook.status != transport::ClientTlsHandshakeStatus::Ok || !shook.stream) {
                     last_error = "TLS handshake failed";
                     LOG_PANEL_DEBUG(log_context_, "{} endpoint connection failed: endpoint={} reason={}",
                               scheme,
@@ -854,7 +844,7 @@ APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
                               last_error);
                     continue;
                 }
-                stream = std::move(tls);
+                stream = std::move(shook.stream);
             } else {
                 stream = std::move(dial.stream);
             }
@@ -873,7 +863,7 @@ APIClient::ConnectAndExchange(std::vector<tcp::endpoint> endpoints,
         std::vector<tcp::endpoint>{}.swap(endpoints);
         std::string{}.swap(last_error);
         co_return co_await WriteRequestAndReadResponse(
-            std::move(stream), std::move(request), origin_pool_.get());
+            std::move(stream), std::move(request), origin_pool_.get(), write_attempted);
     }
     co_return PanelHttpResponse{
         .status = -1,
@@ -1014,7 +1004,7 @@ UserListFetchResult APIClient::DecodeUserList(std::string body, std::string etag
     }
 }
 
-net::awaitable<bool>
+net::awaitable<TrafficReportStatus>
 APIClient::ReportUserTraffic(const std::vector<UserTraffic>& data) {
     const int node_id = config_.NodeID;
 
@@ -1046,15 +1036,23 @@ APIClient::ReportUserTraffic(const std::vector<UserTraffic>& data) {
     std::string path = std::format("/api/v1/server/UniProxy/push?node_id={}&node_type={}",
                                    node_id, ApiNodeType());
 
-    auto resp = co_await HttpRequest(
-        HttpMethod::Post, std::move(path), std::move(body_json), {});
-    if (resp.status != 200) {
+    // The exchange is joined on every exit. The marker therefore survives
+    // all write/response failures, including a stop racing the deadline.
+    bool write_attempted = false;
+    try {
+        auto resp = co_await HttpRequest(
+            HttpMethod::Post, std::move(path), std::move(body_json), {}, &write_attempted);
+        if (resp.status == 200) {
+            LOG_PANEL_DEBUG(log_context_, "Traffic API accepted: users={} (not a billing commit acknowledgement)", reported_users);
+            co_return TrafficReportStatus::Delivered;
+        }
         LOG_PANEL_WARN(log_context_, "Traffic report failed: {}", FormatReportFailure(resp, config_.Key));
-        co_return false;
+    } catch (const std::exception&) {
+        if (!write_attempted) throw;
+        // The controller records the indeterminate batch exactly once.
     }
-
-    LOG_PANEL_DEBUG(log_context_, "Traffic API accepted: users={} (not a billing commit acknowledgement)", reported_users);
-    co_return true;
+    co_return write_attempted ? TrafficReportStatus::IndeterminateAfterWrite
+                              : TrafficReportStatus::Unsent;
 }
 
 net::awaitable<bool>
@@ -1564,6 +1562,15 @@ tl::expected<NodeInfo, std::string> ParseNodeInfo(
         return tl::unexpected(std::move(ok.error()));
     }
 
+    // These spellings belong to the V2Board wire format only.
+    if (config.TransportProtocol.empty() || config.TransportProtocol == common::kRaw) {
+        config.TransportProtocol = common::kTcp;
+    } else if (config.TransportProtocol == common::kWebSocket) {
+        config.TransportProtocol = common::kWs;
+    } else if (config.TransportProtocol == "splithttp") {
+        config.TransportProtocol = common::kXHttp;
+    }
+
     if (const auto* network_settings = source.if_contains("networkSettings");
         network_settings && !network_settings->is_null() &&
         !IsPanelEmptyObject(*network_settings)) {
@@ -1672,6 +1679,7 @@ tl::expected<NodeInfo, std::string> ParseNodeInfo(
     }
 
     if (config.NodeType == common::kShadowsocks) {
+        if (config.CypherMethod.empty()) config.CypherMethod = common::kAes256Gcm;
         if (auto ok = ValidateUnsupportedPanelMode(
                 source, "obfs", "Shadowsocks obfs is not supported by this runtime"); !ok) {
             return tl::unexpected(std::move(ok.error()));

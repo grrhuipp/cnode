@@ -33,7 +33,7 @@ TEST(QuicWorkerAffinity, EstablishedStreamSurvivesNatPortRebinding) {
     const auto port = reservation.Port();
     Configure(root.Path(), HysteriaInbound(port),
         {{"protocol", "freedom"}, {"settings", Json::object()}}, 4);
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
 
     Peer peer(port);
@@ -69,7 +69,7 @@ TEST(QuicWorkerAffinityDeathTest, FilterAttachmentFailureDoesNotPublishListener)
         sock_fprog filter{.len = std::size(instructions), .filter = instructions};
         if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
             ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) != 0) std::_Exit(2);
-        Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+        Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
         if (server.Wait(5s) != EXIT_FAILURE) std::_Exit(3);
         const auto output = ReadFile(server.LogPath());
         std::_Exit(output.find("static inbound startup failed tag=fin-in") != std::string::npos &&
@@ -105,7 +105,7 @@ TEST_P(QuicInputCredit, RetiredRequestCannotExhaustUnrelatedStreams) {
     config["timeouts"] = {{"handshake", 10}, {"connIdle", 120}, {"write", 10},
                            {"uplinkOnly", 1}, {"downlinkOnly", 1}};
     WriteJson(root.Path(), "config.json", config);
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
     Peer peer(port);
     const std::string target_address = "127.0.0.1:" + std::to_string(target.Port());
@@ -187,7 +187,7 @@ TEST(QuicInputCredit, NormalFinKeepsConnectionReusableBeyondItsInitialWindow) {
     const auto port = reservation.Port();
     Configure(root.Path(), HysteriaInbound(port),
         {{"protocol", "freedom"}, {"settings", Json::object()}});
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
     Peer peer(port);
     const std::string address = "127.0.0.1:" + std::to_string(target.Port());
@@ -253,7 +253,7 @@ void FinishBackpressuredWriter(OutputEnd ending) {
     const auto port = reservation.Port();
     Configure(root.Path(), HysteriaInbound(port),
         {{"protocol", "freedom"}, {"settings", Json::object()}});
-    Child server({Binary().string(), "--config-dir", root.Path().string()}, root.Path() / "child.log");
+    Child server({Binary().string(), "-c", (root.Path() / "config.json").string()}, root.Path() / "child.log");
     server.WaitForServerStart();
     Peer peer(port, "smoke-secret", 65535, ReceiveWindow);
     const std::string address = "127.0.0.1:" + std::to_string(target.Port());

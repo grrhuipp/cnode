@@ -254,7 +254,7 @@ struct Node {
     Node() = default;
     void Start(std::vector<std::string> command = {}) {
         const bool native = command.empty();
-        if (native) command = {Binary().string(), "--config-dir", directory.Path().string()};
+        if (native) command = {Binary().string(), "-c", (directory.Path() / "config.json").string()};
         if (!native) port_reservation.Close();
         child =
             std::make_unique<Child>(std::move(command), directory.Path() / (native ? "child.log" : "reference.log"));
@@ -290,7 +290,12 @@ struct PanelNode {
     std::unique_ptr<Child> child;
     explicit PanelNode(bool anytls = true, Json timeouts = Json::object())
         : panel([this](Socket socket) { ServePanel(socket); }) {
-        auto cert = SourceRoot() / "tests/fixtures/anytls-pool";
+        Json group{{"nodeIds", Json::array({1})}, {"nodeType", anytls ? "anytls" : "vless"}};
+        if (anytls) {
+            const auto cert = SourceRoot() / "tests/fixtures/anytls-pool";
+            group["tls"] = {{"enabled", true}, {"certFile", (cert / "cert.pem").string()},
+                            {"keyFile", (cert / "key.pem").string()}};
+        }
         Json config = {{"workers", 1},
                        {"log", {{"logDir", (directory.Path() / "logs").string()}}},
                        {"timeouts", {{"connIdle", 10}, {"uplinkOnly", 3}, {"downlinkOnly", 3}}},
@@ -299,16 +304,12 @@ struct PanelNode {
                                       {"type", "V2board"},
                                       {"apiHost", "http://127.0.0.1:" + std::to_string(panel.Port())},
                                       {"key", "local-test-key"},
-                                      {"nodeIDs", Json::array({1})},
-                                      {"nodeType", anytls ? "anytls" : "vless"},
-                                      {"listenIP", "127.0.0.1"},
-                                      {"tlsEnable", anytls},
-                                      {"tlsCert", (cert / "cert.pem").string()},
-                                      {"tlsKey", (cert / "key.pem").string()}}})}};
+                                      {"listenIp", "127.0.0.1"},
+                                      {"nodes", Json::array({std::move(group)})}}})}};
         config["timeouts"].update(timeouts);
         WriteJson(directory.Path(), "config.json", config);
         child = std::make_unique<Child>(
-            std::vector<std::string>{Binary().string(), "--config-dir", directory.Path().string()},
+            std::vector<std::string>{Binary().string(), "-c", (directory.Path() / "config.json").string()},
             directory.Path() / "child.log");
         // Boot can take seconds on a loaded host. The ready marker ends that
         // phase, so only the panel exchange after it keeps a tight bound.
@@ -541,7 +542,7 @@ inline void ServerFinRejected(std::string reference = {}) {
     const auto refused = Socket::ReserveTcp();
     Node node;
     // 按 IP 额度 1：会话与流 1 共用物理连接底座，流 3 是额外的第二份。
-    StartServer(node, reference, {{"maxConnectionsPerIP", 1}});
+    StartServer(node, reference, {{"maxConnectionsPerIp", 1}});
     TlsContext context(false);
     TlsSocket client(ConnectChild(*node.child, node.port), context, false);
     Frames frames(client);

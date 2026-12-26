@@ -9,18 +9,12 @@
 #include <span>
 #include <variant>
 
-namespace app {
-
-class GroupCoordinator;
-
-}  // namespace app
-
 namespace proxy {
 
 enum class Ss2022SaltAdmission : uint8_t { Accepted, Replayed, Limited };
 
-// Sans-I/O state, exclusively owned by the process-wide coordinator. Length is
-// part of the complete salt key; neither inbound tag nor user partitions it.
+// One Worker's Sans-I/O shard. Length is part of the complete salt key;
+// neither inbound tag nor user partitions the process-wide history.
 class Ss2022SaltPool {
 public:
     using Clock = std::chrono::steady_clock;
@@ -42,10 +36,9 @@ private:
     common::ExpiringKeyedMap<33, std::monostate, Clock::time_point> entries_;
 };
 
-// One bounded control round trip. Mailbox/allocation exhaustion returns Limited;
-// closed admission throws IoSystemError(operation_aborted). An accepted operation
-// completes on its owner before the caller resumes, including cancellation.
-[[nodiscard]] net::awaitable<Ss2022SaltAdmission> AdmitSs2022RequestSalt(
-    app::GroupCoordinator& coordinator, const KeyBytes& salt);
+// Mailbox/allocation exhaustion returns Limited; closed admission throws
+// IoSystemError(operation_aborted). Accepted owner work completes before
+// the caller resumes, including cancellation.
+[[nodiscard]] net::awaitable<Ss2022SaltAdmission> AdmitSs2022RequestSalt(KeyBytes salt);
 
 }  // namespace proxy

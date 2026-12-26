@@ -8,7 +8,6 @@
 #include "app/group_coordinator.hpp"
 #include "common/session.hpp"
 #include "infra/config_types.hpp"
-#include "transport/tls_stream.hpp"
 #include "transport/tcp_stream.hpp"
 #include "transport/outbound_target_builder.hpp"
 #include "transport/timeout_scheduler.hpp"

@@ -5,6 +5,7 @@
 #include "common/error.hpp"
 #include "common/rule.hpp"
 #include "common/constants.hpp"
+#include "proxy/anytls_padding.hpp"
 #include "transport/stream_settings.hpp"
 
 #include <chrono>
@@ -58,7 +59,7 @@ struct NodeInfo {
     transport::RealityConfig Reality;
     std::string CypherMethod;
     std::string ShadowsocksServerKey;
-    std::string PaddingScheme;
+    std::shared_ptr<const proxy::AnyTlsPaddingScheme> PaddingScheme;
     uint32_t HysteriaUpMbps = 0;
     uint32_t HysteriaDownMbps = 0;
     // cnode local runtime extensions that are normalized from panel/config cold path.
@@ -136,6 +137,16 @@ struct UserListFetchResult : common::ResultStatus {
     }
 };
 
+enum class TrafficReportStatus : uint8_t {
+    // HTTP 200 received: panel accepted the batch.
+    Delivered,
+    // Failed before attempting the first HTTP write: safe to retry.
+    Unsent,
+    // Request bytes were written (or started writing), then connection/timeout
+    // or non-200 occurred: non-idempotent /push must not resend this batch.
+    IndeterminateAfterWrite,
+};
+
 // ============================================================================
 // API - XrayR api.API style panel interface
 // ============================================================================
@@ -155,7 +166,9 @@ public:
     virtual net::awaitable<bool>
     ReportNodeOnlineUsers(const std::vector<api::OnlineUser>& online_users) = 0;
 
-    virtual net::awaitable<bool>
+    // Once a write is attempted, even cancellation must return a definitive
+    // retry decision. An exception escaping this call means no write began.
+    virtual net::awaitable<TrafficReportStatus>
     ReportUserTraffic(const std::vector<api::UserTraffic>& data) = 0;
 
 };

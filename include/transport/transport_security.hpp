@@ -1,12 +1,67 @@
 #pragma once
 
+#include "common/asio_types.hpp"
 #include "transport/stream_settings.hpp"
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <span>
+#include <string_view>
 
 namespace transport {
 
+class AsyncStream;
 class SslContext;
+class TcpStream;
+
+// Process startup only, before creating Workers. No lazy shared initialization.
+void InitializeTlsIo();
+
+// Load any missing PEMs for this stream and its optional XHTTP download.
+void LoadStreamTlsMaterials(StreamSettings& settings);
+
+// Cold-path validation that a server TLS PEM pair constructs a usable SSL_CTX.
+[[nodiscard]] bool ValidateServerTlsConfig(const TlsConfig& config);
+
+enum class ClientTlsHandshakeStatus : uint8_t {
+    Ok,
+    InvalidServerIdentity,
+    HandshakeFailed,
+};
+
+struct ClientTlsHandshakeResult {
+    ClientTlsHandshakeStatus status = ClientTlsHandshakeStatus::HandshakeFailed;
+    std::unique_ptr<AsyncStream> stream;
+};
+
+// Shared read-only system-CA HTTPS client context for control-plane requests.
+[[nodiscard]] std::shared_ptr<SslContext> AcquireHttpsClientContext();
+
+// Wraps an established TCP socket in a verified client TLS stream bounded by |timeout|.
+[[nodiscard]] net::awaitable<ClientTlsHandshakeResult> HandshakeClientTlsStream(
+    std::unique_ptr<TcpStream> inner,
+    const SslContext& context,
+    std::string_view server_identity,
+    std::chrono::seconds timeout);
+
+// Main-control-loop host for auto-signed TLS certificate renewal.
+// Runs CLOCK_REALTIME timerfd waits directly on the supplied io_context
+// without spawning a private background thread.
+class AutoSignRenewalHost {
+public:
+    explicit AutoSignRenewalHost(net::io_context& io_context);
+    ~AutoSignRenewalHost() noexcept;
+    AutoSignRenewalHost(const AutoSignRenewalHost&) = delete;
+    AutoSignRenewalHost& operator=(const AutoSignRenewalHost&) = delete;
+
+    void Start();
+    void RequestStop() noexcept;
+    net::awaitable<void> AsyncJoin();
+
+    struct State;
+private:
+    std::shared_ptr<State> state_;
+};
 
 // ============================================================================
 // TransportSecurity - shared immutable TLS / REALITY configuration

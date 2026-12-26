@@ -2,13 +2,15 @@
 
 #include "infra/config.hpp"
 #include "infra/json.hpp"
-#include "proxy/uot/uot.hpp"
+#include "proxy/uot_version.hpp"
+#include <optional>
+#include <stdexcept>
 #include <string_view>
 
 namespace {
 
 std::optional<proxy::UotVersion> Parse(std::string_view fields) {
-    auto source = infra::parse(fields, infra::KeyComparison::AsciiCaseInsensitive);
+    auto source = infra::parse(fields);
     source.as_object()["address"] = "example.com";
     source.as_object()["password"] = "secret";
     return std::get<infra::ShadowsocksSettings>(
@@ -17,17 +19,18 @@ std::optional<proxy::UotVersion> Parse(std::string_view fields) {
 
 TEST(SsOutboundUot, ExplicitVersionsAreNormalized) {
     using Version = proxy::UotVersion;
-    EXPECT_EQ(Parse(R"({"uot":true,"uotVersion":1})"), Version::V1);
-    EXPECT_EQ(Parse(R"({"uot":true,"uotVersion":2})"), Version::V2);
-    EXPECT_EQ(Parse(R"({"uot":{"enabled":true,"version":2}})"), Version::V2);
-    EXPECT_EQ(Parse(R"({"uot":{"version":1}})"), Version::V1);
-    EXPECT_FALSE(Parse(R"({"uot":false})"));
-    EXPECT_FALSE(Parse(R"({"uot":{"enabled":false}})"));
-    EXPECT_EQ(Parse(R"({"uot":{"version":1,"unknown":2}})"), Version::V1);
+    EXPECT_EQ(Parse(R"({"uot":"v1"})"), Version::V1);
+    EXPECT_EQ(Parse(R"({"uot":"V2"})"), Version::V2);
+    EXPECT_FALSE(Parse(R"({"uot":"Off"})"));
+    EXPECT_FALSE(Parse("{}"));
 }
 
 TEST(SsOutboundUot, InvalidOrAmbiguousPoliciesAreRejected) {
     for (const auto body : {
+        R"({"uot":true})", R"({"uot":false})", R"({"uot":null})",
+        R"({"uot":""})", R"({"uot":"v3"})", R"({"UOT":"v1"})",
+        R"({"uot":"v1","uotVersion":1})", R"({"uot":{"version":1}})",
+        R"({"uot":{"enabled":true,"version":2}})", R"({"uot":{"enabled":false}})",
         R"({"uot":true,"uotVersion":3})", R"({"uot":"true"})",
         R"({"uot":{"enabled":true,"version":3}})",
         R"({"uot":{"enabled":1,"version":2}})", R"({"uotVersion":2})",

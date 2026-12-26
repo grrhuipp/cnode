@@ -154,15 +154,15 @@ struct DualStackTarget {
     Json config = {{"workers", 1}, {"log", {{"logDir", (root.Path() / "logs").string()}}},
         {"dns", {{"servers", Json::array({"127.0.0.1:" + std::to_string(dns_port)})}, {"timeout", 5}}},
         {"timeouts", {{"dial", dial_timeout}}}};
-    WriteJson(root.Path(), "config.json", config);
-    WriteJson(root.Path(), "inbounds.json", Json::array({
+    config["inbounds"] = Json::array({
         {{"tag", "probe"}, {"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", inbound},
-         {"outboundTag", "direct"}, {"settings", {{"clients", Json::array({{{"id", UserId}}})}}}}}));
+         {"outbound", "direct"}, {"settings", {{"clients", Json::array({{{"id", UserId}}})}}}}});
     // UseIPv6v4 orders the AAAA answer first: the black-holed family leads.
-    WriteJson(root.Path(), "outbounds.json", Json::array({
-        {{"tag", "direct"}, {"protocol", "freedom"}, {"settings", {{"domainStrategy", "UseIPv6v4"}}}}}));
+    config["outbounds"] = Json::array({
+        {{"tag", "direct"}, {"protocol", "freedom"}, {"settings", {{"domainStrategy", "UseIPv6v4"}}}}});
+    WriteJson(root.Path(), "config.json", config);
     auto child = std::make_unique<Child>(
-        std::vector<std::string>{Binary().string(), "--config-dir", root.Path().string()},
+        std::vector<std::string>{Binary().string(), "-c", (root.Path() / "config.json").string()},
         root.Path() / "child.log");
     child->WaitForServerStart();
     return child;
@@ -243,28 +243,27 @@ struct XHttpCase {
     Json config = {{"workers", 1}, {"log", {{"logDir", (root.Path() / "logs").string()}}},
         {"dns", {{"servers", Json::array({"127.0.0.1:" + std::to_string(dns_port)})}, {"timeout", 5}}},
         {"timeouts", {{"dial", 10}}}};
-    WriteJson(root.Path(), "config.json", config);
     const Json clients = Json::array({{{"id", UserId}}});
-    WriteJson(root.Path(), "inbounds.json", Json::array({
+    config["inbounds"] = Json::array({
         {{"tag", "entry"}, {"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", entry},
-         {"outboundTag", "via-xhttp"}, {"settings", {{"clients", clients}}}},
+         {"outbound", "via-xhttp"}, {"settings", {{"clients", clients}}}},
         {{"tag", "xhttp-in"}, {"protocol", "vless"}, {"listen", "127.0.0.1"}, {"port", xhttp},
-         {"outboundTag", "direct"}, {"settings", {{"clients", clients}}}, {"streamSettings", XHttpStream(item.mode)}}}));
+         {"outbound", "direct"}, {"settings", {{"clients", clients}}}, {"streamSettings", XHttpStream(item.mode)}}});
     Json stream = XHttpStream(item.mode);
     if (item.separate_download) {
         Json download = XHttpStream(item.mode);
         download["address"] = "127.0.0.1";
         download["port"] = xhttp;
-        stream["xhttpSettings"]["downloadSettings"] = download;
+        stream["xhttpSettings"]["downloadSettings"] = std::move(download);
     }
-    WriteJson(root.Path(), "outbounds.json", Json::array({
+    config["outbounds"] = Json::array({
         {{"tag", "via-xhttp"}, {"protocol", "vless"},
-         {"settings", {{"vnext", Json::array({{{"address", "race.test"}, {"port", xhttp},
-             {"users", Json::array({{{"id", UserId}, {"encryption", "none"}}})}}})}}},
-         {"streamSettings", stream}},
-        {{"tag", "direct"}, {"protocol", "freedom"}, {"settings", Json::object()}}}));
+         {"settings", {{"address", "race.test"}, {"port", xhttp}, {"id", UserId}, {"encryption", "none"}}},
+         {"streamSettings", std::move(stream)}},
+        {{"tag", "direct"}, {"protocol", "freedom"}, {"settings", Json::object()}}});
+    WriteJson(root.Path(), "config.json", config);
     auto child = std::make_unique<Child>(
-        std::vector<std::string>{Binary().string(), "--config-dir", root.Path().string()},
+        std::vector<std::string>{Binary().string(), "-c", (root.Path() / "config.json").string()},
         root.Path() / "child.log");
     child->WaitForServerStart();
     return child;

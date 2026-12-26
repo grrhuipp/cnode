@@ -130,7 +130,37 @@ TEST(Geodata, MatchesDomainCategoriesWithLabelBoundaries) {
     EXPECT_TRUE(site->Match("FULL.org"));
     EXPECT_FALSE(site->Match("x.full.org"));
     EXPECT_TRUE(site->Match("abkwcd.net"));
-    EXPECT_FALSE(site->Match("re.net"));
+    EXPECT_TRUE(site->Match("re.net"));
+    EXPECT_FALSE(site->Match("pre.net"));
+}
+
+TEST(Geodata, CompilesRegexOnlyForRequestedSitesAndNormalizesDomainQueries) {
+    const TempDir dir;
+    const auto geosite = dir.Write("geosite.dat", List({
+        Entry("UNUSED", {Domain(1, "(?=bad)")}),
+        Entry("EDGE", {Domain(1, R"((^|\.)CDN[0-9]+\.example$)")}),
+    }));
+    const GeoDatabase db({}, {}, geosite, std::vector<std::string>{"edge"});
+    EXPECT_EQ(db.FindGeoSite("unused"), nullptr);
+    const auto* site = db.FindGeoSite("edge");
+    ASSERT_NE(site, nullptr);
+    EXPECT_TRUE(site->Match("cdn12.example"));
+    EXPECT_TRUE(site->Match("img.CdN7.EXAMPLE."));
+    EXPECT_FALSE(site->Match("notcdn12.example"));
+    EXPECT_FALSE(site->Match("cdn.example"));
+    EXPECT_FALSE(site->Match("cdn12.example.org"));
+}
+
+TEST(Geodata, RejectsInvalidOrUnsupportedRegexEvenAfterValidEntries) {
+    const TempDir dir;
+    for (const auto pattern : {"[", "(?=test)", R"((abc)\1)"}) {
+        SCOPED_TRACE(pattern);
+        const auto geosite = dir.Write("geosite.dat", List({
+            Entry("TEST", {Domain(3, "valid.example"), Domain(1, pattern)}),
+        }));
+        EXPECT_THROW((GeoDatabase({}, {}, geosite, std::vector<std::string>{"test"})),
+                     std::runtime_error);
+    }
 }
 
 class InvalidGeodata : public ::testing::TestWithParam<int> {};

@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
+#include "infra/config.hpp"
+#include "infra/json.hpp"
 #include "transport/inbound_listen.hpp"
+#include <stdexcept>
 #include <string_view>
 
 namespace {
@@ -14,6 +17,17 @@ TEST_P(AutomaticListen, ExposesBothWildcardFamilies) {
     EXPECT_TRUE(listen->Candidates()[1].is_unspecified());
 }
 INSTANTIATE_TEST_SUITE_P(Spellings, AutomaticListen, testing::Values("", "auto", "AUTO"));
+
+TEST(InboundListen, StaticAndPanelConfigurationRejectExplicitEmptyListen) {
+    const auto inbound = infra::parse(R"({"protocol":"vmess","port":12001,
+        "settings":{"clients":[]},"listen":""})");
+    EXPECT_THROW(infra::StaticInboundConfig::FromJson(inbound.as_object()), std::invalid_argument);
+    const auto panel = infra::parse(R"({"name":"Main","apiHost":"https://panel.example","key":"key",
+        "listenIp":"","nodes":[{"nodeType":"vmess","nodeIds":[1]}]})");
+    EXPECT_THROW(infra::PanelConfig::FromJson(panel.as_object()), std::invalid_argument);
+    const auto group = infra::parse(R"({"nodeType":"vmess","nodeIds":[1],"listenIp":""})");
+    EXPECT_THROW(infra::PanelNodeGroupConfig::FromJson(group.as_object()), std::invalid_argument);
+}
 
 struct LiteralCase { const char* text; bool ipv4; };
 class LiteralListen : public testing::TestWithParam<LiteralCase> {};

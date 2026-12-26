@@ -36,7 +36,7 @@ using namespace std::chrono_literals;
 
 class TransportBehavior : public testing::Test {
 protected:
-    void SetUp() override { ::transport::TlsStream::InitializeIo(); }
+    void SetUp() override { ::transport::InitializeTlsIo(); }
     void TearDown() override {
         ::common::reject_next_process_allocation = false;
         EXPECT_EQ(::common::test_buffers_live, 0);
@@ -109,19 +109,28 @@ void Case(bool outbound, bool tls, bool upgrade, bool fragmented, bool abortive)
 
     const auto fixtures = std::filesystem::path(CNODE_TEST_SOURCE_DIR) / "tests/fixtures/anytls-pool";
     ::transport::StreamSettings settings;
-    settings.network_mode = upgrade ? ::transport::NetworkMode::HttpUpgrade : ::transport::NetworkMode::Http;
-    settings.http.path = settings.http_upgrade.path = "/up";
-    settings.http.host = settings.http_upgrade.host = "localhost";
-    settings.http.method = "GET";
-    settings.security_mode = tls ? ::transport::SecurityMode::Tls : ::transport::SecurityMode::None;
-    settings.tls.alpn = {"http/1.1"};
-    settings.tls.allow_insecure = true;
-    settings.tls.server_name = "localhost";
-    if (!outbound) {
-        settings.tls.cert_file = (fixtures / "cert.pem").string();
-        settings.tls.key_file = (fixtures / "key.pem").string();
+    if (upgrade) {
+        auto& http_upgrade = settings.EnsureHttpUpgrade();
+        http_upgrade.path = "/up";
+        http_upgrade.host = "localhost";
+    } else {
+        auto& http = settings.EnsureHttp();
+        http.path = "/up";
+        http.host = "localhost";
+        http.method = "GET";
     }
-    ::transport::LoadTlsPemMaterial(settings.tls);
+    if (tls) {
+        auto& config = settings.EnsureTls();
+        config.alpn = {"http/1.1"};
+        config.server_name = "localhost";
+        if (outbound) {
+            config.allow_insecure = true;
+        } else {
+            config.cert_file = (fixtures / "cert.pem").string();
+            config.key_file = (fixtures / "key.pem").string();
+            ::transport::LoadTlsPemMaterial(config);
+        }
+    }
     settings = ::transport::NormalizeStreamSettings(settings);
     const ::transport::TransportSecurity security(
         settings, outbound ? ::transport::StreamEndpointRole::Outbound : ::transport::StreamEndpointRole::Inbound);
@@ -875,9 +884,8 @@ void UpgradeHeaderTokens(bool outbound, bool websocket,
     auto raw = std::make_unique<::transport::TcpStream>(std::move(socket));
     raw->SetIdleTimeout(2s);
     ::transport::StreamSettings settings;
-    settings.network_mode = websocket ? ::transport::NetworkMode::Ws : ::transport::NetworkMode::HttpUpgrade;
-    settings.ws.path = settings.http_upgrade.path = "/up";
-    settings.security_mode = ::transport::SecurityMode::None;
+    if (websocket) settings.EnsureWs().path = "/up";
+    else settings.EnsureHttpUpgrade().path = "/up";
     settings = ::transport::NormalizeStreamSettings(settings);
     std::exception_ptr error;
     size_t completed = 0;
@@ -1038,15 +1046,22 @@ void HttpLogHandshake(std::string_view network, bool outbound,
     auto raw = std::make_unique<::transport::TcpStream>(std::move(socket));
     raw->SetIdleTimeout(2s);
     ::transport::StreamSettings settings;
-    settings.network_mode = transport::ParseNetworkMode(network);
-    settings.http.force_http2 = common::EqualsAsciiCI(network, "h2");
-    settings.http.path = settings.http_upgrade.path = settings.ws.path =
-        settings.xhttp.path = path;
-    settings.http.method = "GET";
-    settings.xhttp.mode = ::transport::XHttpMode::Auto;
-    if (outbound) {
-        settings.http.host = settings.http_upgrade.host = host;
-        settings.ws.headers.emplace("Host", host);
+    if (network == "http") {
+        auto& http = settings.EnsureHttp();
+        http.path = path;
+        http.method = "GET";
+        if (outbound) http.host = host;
+    } else if (network == "httpupgrade") {
+        auto& upgrade = settings.EnsureHttpUpgrade();
+        upgrade.path = path;
+        if (outbound) upgrade.host = host;
+    } else if (network == "ws") {
+        auto& ws = settings.EnsureWs();
+        ws.path = path;
+        if (outbound) ws.headers.emplace("Host", host);
+    } else {
+        ASSERT_EQ(network, "xhttp");
+        settings.EnsureXHttp().path = path;
     }
     settings = ::transport::NormalizeStreamSettings(settings);
     std::exception_ptr error;
